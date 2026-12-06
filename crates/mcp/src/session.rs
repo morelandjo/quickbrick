@@ -143,6 +143,8 @@ impl ModelSession {
         snap: bool,
         check_collision: bool,
     ) -> Result<AddPartOutput, String> {
+        ensure_finite("position", &position)?;
+        ensure_finite("rotation_y_deg", &[rotation_y_deg])?;
         let target = Affine3A::from_translation(Vec3::from_array(position))
             * Affine3A::from_rotation_y(rotation_y_deg.to_radians());
 
@@ -197,6 +199,7 @@ impl ModelSession {
         snap: bool,
         check_collision: bool,
     ) -> Result<PlacementSummary, String> {
+        ensure_finite("position", &position)?;
         let id = PlacementId::from_raw(id_raw);
         let existing = self
             .model
@@ -251,6 +254,7 @@ impl ModelSession {
         delta_y_deg: f32,
         check_collision: bool,
     ) -> Result<PlacementSummary, String> {
+        ensure_finite("delta_y_deg", &[delta_y_deg])?;
         let id = PlacementId::from_raw(id_raw);
         let existing = self
             .model
@@ -429,6 +433,15 @@ impl ModelSession {
             world.insert(p.id, obb);
         }
         world
+    }
+}
+
+/// Reject NaN or infinite numeric tool input (JSON numbers beyond `f32` range parse as infinity).
+fn ensure_finite(name: &str, values: &[f32]) -> Result<(), String> {
+    if values.iter().all(|v| v.is_finite()) {
+        Ok(())
+    } else {
+        Err(format!("{name} must be finite numbers, got {values:?}"))
     }
 }
 

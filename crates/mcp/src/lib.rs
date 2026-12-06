@@ -80,4 +80,29 @@ mod tests {
         assert!(text.contains("3001.dat"));
         let _ = fs::remove_file(&saved);
     }
+
+    #[test]
+    fn opening_scaled_1000_model_errors_fast_and_non_finite_input_is_rejected() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("quickbrick_mcp_big_{nanos}.ldr"));
+        fs::write(&path, "1 16 0 0 0 1000 0 0 0 1000 0 0 0 1000 3001.dat\n").unwrap();
+        let mut session = ModelSession::new(None);
+        let started = std::time::Instant::now();
+        let err = session.open_model(&path).unwrap_err();
+        let _ = fs::remove_file(&path);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert!(err.contains(":1:"), "{err}");
+        assert_eq!(session.model().len(), 0);
+
+        assert!(
+            session
+                .add_part("3001.dat", 4, [f32::INFINITY, 0.0, 0.0], 0.0, true, true)
+                .is_err()
+        );
+        session
+            .add_part("3001.dat", 4, [0.0, 0.0, 0.0], 0.0, false, true)
+            .unwrap();
+        assert!(session.move_part(1, [0.0, f32::NAN, 0.0], false, true).is_err());
+        assert!(session.rotate_part(1, f32::INFINITY, true).is_err());
+    }
 }
