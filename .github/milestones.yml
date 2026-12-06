@@ -1,4 +1,4 @@
-# Data file for creating GitHub milestones later (not read by CI).
+# GitHub milestones M0-M12 (numbers 1-13 on GitHub). Created 2026-12-06; not read by CI.
 # Source of truth for scope: ROADMAP.md and docs/roadmap-detail.md.
 milestones:
   - title: "M0 Project foundation"

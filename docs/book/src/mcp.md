@@ -1,6 +1,6 @@
 # AI agents (MCP)
 
-**Planned: tracked in milestone [M5 MCP and CLI](https://github.com/morelandjo/quickbrick/milestones).**
+**Planned: tracked in milestone [M5 MCP and CLI](https://github.com/morelandjo/quickbrick/milestone/6).**
 Nothing here is implemented.
 
 The design:

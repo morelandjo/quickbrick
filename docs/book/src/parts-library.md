@@ -1,6 +1,6 @@
 # Setting up the parts library
 
-**Planned: tracked in milestone [M1 Parts library and LDraw I/O](https://github.com/morelandjo/quickbrick/milestones).**
+**Planned: tracked in milestone [M1 Parts library and LDraw I/O](https://github.com/morelandjo/quickbrick/milestone/2).**
 
 What is decided:
 

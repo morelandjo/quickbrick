@@ -1,6 +1,6 @@
 # Adding a command
 
-**Planned: tracked in milestone [M3 Building basics](https://github.com/morelandjo/quickbrick/milestones).**
+**Planned: tracked in milestone [M3 Building basics](https://github.com/morelandjo/quickbrick/milestone/4).**
 The command type does not exist yet; this page describes the intended shape.
 
 A command is the unit of change in `quickbrick-core`. It must be:

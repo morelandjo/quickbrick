@@ -1,6 +1,6 @@
 # Installing
 
-**Planned: tracked in milestone [M2 Viewport](https://github.com/morelandjo/quickbrick/milestones)
+**Planned: tracked in milestone [M2 Viewport](https://github.com/morelandjo/quickbrick/milestone/3)
 and later.** There are no releases yet and no installable build.
 
 This page will cover:

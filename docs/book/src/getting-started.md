@@ -1,6 +1,6 @@
 # Getting started
 
-**Planned: tracked in milestone [M3 Building basics](https://github.com/morelandjo/quickbrick/milestones).**
+**Planned: tracked in milestone [M3 Building basics](https://github.com/morelandjo/quickbrick/milestone/4).**
 Today `cargo run -p quickbrick` opens an empty placeholder window and nothing more.
 
 This page will walk through:

@@ -1,6 +1,6 @@
 # Troubleshooting
 
-**Planned: tracked in milestone [M2 Viewport](https://github.com/morelandjo/quickbrick/milestones).**
+**Planned: tracked in milestone [M2 Viewport](https://github.com/morelandjo/quickbrick/milestone/3).**
 There is no user-facing build yet, so there is little to troubleshoot.
 
 ## GPU and drivers

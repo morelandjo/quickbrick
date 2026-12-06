@@ -1,4 +1,4 @@
-# Labels to create later (name, color, description). Data file only; nothing reads it yet.
+# Repository labels (name, color, description). Created on GitHub 2026-12-06; keep in sync when adding labels.
 labels:
   - name: "area:core"
     color: "1d76db"

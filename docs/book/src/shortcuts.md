@@ -1,6 +1,6 @@
 # Keyboard shortcuts
 
-**Planned: tracked in milestone [M3 Building basics](https://github.com/morelandjo/quickbrick/milestones).**
+**Planned: tracked in milestone [M3 Building basics](https://github.com/morelandjo/quickbrick/milestone/4).**
 The table below is a proposed default set using common CAD and editor conventions. It is a design
 draft, not implemented, and may change. Shortcuts are intended to be rebindable.
 
