@@ -113,3 +113,39 @@ fn corrupt_or_truncated_cache_files_are_rebuilt() {
     let _ = fs::remove_dir_all(&root);
     let _ = fs::remove_dir_all(&cache_root);
 }
+
+#[test]
+fn folder_fingerprint_changes_when_mtime_changes_but_size_does_not() {
+    let root = temp_dir("mtime_lib");
+    let cache_root = temp_dir("mtime_out");
+    fs::create_dir_all(root.join("parts")).unwrap();
+    let part = root.join("parts/3002.dat");
+    fs::write(&part, "0 Brick 2 x 3\n3 16 -30 24 -20 30 24 -20 30 24 20\n").unwrap();
+    let set_mtime = |secs: u64| {
+        let f = fs::OpenOptions::new().write(true).open(&part).unwrap();
+        f.set_modified(UNIX_EPOCH + std::time::Duration::from_secs(secs))
+            .unwrap();
+    };
+
+    set_mtime(1_000_000);
+    let fp1 = BakedMeshCache::new(
+        PartIndex::build(LibrarySource::Folder(root.clone())).unwrap(),
+        cache_root.clone(),
+    )
+    .unwrap()
+    .fingerprint();
+
+    // Same length, different content and mtime.
+    fs::write(&part, "0 Brick 2 x 3\n3 16 -30 24 -20 30 24 -20 30 24 21\n").unwrap();
+    set_mtime(2_000_000);
+    let fp2 = BakedMeshCache::new(
+        PartIndex::build(LibrarySource::Folder(root.clone())).unwrap(),
+        cache_root.clone(),
+    )
+    .unwrap()
+    .fingerprint();
+    assert_ne!(fp1, fp2);
+
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&cache_root);
+}

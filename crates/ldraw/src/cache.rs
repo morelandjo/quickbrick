@@ -19,6 +19,11 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 const CACHE_MAGIC: &[u8; 4] = b"QBM1";
 const CACHE_VERSION: u32 = 1;
 
+/// Version of the flattening output. Bump it whenever a change to `flatten.rs` (or anything it
+/// calls) changes the meshes it produces, so caches baked by older code are not reused. It is
+/// mixed into the release fingerprint, so a bump moves the cache to a new release directory.
+const FLATTEN_VERSION: u32 = 1;
+
 /// Summary statistics from a parallel batch bake.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BakeStats {
@@ -210,6 +215,11 @@ fn compute_library_fingerprint(index: &PartIndex) -> Result<u64, LibraryError> {
         }
     };
 
+    // Code identity: a new on-disk format or new flattening code must not reuse old entries.
+    mix(&mut h, b"qbm:");
+    mix(&mut h, &CACHE_VERSION.to_le_bytes());
+    mix(&mut h, &FLATTEN_VERSION.to_le_bytes());
+
     match index.source() {
         LibrarySource::Zip(p) => {
             mix(&mut h, b"zip:");
@@ -224,18 +234,29 @@ fn compute_library_fingerprint(index: &PartIndex) -> Result<u64, LibraryError> {
         }
         LibrarySource::Folder(root) => {
             mix(&mut h, b"dir:");
-            // Mix sorted entry names and file sizes so any file edit invalidates the cache.
-            let mut items: Vec<(&str, u64)> = Vec::with_capacity(index.len());
+            // Mix sorted entry names, file sizes and mtimes so any file edit invalidates the
+            // cache, including an edit that keeps the size.
+            let mut items: Vec<(&str, u64, u64, u32)> = Vec::with_capacity(index.len());
             for entry in index.entries() {
-                let len = fs::metadata(root.join(&entry.archive_path))
-                    .map(|m| m.len())
-                    .unwrap_or(0);
-                items.push((entry.id.as_str(), len));
+                let (len, secs, nanos) = match fs::metadata(root.join(&entry.archive_path)) {
+                    Ok(m) => {
+                        let (secs, nanos) = m
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                            .map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()));
+                        (m.len(), secs, nanos)
+                    }
+                    Err(_) => (0, 0, 0),
+                };
+                items.push((entry.id.as_str(), len, secs, nanos));
             }
-            items.sort_unstable_by_key(|(id, _)| *id);
-            for (id, len) in items {
+            items.sort_unstable_by_key(|(id, ..)| *id);
+            for (id, len, secs, nanos) in items {
                 mix(&mut h, id.as_bytes());
                 mix(&mut h, &len.to_le_bytes());
+                mix(&mut h, &secs.to_le_bytes());
+                mix(&mut h, &nanos.to_le_bytes());
             }
         }
     }
