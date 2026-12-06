@@ -21,6 +21,15 @@ use std::time::Duration;
 use viewport::{SceneData, ViewportCallback, ViewportResources};
 use watcher::FileWatcher;
 
+/// Whether loading a model reframes the camera.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CameraFit {
+    /// Frame the loaded model (opening a file).
+    FitToModel,
+    /// Keep the current view (live reload of the open file).
+    KeepView,
+}
+
 struct QuickBrickApp {
     model: Model,
     library: Option<PartIndex>,
@@ -47,7 +56,19 @@ impl QuickBrickApp {
             .and_then(|idx| idx.load_color_table().ok())
             .unwrap_or_default();
 
-        let mut app = Self {
+        let mut app = Self::with_library(library, colors);
+
+        if let Some(path) = initial_file {
+            app.open_path_input = path.display().to_string();
+            app.open_file(&path);
+        }
+
+        app
+    }
+
+    /// App state with no model loaded and no GPU resources.
+    fn with_library(library: Option<PartIndex>, colors: ColorTable) -> Self {
+        Self {
             model: Model::new(),
             library,
             colors,
@@ -58,20 +79,13 @@ impl QuickBrickApp {
             watcher: None,
             open_path_input: String::new(),
             status_message: "Ready (pass an .mpd/.ldr path or open one from File)".to_owned(),
-        };
-
-        if let Some(path) = initial_file {
-            app.open_path_input = path.display().to_string();
-            app.open_file(&path);
         }
-
-        app
     }
 
     fn open_file(&mut self, path: &Path) {
         match fs::read(path) {
             Ok(bytes) => {
-                self.load_model_bytes(&bytes, path);
+                self.load_model_bytes(&bytes, path, CameraFit::FitToModel);
                 self.watcher = Some(FileWatcher::new(path.to_path_buf(), Duration::from_millis(200)));
             }
             Err(err) => {
@@ -80,14 +94,16 @@ impl QuickBrickApp {
         }
     }
 
-    fn load_model_bytes(&mut self, bytes: &[u8], path: &Path) {
+    fn load_model_bytes(&mut self, bytes: &[u8], path: &Path, fit: CameraFit) {
         let name = path.file_name().and_then(|s| s.to_str());
         match open_model_bytes(bytes, name) {
             Ok(model) => {
                 self.model = model;
                 let bounds = self.rebuild_scene();
                 self.ground.follow_model_bounds(bounds);
-                if let Some((min, max)) = bounds {
+                if fit == CameraFit::FitToModel
+                    && let Some((min, max)) = bounds
+                {
                     self.camera.fit_to_bounds(min, max, 16.0 / 10.0);
                 }
                 self.status_message = format!("Loaded {} ({} placement(s))", path.display(), self.model.len());
@@ -255,7 +271,8 @@ impl eframe::App for QuickBrickApp {
             ui.ctx().request_repaint_after(Duration::from_millis(200));
             if let Some(bytes) = watcher.poll_changed() {
                 let path = watcher.path().to_path_buf();
-                self.load_model_bytes(&bytes, &path);
+                // A live reload keeps the user's view; only opening a file frames the model.
+                self.load_model_bytes(&bytes, &path, CameraFit::KeepView);
             }
         }
 
@@ -375,4 +392,44 @@ fn main() -> anyhow::Result<()> {
         Box::new(move |cc| Ok(Box::new(QuickBrickApp::new(cc, initial_file)))),
     )
     .map_err(|e| anyhow::anyhow!("failed to run QuickBrick: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+
+    const ONE_BRICK: &str = "1 4 0 0 0 1 0 0 0 1 0 0 0 1 3001.dat\n";
+    const TWO_BRICKS: &str = "1 4 0 0 0 1 0 0 0 1 0 0 0 1 3001.dat\n1 4 400 0 0 1 0 0 0 1 0 0 0 1 3001.dat\n";
+
+    #[test]
+    fn opening_a_file_fits_the_camera_but_a_reload_keeps_the_view() {
+        let dir = std::env::temp_dir().join(format!("quickbrick-app-fit-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("model.ldr");
+        fs::write(&path, ONE_BRICK).unwrap();
+
+        let mut app = QuickBrickApp::with_library(None, ColorTable::default());
+        app.open_file(&path);
+        assert_eq!(app.model.len(), 1);
+        let fitted = app.camera;
+        assert_ne!(fitted, Camera::default(), "opening a file should frame the model");
+
+        // The user moves the camera, then the watcher reloads an edited file.
+        app.camera.orbit(0.3, 0.1);
+        app.camera.zoom(0.5);
+        let user_view = app.camera;
+        app.load_model_bytes(TWO_BRICKS.as_bytes(), &path, CameraFit::KeepView);
+        assert_eq!(app.model.len(), 2);
+        assert_eq!(app.camera, user_view, "a reload must not move the camera");
+
+        // Opening the file again frames the (now larger) model.
+        fs::write(&path, TWO_BRICKS).unwrap();
+        app.open_file(&path);
+        assert_ne!(app.camera, user_view);
+        assert!(app.camera.distance > fitted.distance);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }
