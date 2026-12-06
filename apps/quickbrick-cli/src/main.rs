@@ -33,7 +33,8 @@ SUBCOMMANDS:
                 Show the located LDraw library, part counts, LDConfig colours, and cache path
     connectivity <PART> [--library PATH] [--shadow PATH]
                 Print a part's connectors (LDCad shadow data, else inferred)
-    mcp         Run the MCP server (planned)
+    mcp [--library PATH] [--model PATH]
+                Run the stdio MCP server over core model commands
     help        Print this message
 ";
 
@@ -51,10 +52,7 @@ fn run(args: &[String]) -> ExitCode {
         Some("validate") => run_validate(&args[1..]),
         Some("library") => run_library(&args[1..]),
         Some("connectivity") => run_connectivity(&args[1..]),
-        Some("mcp") => {
-            eprintln!("quickbrick-cli: 'mcp' is not implemented yet");
-            ExitCode::FAILURE
-        }
+        Some("mcp") => run_mcp(&args[1..]),
         Some(other) => {
             eprintln!("quickbrick-cli: unknown argument '{other}'\n\n{USAGE}");
             ExitCode::from(2)
@@ -520,6 +518,56 @@ fn run_connectivity(args: &[String]) -> ExitCode {
         }
         Err(err) => {
             eprintln!("quickbrick-cli connectivity: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_mcp(args: &[String]) -> ExitCode {
+    let mut library_path: Option<PathBuf> = None;
+    let mut model_path: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "help" | "--help" | "-h" => {
+                println!("USAGE: quickbrick-cli mcp [--library PATH] [--model PATH]");
+                return ExitCode::SUCCESS;
+            }
+            "--library" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("quickbrick-cli mcp: missing path after --library");
+                    return ExitCode::from(2);
+                };
+                library_path = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--model" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("quickbrick-cli mcp: missing path after --model");
+                    return ExitCode::from(2);
+                };
+                model_path = Some(PathBuf::from(val));
+                i += 2;
+            }
+            other => {
+                eprintln!("quickbrick-cli mcp: unknown option '{other}'");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("quickbrick-cli mcp: failed to start runtime: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    match rt.block_on(quickbrick_mcp::serve_stdio(library_path, model_path)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("quickbrick-cli mcp: {err}");
             ExitCode::FAILURE
         }
     }

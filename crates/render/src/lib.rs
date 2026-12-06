@@ -1,13 +1,17 @@
 //! wgpu renderer for QuickBrick models. Has no dependency on egui.
 //!
-//! Layer 2. Depends only on `quickbrick-core` (and `wgpu` / `png` / `pollster`).
+//! Layer 2. Depends only on `quickbrick-core` (and `wgpu` / `png` / `pollster` / `bytemuck`).
 
+pub mod camera;
 pub mod harness;
+pub mod pipeline;
 
+pub use camera::{Camera, CameraPreset, Projection};
 pub use harness::{
     HeadlessContext, OffscreenTarget, RenderError, SnapshotDiff, compare_rgba, decode_png, encode_png,
     render_smoke_triangle_png,
 };
+pub use pipeline::{GpuMesh, InstancedRenderer, MeshVertex, RenderInstance};
 
 /// Per-frame counters, used by tests and a future debug overlay.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

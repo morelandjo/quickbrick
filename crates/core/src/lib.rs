@@ -14,7 +14,7 @@ pub mod command;
 
 pub use color::{ColorDef, ColorFinish, ColorTable, EdgeColorSpec, ResolvedColor};
 pub use command::{Command, CommandError, CommandStack};
-pub use glam::{Affine3A, Mat3A, Vec3, Vec3A};
+pub use glam::{Affine3A, Mat3A, Mat4, Vec3, Vec3A};
 
 /// LDraw units (LDU) per stud on the horizontal (`X`/`Z`) grid.
 pub const LDU_PER_STUD: i32 = 20;

@@ -1,0 +1,454 @@
+//! Stateful model editing session shared by the MCP server and tests.
+//!
+//! Every mutating operation maps 1:1 onto [`quickbrick_core::Command`] executed through
+//! [`quickbrick_core::CommandStack`].
+
+use quickbrick_connect::{
+    CollisionWorld, DEFAULT_INWARD_TOLERANCE, GridMode, Obb, PartConnectivity, SnapSolver, infer_connectivity,
+    world_connectors,
+};
+use quickbrick_core::{
+    Affine3A, ColorId, Command, CommandStack, Model, PartId, Placement, PlacementId, Vec3, transform_to_ldraw,
+};
+use quickbrick_ldraw::{LibrarySource, PartIndex, flatten_part, locate_library, open_model_bytes, save_model_mpd};
+use serde::Serialize;
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Summary of a part returned by `part_search`.
+#[derive(Debug, Clone, Serialize)]
+pub struct PartSummary {
+    pub id: String,
+    pub description: String,
+    pub category: Option<String>,
+    pub keywords: Vec<String>,
+}
+
+/// Summary of one placement in the active model.
+#[derive(Debug, Clone, Serialize)]
+pub struct PlacementSummary {
+    pub id: u64,
+    pub part: String,
+    pub color: u32,
+    pub position: [f32; 3],
+    pub transform: [f32; 12],
+}
+
+/// Output of `part_add`.
+#[derive(Debug, Clone, Serialize)]
+pub struct AddPartOutput {
+    pub placement: PlacementSummary,
+    pub snapped_to: Option<u64>,
+    pub matched_pairs: usize,
+}
+
+/// Output of `model_describe`.
+#[derive(Debug, Clone, Serialize)]
+pub struct ModelDescription {
+    pub file_path: Option<String>,
+    pub placement_count: usize,
+    pub can_undo: bool,
+    pub can_redo: bool,
+    pub placements: Vec<PlacementSummary>,
+}
+
+/// Single-threaded model editing session backing the MCP tool layer.
+pub struct ModelSession {
+    model: Model,
+    stack: CommandStack,
+    file_path: Option<PathBuf>,
+    library: Option<PartIndex>,
+    part_cache: HashMap<String, (PartConnectivity, (Vec3, Vec3))>,
+}
+
+impl Default for ModelSession {
+    fn default() -> Self {
+        Self::new(None)
+    }
+}
+
+impl ModelSession {
+    /// Create a new session with an optional pre-indexed LDraw library.
+    pub fn new(library: Option<PartIndex>) -> Self {
+        Self {
+            model: Model::new(),
+            stack: CommandStack::new(),
+            file_path: None,
+            library,
+            part_cache: HashMap::new(),
+        }
+    }
+
+    /// Create a session, attempting to auto-locate an LDraw library if `library_path` is given or present.
+    pub fn from_paths(library_path: Option<&Path>, initial_model: Option<&Path>) -> Result<Self, String> {
+        let library = match library_path {
+            Some(p) => {
+                let src = LibrarySource::from_path(p).map_err(|e| e.to_string())?;
+                Some(PartIndex::build(src).map_err(|e| e.to_string())?)
+            }
+            None => locate_library(None).and_then(|src| PartIndex::build(src).ok()),
+        };
+
+        let mut session = Self::new(library);
+        if let Some(model_path) = initial_model {
+            session.open_model(model_path)?;
+        }
+        Ok(session)
+    }
+
+    pub fn model(&self) -> &Model {
+        &self.model
+    }
+
+    pub fn new_model(&mut self, file_path: Option<PathBuf>) -> ModelDescription {
+        self.model = Model::new();
+        self.stack.clear();
+        self.file_path = file_path;
+        self.describe_model()
+    }
+
+    pub fn open_model(&mut self, path: &Path) -> Result<ModelDescription, String> {
+        let bytes = fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        let name = path.file_name().and_then(|s| s.to_str());
+        let model = open_model_bytes(&bytes, name).map_err(|e| e.to_string())?;
+        self.model = model;
+        self.stack.clear();
+        self.file_path = Some(path.to_path_buf());
+        Ok(self.describe_model())
+    }
+
+    pub fn search_parts(&self, query: &str, limit: usize) -> Vec<PartSummary> {
+        let Some(index) = &self.library else {
+            return Vec::new();
+        };
+        index
+            .search(query, limit.clamp(1, 100))
+            .into_iter()
+            .map(|e| PartSummary {
+                id: e.id.as_str().to_owned(),
+                description: e.description.clone(),
+                category: e.category.clone(),
+                keywords: e.keywords.clone(),
+            })
+            .collect()
+    }
+
+    pub fn add_part(
+        &mut self,
+        part: &str,
+        color: u32,
+        position: [f32; 3],
+        rotation_y_deg: f32,
+        snap: bool,
+        check_collision: bool,
+    ) -> Result<AddPartOutput, String> {
+        let target = Affine3A::from_translation(Vec3::from_array(position))
+            * Affine3A::from_rotation_y(rotation_y_deg.to_radians());
+
+        let (incoming_conn, incoming_bounds) = self.connectivity_and_bounds(part);
+
+        let (final_transform, snapped_to, matched_pairs) = if snap {
+            let scene = self.scene_world_connectors(None);
+            let res = SnapSolver::solve(&incoming_conn, target, &scene, 24.0, GridMode::MediumPlate);
+            (res.transform, res.snapped_to.map(PlacementId::raw), res.matched_pairs)
+        } else {
+            (target, None, 0)
+        };
+
+        if check_collision {
+            let world = self.collision_world(None);
+            let obb = Obb::from_local_bounds(
+                incoming_bounds.0,
+                incoming_bounds.1,
+                final_transform,
+                DEFAULT_INWARD_TOLERANCE,
+            );
+            let hits = world.query_colliding(&obb, None);
+            if !hits.is_empty() {
+                let ids: Vec<u64> = hits.into_iter().map(PlacementId::raw).collect();
+                return Err(format!("placement collides with existing part(s): {ids:?}"));
+            }
+        }
+
+        let id = self.model.allocate_id();
+        let placement = Placement {
+            id,
+            part: PartId::from(part),
+            color: ColorId(color),
+            transform: final_transform,
+        };
+        let summary = summarize_placement(&placement);
+        self.stack
+            .execute(&mut self.model, Command::add(placement))
+            .map_err(|e| e.to_string())?;
+
+        Ok(AddPartOutput {
+            placement: summary,
+            snapped_to,
+            matched_pairs,
+        })
+    }
+
+    pub fn move_part(
+        &mut self,
+        id_raw: u64,
+        position: [f32; 3],
+        snap: bool,
+        check_collision: bool,
+    ) -> Result<PlacementSummary, String> {
+        let id = PlacementId::from_raw(id_raw);
+        let existing = self
+            .model
+            .get(id)
+            .cloned()
+            .ok_or_else(|| format!("placement {id_raw} not found"))?;
+
+        let target = Affine3A {
+            matrix3: existing.transform.matrix3,
+            translation: Vec3::from_array(position).into(),
+        };
+        let (conn, bounds) = self.connectivity_and_bounds(existing.part.as_str());
+
+        let new_transform = if snap {
+            let scene = self.scene_world_connectors(Some(id));
+            SnapSolver::solve(&conn, target, &scene, 24.0, GridMode::MediumPlate).transform
+        } else {
+            target
+        };
+
+        if check_collision {
+            let world = self.collision_world(Some(id));
+            let obb = Obb::from_local_bounds(bounds.0, bounds.1, new_transform, DEFAULT_INWARD_TOLERANCE);
+            let hits = world.query_colliding(&obb, Some(id));
+            if !hits.is_empty() {
+                let ids: Vec<u64> = hits.into_iter().map(PlacementId::raw).collect();
+                return Err(format!("move collides with existing part(s): {ids:?}"));
+            }
+        }
+
+        self.stack
+            .execute(
+                &mut self.model,
+                Command::Transform {
+                    id,
+                    from: existing.transform,
+                    to: new_transform,
+                },
+            )
+            .map_err(|e| e.to_string())?;
+
+        let updated = self
+            .model
+            .get(id)
+            .ok_or_else(|| format!("placement {id_raw} missing after move"))?;
+        Ok(summarize_placement(updated))
+    }
+
+    pub fn rotate_part(
+        &mut self,
+        id_raw: u64,
+        delta_y_deg: f32,
+        check_collision: bool,
+    ) -> Result<PlacementSummary, String> {
+        let id = PlacementId::from_raw(id_raw);
+        let existing = self
+            .model
+            .get(id)
+            .cloned()
+            .ok_or_else(|| format!("placement {id_raw} not found"))?;
+
+        let rot = Affine3A::from_rotation_y(delta_y_deg.to_radians());
+        let new_transform = Affine3A {
+            matrix3: existing.transform.matrix3 * rot.matrix3,
+            translation: existing.transform.translation,
+        };
+
+        if check_collision {
+            let (_, bounds) = self.connectivity_and_bounds(existing.part.as_str());
+            let world = self.collision_world(Some(id));
+            let obb = Obb::from_local_bounds(bounds.0, bounds.1, new_transform, DEFAULT_INWARD_TOLERANCE);
+            let hits = world.query_colliding(&obb, Some(id));
+            if !hits.is_empty() {
+                let ids: Vec<u64> = hits.into_iter().map(PlacementId::raw).collect();
+                return Err(format!("rotation collides with existing part(s): {ids:?}"));
+            }
+        }
+
+        self.stack
+            .execute(
+                &mut self.model,
+                Command::Transform {
+                    id,
+                    from: existing.transform,
+                    to: new_transform,
+                },
+            )
+            .map_err(|e| e.to_string())?;
+
+        let updated = self
+            .model
+            .get(id)
+            .ok_or_else(|| format!("placement {id_raw} missing after rotate"))?;
+        Ok(summarize_placement(updated))
+    }
+
+    pub fn recolour_part(&mut self, id_raw: u64, color: u32) -> Result<PlacementSummary, String> {
+        let id = PlacementId::from_raw(id_raw);
+        let existing = self
+            .model
+            .get(id)
+            .cloned()
+            .ok_or_else(|| format!("placement {id_raw} not found"))?;
+
+        self.stack
+            .execute(
+                &mut self.model,
+                Command::Recolour {
+                    id,
+                    from: existing.color,
+                    to: ColorId(color),
+                },
+            )
+            .map_err(|e| e.to_string())?;
+
+        let updated = self
+            .model
+            .get(id)
+            .ok_or_else(|| format!("placement {id_raw} missing after recolour"))?;
+        Ok(summarize_placement(updated))
+    }
+
+    pub fn remove_part(&mut self, id_raw: u64) -> Result<u64, String> {
+        let id = PlacementId::from_raw(id_raw);
+        self.stack
+            .execute(&mut self.model, Command::Remove(id))
+            .map_err(|e| e.to_string())?;
+        Ok(id_raw)
+    }
+
+    pub fn undo(&mut self) -> Result<bool, String> {
+        self.stack.undo(&mut self.model).map_err(|e| e.to_string())
+    }
+
+    pub fn redo(&mut self) -> Result<bool, String> {
+        self.stack.redo(&mut self.model).map_err(|e| e.to_string())
+    }
+
+    pub fn describe_model(&self) -> ModelDescription {
+        ModelDescription {
+            file_path: self.file_path.as_ref().map(|p| p.display().to_string()),
+            placement_count: self.model.len(),
+            can_undo: self.stack.can_undo(),
+            can_redo: self.stack.can_redo(),
+            placements: self.model.placements().iter().map(summarize_placement).collect(),
+        }
+    }
+
+    pub fn save_model(&mut self, path: Option<&Path>) -> Result<PathBuf, String> {
+        let target = match path {
+            Some(p) => p.to_path_buf(),
+            None => self
+                .file_path
+                .clone()
+                .ok_or_else(|| "no target path provided and no file currently open".to_owned())?,
+        };
+        let file_name = target.file_name().and_then(|s| s.to_str()).unwrap_or("model.mpd");
+        let text = save_model_mpd(&self.model, file_name);
+        if let Some(parent) = target.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+        }
+        fs::write(&target, text).map_err(|e| format!("failed to write {}: {e}", target.display()))?;
+        self.file_path = Some(target.clone());
+        Ok(target)
+    }
+
+    fn connectivity_and_bounds(&mut self, part: &str) -> (PartConnectivity, (Vec3, Vec3)) {
+        let key = part.trim().replace('\\', "/").to_ascii_lowercase();
+        if let Some(cached) = self.part_cache.get(&key) {
+            return cached.clone();
+        }
+
+        let computed = if let Some(index) = &self.library
+            && let Ok(mesh) = flatten_part(&key, ColorId::MAIN, index)
+        {
+            let refs: Vec<(PartId, Affine3A)> = mesh
+                .subfile_refs
+                .iter()
+                .map(|r| (r.part.clone(), r.transform))
+                .collect();
+            let conn = infer_connectivity(PartId::new(key.clone()), &refs, mesh.bounds);
+            let bounds = body_bounds_from_mesh(mesh.bounds, conn.studs().next().is_some());
+            (conn, bounds)
+        } else {
+            // Sensible fallback (2x4 brick dimensions) when no LDraw library is loaded.
+            let default_bounds = (Vec3::new(-40.0, 0.0, -20.0), Vec3::new(40.0, 24.0, 20.0));
+            let stud_refs: Vec<(PartId, Affine3A)> = [-30.0, -10.0, 10.0, 30.0]
+                .into_iter()
+                .flat_map(|x| {
+                    [-10.0, 10.0].into_iter().map(move |z| {
+                        (
+                            PartId::from("stud.dat"),
+                            Affine3A::from_translation(Vec3::new(x, 0.0, z)),
+                        )
+                    })
+                })
+                .collect();
+            let conn = infer_connectivity(PartId::new(key.clone()), &stud_refs, Some(default_bounds));
+            (conn, default_bounds)
+        };
+
+        self.part_cache.insert(key, computed.clone());
+        computed
+    }
+
+    fn scene_world_connectors(&mut self, ignore: Option<PlacementId>) -> Vec<quickbrick_connect::WorldConnector> {
+        let placements: Vec<Placement> = self.model.placements().to_vec();
+        let mut out = Vec::new();
+        for p in placements {
+            if Some(p.id) == ignore {
+                continue;
+            }
+            let (conn, _) = self.connectivity_and_bounds(p.part.as_str());
+            out.extend(world_connectors(p.id, &conn, p.transform));
+        }
+        out
+    }
+
+    fn collision_world(&mut self, ignore: Option<PlacementId>) -> CollisionWorld {
+        let placements: Vec<Placement> = self.model.placements().to_vec();
+        let mut world = CollisionWorld::new();
+        for p in placements {
+            if Some(p.id) == ignore {
+                continue;
+            }
+            let (_, bounds) = self.connectivity_and_bounds(p.part.as_str());
+            let obb = Obb::from_local_bounds(bounds.0, bounds.1, p.transform, DEFAULT_INWARD_TOLERANCE);
+            world.insert(p.id, obb);
+        }
+        world
+    }
+}
+
+/// Trim the 4 LDU top stud protrusion from the collision body bounds when a part has top studs
+/// at `y = 0`, so flush stacked bricks do not false-collide.
+fn body_bounds_from_mesh(bounds: Option<(Vec3, Vec3)>, has_studs: bool) -> (Vec3, Vec3) {
+    let (mut min, max) = bounds.unwrap_or((Vec3::new(-20.0, 0.0, -20.0), Vec3::new(20.0, 24.0, 20.0)));
+    if has_studs && min.y < 0.0 && min.y >= -4.5 && max.y > 0.0 {
+        min.y = 0.0;
+    }
+    (min, max)
+}
+
+fn summarize_placement(p: &Placement) -> PlacementSummary {
+    let pos = Vec3::from(p.transform.translation);
+    PlacementSummary {
+        id: p.id.raw(),
+        part: p.part.as_str().to_owned(),
+        color: p.color.0,
+        position: [pos.x, pos.y, pos.z],
+        transform: transform_to_ldraw(p.transform),
+    }
+}
