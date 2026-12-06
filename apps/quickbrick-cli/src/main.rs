@@ -33,8 +33,9 @@ SUBCOMMANDS:
                 Show the located LDraw library, part counts, LDConfig colours, and cache path
     connectivity <PART> [--library PATH] [--shadow PATH]
                 Print a part's connectors (LDCad shadow data, else inferred)
-    mcp [--library PATH] [--model PATH]
-                Run the stdio MCP server over core model commands
+    mcp [--library PATH] [--model PATH] [--root DIR]
+                Run the stdio MCP server over core model commands; --root confines
+                the model paths its tools may read and write to DIR
     help        Print this message
 ";
 
@@ -526,11 +527,12 @@ fn run_connectivity(args: &[String]) -> ExitCode {
 fn run_mcp(args: &[String]) -> ExitCode {
     let mut library_path: Option<PathBuf> = None;
     let mut model_path: Option<PathBuf> = None;
+    let mut root: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "help" | "--help" | "-h" => {
-                println!("USAGE: quickbrick-cli mcp [--library PATH] [--model PATH]");
+                println!("USAGE: quickbrick-cli mcp [--library PATH] [--model PATH] [--root DIR]");
                 return ExitCode::SUCCESS;
             }
             "--library" => {
@@ -549,6 +551,19 @@ fn run_mcp(args: &[String]) -> ExitCode {
                 model_path = Some(PathBuf::from(val));
                 i += 2;
             }
+            "--root" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("quickbrick-cli mcp: missing directory after --root");
+                    return ExitCode::from(2);
+                };
+                let dir = PathBuf::from(val);
+                if !dir.is_dir() {
+                    eprintln!("quickbrick-cli mcp: --root {} is not a directory", dir.display());
+                    return ExitCode::from(2);
+                }
+                root = Some(dir);
+                i += 2;
+            }
             other => {
                 eprintln!("quickbrick-cli mcp: unknown option '{other}'");
                 return ExitCode::from(2);
@@ -564,7 +579,7 @@ fn run_mcp(args: &[String]) -> ExitCode {
         }
     };
 
-    match rt.block_on(quickbrick_mcp::serve_stdio(library_path, model_path)) {
+    match rt.block_on(quickbrick_mcp::serve_stdio(library_path, model_path, root)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("quickbrick-cli mcp: {err}");
@@ -603,6 +618,12 @@ mod tests {
         assert_eq!(run(&["bogus".into()]), ExitCode::from(2));
         assert_eq!(run(&["library".into(), "help".into()]), ExitCode::SUCCESS);
         assert_eq!(run(&["connectivity".into()]), ExitCode::from(2));
+        assert_eq!(run(&["mcp".into(), "--help".into()]), ExitCode::SUCCESS);
+        assert_eq!(run(&["mcp".into(), "--root".into()]), ExitCode::from(2));
+        assert_eq!(
+            run(&["mcp".into(), "--root".into(), "/nonexistent/quickbrick-root".into()]),
+            ExitCode::from(2)
+        );
     }
 
     #[test]

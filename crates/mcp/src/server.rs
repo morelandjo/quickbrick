@@ -12,13 +12,15 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ModelNewArgs {
-    /// Optional target `.mpd` file path to associate with the new model.
+    /// Optional `.ldr`/`.mpd` path on the local filesystem to associate with the new model.
     pub file_path: Option<String>,
+    /// Allow a later save to replace an existing file at `file_path` (default `false`).
+    pub overwrite: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ModelOpenArgs {
-    /// Path to an existing `.ldr` or `.mpd` file.
+    /// Local filesystem path to an existing `.ldr` or `.mpd` file.
     pub path: String,
 }
 
@@ -84,8 +86,19 @@ pub struct PartRemoveArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ModelSaveArgs {
-    /// Optional output `.mpd` path (defaults to the currently open/associated path).
+    /// Optional local `.ldr`/`.mpd` output path (defaults to the currently open/associated path).
     pub path: Option<String>,
+    /// Replace an existing file other than the one this session opened or last saved (default `false`).
+    pub overwrite: Option<bool>,
+}
+
+/// Note appended to every tool description that takes a path.
+macro_rules! path_note {
+    () => {
+        " Paths are local filesystem paths, read and written with the permissions of the user running \
+         the server; when the server was started with --root, they must resolve inside that directory \
+         and relative paths are resolved against it. Only .ldr and .mpd extensions are accepted."
+    };
 }
 
 /// QuickBrick MCP server exposing core model commands over `rmcp`.
@@ -113,18 +126,32 @@ impl QuickBrickMcpServer {
             .collect()
     }
 
+    /// Return the description of a registered tool, if it exists.
+    pub fn tool_description(&self, name: &str) -> Option<String> {
+        self.tool_router
+            .list_all()
+            .into_iter()
+            .find(|t| t.name == name)
+            .and_then(|t| t.description.map(|d| d.into_owned()))
+    }
+
     fn lock_session(&self) -> std::sync::MutexGuard<'_, ModelSession> {
         self.session.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    #[tool(description = "Create a new empty QuickBrick model")]
+    #[tool(description = concat!(
+        "Create a new empty QuickBrick model, optionally associated with a file path. Refuses an \
+         existing file unless overwrite is true.",
+        path_note!()
+    ))]
     fn model_new(&self, Parameters(args): Parameters<ModelNewArgs>) -> Result<String, String> {
         let mut s = self.lock_session();
-        let desc = s.new_model(args.file_path.map(PathBuf::from));
+        let path = args.file_path.map(PathBuf::from);
+        let desc = s.new_model(path.as_deref(), args.overwrite.unwrap_or(false))?;
         serde_json::to_string_pretty(&desc).map_err(|e| e.to_string())
     }
 
-    #[tool(description = "Open an existing .ldr or .mpd model file")]
+    #[tool(description = concat!("Open an existing .ldr or .mpd model file.", path_note!()))]
     fn model_open(&self, Parameters(args): Parameters<ModelOpenArgs>) -> Result<String, String> {
         let mut s = self.lock_session();
         let desc = s.open_model(&PathBuf::from(args.path))?;
@@ -206,11 +233,15 @@ impl QuickBrickMcpServer {
         serde_json::to_string_pretty(&desc).map_err(|e| e.to_string())
     }
 
-    #[tool(description = "Save the current model to an LDraw .mpd file")]
+    #[tool(description = concat!(
+        "Save the current model as LDraw MPD text. Refuses to replace an existing file other than \
+         the one this session opened or last saved unless overwrite is true.",
+        path_note!()
+    ))]
     fn model_save(&self, Parameters(args): Parameters<ModelSaveArgs>) -> Result<String, String> {
         let mut s = self.lock_session();
         let path = args.path.map(PathBuf::from);
-        let saved = s.save_model(path.as_deref())?;
+        let saved = s.save_model(path.as_deref(), args.overwrite.unwrap_or(false))?;
         Ok(format!("{{\"saved\": {:?}}}", saved.display().to_string()))
     }
 }
@@ -227,8 +258,14 @@ impl ServerHandler for QuickBrickMcpServer {
 }
 
 /// Run the QuickBrick MCP server over stdio until the client disconnects.
-pub async fn serve_stdio(library_path: Option<PathBuf>, initial_model: Option<PathBuf>) -> Result<(), String> {
-    let session = ModelSession::from_paths(library_path.as_deref(), initial_model.as_deref())?;
+///
+/// With `root` set, every model path the tools accept must resolve inside that directory.
+pub async fn serve_stdio(
+    library_path: Option<PathBuf>,
+    initial_model: Option<PathBuf>,
+    root: Option<PathBuf>,
+) -> Result<(), String> {
+    let session = ModelSession::from_paths(library_path.as_deref(), initial_model.as_deref(), root.as_deref())?;
     let server = QuickBrickMcpServer::new(session);
     let running = server
         .serve(rmcp::transport::stdio())

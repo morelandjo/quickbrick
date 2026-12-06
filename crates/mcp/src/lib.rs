@@ -73,7 +73,7 @@ mod tests {
         // Save to a temporary `.mpd` and verify it parses cleanly.
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
         let out = std::env::temp_dir().join(format!("quickbrick_mcp_{nanos}.mpd"));
-        let saved = session.save_model(Some(&out)).unwrap();
+        let saved = session.save_model(Some(&out), false).unwrap();
         assert!(saved.exists());
         let text = fs::read_to_string(&saved).unwrap();
         assert!(text.contains("0 FILE"));
@@ -104,5 +104,108 @@ mod tests {
             .unwrap();
         assert!(session.move_part(1, [0.0, f32::NAN, 0.0], false, true).is_err());
         assert!(session.rotate_part(1, f32::INFINITY, true).is_err());
+    }
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("quickbrick_mcp_{tag}_{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn model_paths_require_ldr_or_mpd_extension() {
+        let dir = temp_dir("ext");
+        let mut session = ModelSession::new(None);
+        assert!(session.new_model(Some(&dir.join("x.txt")), false).is_err());
+        assert!(session.open_model(&dir.join("x.dat")).is_err());
+        assert!(session.save_model(Some(&dir.join("x")), false).is_err());
+        assert!(session.save_model(Some(&dir.join("x.LDR")), false).is_ok());
+        assert!(session.save_model(Some(&dir.join("y.mpd")), false).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saving_over_an_existing_file_needs_overwrite_except_for_the_open_file() {
+        let dir = temp_dir("overwrite");
+        let existing = dir.join("existing.ldr");
+        fs::write(&existing, "0 keep me\n").unwrap();
+
+        let mut session = ModelSession::new(None);
+        let err = session.save_model(Some(&existing), false).unwrap_err();
+        assert!(err.contains("overwrite"), "{err}");
+        assert_eq!(fs::read_to_string(&existing).unwrap(), "0 keep me\n");
+
+        assert!(session.new_model(Some(&existing), false).is_err());
+        session.new_model(Some(&existing), true).unwrap();
+        session.save_model(None, false).unwrap();
+        assert!(fs::read_to_string(&existing).unwrap().contains("0 FILE"));
+
+        // A file this session opened may be saved back without overwrite.
+        let other = dir.join("other.ldr");
+        fs::write(&other, "1 4 0 0 0 1 0 0 0 1 0 0 0 1 3001.dat\n").unwrap();
+        session.open_model(&other).unwrap();
+        session.save_model(None, false).unwrap();
+        // ...but a different existing file still needs it.
+        assert!(session.save_model(Some(&existing), false).is_err());
+        session.save_model(Some(&existing), true).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn root_confines_paths_after_canonicalisation() {
+        let base = temp_dir("root");
+        let root = base.join("root");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        let outside = base.join("outside.ldr");
+        fs::write(&outside, "1 4 0 0 0 1 0 0 0 1 0 0 0 1 3001.dat\n").unwrap();
+
+        let mut session = ModelSession::new(None);
+        session.set_root(&root).unwrap();
+
+        // Relative paths resolve inside the root, including new subdirectories.
+        let saved = session
+            .save_model(Some(std::path::Path::new("sub/new/a.mpd")), false)
+            .unwrap();
+        assert!(saved.starts_with(root.canonicalize().unwrap()));
+        assert!(saved.exists());
+
+        assert!(session.open_model(&outside).is_err());
+        assert!(session.open_model(std::path::Path::new("../outside.ldr")).is_err());
+        assert!(
+            session
+                .save_model(Some(std::path::Path::new("../escape.ldr")), false)
+                .is_err()
+        );
+        assert!(
+            session
+                .save_model(Some(std::path::Path::new("missing/../../escape.ldr")), false)
+                .is_err()
+        );
+        assert!(session.new_model(Some(&base.join("x.ldr")), false).is_err());
+        assert!(!base.join("escape.ldr").exists());
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&base, root.join("link")).unwrap();
+            assert!(session.open_model(std::path::Path::new("link/outside.ldr")).is_err());
+            assert!(
+                session
+                    .save_model(Some(std::path::Path::new("link/escape.ldr")), false)
+                    .is_err()
+            );
+            assert!(!base.join("escape.ldr").exists());
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn path_tool_descriptions_mention_local_filesystem_permissions() {
+        let server = QuickBrickMcpServer::new(ModelSession::new(None));
+        for name in ["model_new", "model_open", "model_save"] {
+            let description = server.tool_description(name).unwrap();
+            assert!(description.contains("local filesystem paths"), "{name}: {description}");
+            assert!(description.contains("--root"), "{name}: {description}");
+        }
     }
 }

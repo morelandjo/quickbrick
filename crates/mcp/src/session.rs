@@ -14,7 +14,7 @@ use quickbrick_ldraw::{LibrarySource, PartIndex, flatten_part, locate_library, o
 use serde::Serialize;
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// Summary of a part returned by `part_search`.
 #[derive(Debug, Clone, Serialize)]
@@ -58,6 +58,11 @@ pub struct ModelSession {
     model: Model,
     stack: CommandStack,
     file_path: Option<PathBuf>,
+    /// `true` when `file_path` may be replaced without `overwrite`: this session opened it,
+    /// last wrote it, or was told it may overwrite it.
+    may_replace_file: bool,
+    /// Canonical directory that every model path must stay inside, if set.
+    root: Option<PathBuf>,
     library: Option<PartIndex>,
     part_cache: HashMap<String, (PartConnectivity, (Vec3, Vec3))>,
 }
@@ -75,13 +80,39 @@ impl ModelSession {
             model: Model::new(),
             stack: CommandStack::new(),
             file_path: None,
+            may_replace_file: false,
+            root: None,
             library,
             part_cache: HashMap::new(),
         }
     }
 
+    /// Confine all model paths (open, new, save) to `dir`, which must exist. Relative paths are
+    /// then resolved against `dir`.
+    pub fn set_root(&mut self, dir: &Path) -> Result<(), String> {
+        let canonical = dir
+            .canonicalize()
+            .map_err(|e| format!("invalid root {}: {e}", dir.display()))?;
+        if !canonical.is_dir() {
+            return Err(format!("root {} is not a directory", canonical.display()));
+        }
+        self.root = Some(canonical);
+        Ok(())
+    }
+
+    /// The canonical root directory set with [`ModelSession::set_root`], if any.
+    pub fn root(&self) -> Option<&Path> {
+        self.root.as_deref()
+    }
+
     /// Create a session, attempting to auto-locate an LDraw library if `library_path` is given or present.
-    pub fn from_paths(library_path: Option<&Path>, initial_model: Option<&Path>) -> Result<Self, String> {
+    ///
+    /// If `root` is given, model paths (including `initial_model`) are confined to it.
+    pub fn from_paths(
+        library_path: Option<&Path>,
+        initial_model: Option<&Path>,
+        root: Option<&Path>,
+    ) -> Result<Self, String> {
         let library = match library_path {
             Some(p) => {
                 let src = LibrarySource::from_path(p).map_err(|e| e.to_string())?;
@@ -91,6 +122,9 @@ impl ModelSession {
         };
 
         let mut session = Self::new(library);
+        if let Some(dir) = root {
+            session.set_root(dir)?;
+        }
         if let Some(model_path) = initial_model {
             session.open_model(model_path)?;
         }
@@ -101,21 +135,67 @@ impl ModelSession {
         &self.model
     }
 
-    pub fn new_model(&mut self, file_path: Option<PathBuf>) -> ModelDescription {
+    /// Start an empty model, optionally associated with `file_path` for later saves.
+    ///
+    /// Fails if `file_path` lacks a `.ldr`/`.mpd` extension, lies outside the root, or names an
+    /// existing file and `overwrite` is `false`.
+    pub fn new_model(&mut self, file_path: Option<&Path>, overwrite: bool) -> Result<ModelDescription, String> {
+        let resolved = match file_path {
+            Some(p) => {
+                let target = self.resolve_model_path(p)?;
+                if target.exists() && !overwrite {
+                    return Err(format!(
+                        "{} already exists; pass overwrite: true to replace it on save",
+                        target.display()
+                    ));
+                }
+                Some(target)
+            }
+            None => None,
+        };
         self.model = Model::new();
         self.stack.clear();
-        self.file_path = file_path;
-        self.describe_model()
+        self.file_path = resolved;
+        self.may_replace_file = overwrite;
+        Ok(self.describe_model())
     }
 
+    /// Open an existing `.ldr`/`.mpd` file (inside the root, if one is set).
     pub fn open_model(&mut self, path: &Path) -> Result<ModelDescription, String> {
-        let bytes = fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        let path = self.resolve_model_path(path)?;
+        let bytes = fs::read(&path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
         let name = path.file_name().and_then(|s| s.to_str());
         let model = open_model_bytes(&bytes, name).map_err(|e| e.to_string())?;
         self.model = model;
         self.stack.clear();
-        self.file_path = Some(path.to_path_buf());
+        self.file_path = Some(path);
+        self.may_replace_file = true;
         Ok(self.describe_model())
+    }
+
+    /// Validate a model path: require a `.ldr`/`.mpd` extension and, with a root set, resolve
+    /// relative paths against it and require the canonicalised result to stay inside it.
+    fn resolve_model_path(&self, path: &Path) -> Result<PathBuf, String> {
+        let ext_ok = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("ldr") || e.eq_ignore_ascii_case("mpd"));
+        if !ext_ok {
+            return Err(format!("{} must have a .ldr or .mpd extension", path.display()));
+        }
+        let Some(root) = &self.root else {
+            return Ok(path.to_path_buf());
+        };
+        let joined = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            root.join(path)
+        };
+        let canonical = canonicalize_allowing_missing(&joined)?;
+        if !canonical.starts_with(root) {
+            return Err(format!("{} is outside the root {}", path.display(), root.display()));
+        }
+        Ok(canonical)
     }
 
     pub fn search_parts(&self, query: &str, limit: usize) -> Vec<PartSummary> {
@@ -349,14 +429,28 @@ impl ModelSession {
         }
     }
 
-    pub fn save_model(&mut self, path: Option<&Path>) -> Result<PathBuf, String> {
+    /// Save the model as `.mpd` text to `path`, or to the associated file if `path` is `None`.
+    ///
+    /// An existing file is replaced only if `overwrite` is `true` or it is the file this session
+    /// opened, last saved, or created with `overwrite: true`.
+    pub fn save_model(&mut self, path: Option<&Path>, overwrite: bool) -> Result<PathBuf, String> {
         let target = match path {
-            Some(p) => p.to_path_buf(),
-            None => self
-                .file_path
-                .clone()
-                .ok_or_else(|| "no target path provided and no file currently open".to_owned())?,
+            Some(p) => self.resolve_model_path(p)?,
+            None => {
+                let current = self
+                    .file_path
+                    .clone()
+                    .ok_or_else(|| "no target path provided and no file currently open".to_owned())?;
+                self.resolve_model_path(&current)?
+            }
         };
+        let own_file = self.may_replace_file && self.file_path.as_deref() == Some(target.as_path());
+        if target.exists() && !overwrite && !own_file {
+            return Err(format!(
+                "{} already exists; pass overwrite: true to replace it",
+                target.display()
+            ));
+        }
         let file_name = target.file_name().and_then(|s| s.to_str()).unwrap_or("model.mpd");
         let text = save_model_mpd(&self.model, file_name);
         if let Some(parent) = target.parent()
@@ -366,6 +460,7 @@ impl ModelSession {
         }
         fs::write(&target, text).map_err(|e| format!("failed to write {}: {e}", target.display()))?;
         self.file_path = Some(target.clone());
+        self.may_replace_file = true;
         Ok(target)
     }
 
@@ -434,6 +529,40 @@ impl ModelSession {
         }
         world
     }
+}
+
+/// Canonicalise `path`, allowing trailing components that do not exist yet.
+///
+/// The longest existing ancestor is canonicalised (resolving symlinks) and the missing
+/// components are appended; those may not be `.` or `..`, so they cannot climb back out.
+fn canonicalize_allowing_missing(path: &Path) -> Result<PathBuf, String> {
+    let mut existing = path;
+    let mut missing: Vec<&std::ffi::OsStr> = Vec::new();
+    loop {
+        if existing.exists() {
+            break;
+        }
+        let Some(parent) = existing.parent() else {
+            return Err(format!("{} has no existing ancestor", path.display()));
+        };
+        match existing.components().next_back() {
+            Some(Component::Normal(name)) => missing.push(name),
+            _ => {
+                return Err(format!(
+                    "{} contains '.' or '..' in a missing component",
+                    path.display()
+                ));
+            }
+        }
+        existing = parent;
+    }
+    let mut out = existing
+        .canonicalize()
+        .map_err(|e| format!("failed to resolve {}: {e}", existing.display()))?;
+    for name in missing.into_iter().rev() {
+        out.push(name);
+    }
+    Ok(out)
 }
 
 /// Reject NaN or infinite numeric tool input (JSON numbers beyond `f32` range parse as infinity).
