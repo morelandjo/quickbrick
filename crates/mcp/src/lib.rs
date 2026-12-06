@@ -208,4 +208,60 @@ mod tests {
             assert!(description.contains("--root"), "{name}: {description}");
         }
     }
+
+    #[test]
+    fn part_names_with_control_characters_are_rejected() {
+        let mut session = ModelSession::new(None);
+        for bad in [
+            "3001.dat\n0 NOFILE",
+            "3001.dat\r",
+            "30\u{0}01.dat",
+            "",
+            "  ",
+            " 3001.dat",
+        ] {
+            assert!(
+                session.add_part(bad, 4, [0.0, 0.0, 0.0], 0.0, false, false).is_err(),
+                "{bad:?} accepted"
+            );
+        }
+        assert_eq!(session.model().len(), 0);
+    }
+
+    #[test]
+    fn without_library_the_placeholder_fallback_is_reported() {
+        let mut session = ModelSession::new(None);
+        let out = session
+            .add_part("9999.dat", 4, [0.0, 0.0, 0.0], 0.0, false, true)
+            .unwrap();
+        assert_eq!(out.note.as_deref(), Some(session::NO_LIBRARY_NOTE));
+        let json = serde_json::to_string(&out).unwrap();
+        assert!(json.contains("placeholder"), "{json}");
+    }
+
+    #[test]
+    fn with_library_unknown_parts_are_rejected() {
+        let dir = temp_dir("lib");
+        fs::create_dir_all(dir.join("parts")).unwrap();
+        fs::write(
+            dir.join("parts/3001.dat"),
+            "0 Brick 2x4\n4 16 -40 0 -20 40 0 -20 40 24 20 -40 24 20\n",
+        )
+        .unwrap();
+        let index = quickbrick_ldraw::PartIndex::build(quickbrick_ldraw::LibrarySource::Folder(dir.clone())).unwrap();
+        let mut session = ModelSession::new(Some(index));
+
+        let err = session
+            .add_part("9999.dat", 4, [0.0, 0.0, 0.0], 0.0, false, true)
+            .unwrap_err();
+        assert!(err.contains("not in the loaded LDraw library"), "{err}");
+
+        let out = session
+            .add_part("3001.dat", 4, [0.0, 0.0, 0.0], 0.0, false, true)
+            .unwrap();
+        assert!(out.note.is_none());
+        let json = serde_json::to_string(&out).unwrap();
+        assert!(!json.contains("note"), "{json}");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

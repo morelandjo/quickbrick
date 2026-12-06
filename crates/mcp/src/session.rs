@@ -41,7 +41,17 @@ pub struct AddPartOutput {
     pub placement: PlacementSummary,
     pub snapped_to: Option<u64>,
     pub matched_pairs: usize,
+    /// Set when the part could not be checked against a library and placeholder geometry was used.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
+
+/// Note returned by `part_add` when no LDraw library is loaded.
+pub const NO_LIBRARY_NOTE: &str = "no LDraw library is loaded: the part name was not checked against a library, and \
+     snapping and collision used placeholder 2x4 brick geometry";
+
+/// Cached per-part geometry: connectivity, collision body bounds, and whether it is the placeholder.
+type PartGeometry = (PartConnectivity, (Vec3, Vec3), bool);
 
 /// Output of `model_describe`.
 #[derive(Debug, Clone, Serialize)]
@@ -64,7 +74,7 @@ pub struct ModelSession {
     /// Canonical directory that every model path must stay inside, if set.
     root: Option<PathBuf>,
     library: Option<PartIndex>,
-    part_cache: HashMap<String, (PartConnectivity, (Vec3, Vec3))>,
+    part_cache: HashMap<String, PartGeometry>,
 }
 
 impl Default for ModelSession {
@@ -225,10 +235,12 @@ impl ModelSession {
     ) -> Result<AddPartOutput, String> {
         ensure_finite("position", &position)?;
         ensure_finite("rotation_y_deg", &[rotation_y_deg])?;
+        validate_part_name(part)?;
         let target = Affine3A::from_translation(Vec3::from_array(position))
             * Affine3A::from_rotation_y(rotation_y_deg.to_radians());
 
-        let (incoming_conn, incoming_bounds) = self.connectivity_and_bounds(part);
+        let (incoming_conn, incoming_bounds, placeholder) = self.part_geometry(part)?;
+        let note = placeholder.then(|| NO_LIBRARY_NOTE.to_owned());
 
         let (final_transform, snapped_to, matched_pairs) = if snap {
             let scene = self.scene_world_connectors(None);
@@ -269,6 +281,7 @@ impl ModelSession {
             placement: summary,
             snapped_to,
             matched_pairs,
+            note,
         })
     }
 
@@ -464,43 +477,47 @@ impl ModelSession {
         Ok(target)
     }
 
-    fn connectivity_and_bounds(&mut self, part: &str) -> (PartConnectivity, (Vec3, Vec3)) {
+    /// Geometry for a part being added.
+    ///
+    /// With a library loaded, a part that is not in it (or fails to load) is an error. Without
+    /// one, placeholder 2x4 brick geometry is returned with the placeholder flag set.
+    fn part_geometry(&mut self, part: &str) -> Result<PartGeometry, String> {
         let key = part.trim().replace('\\', "/").to_ascii_lowercase();
         if let Some(cached) = self.part_cache.get(&key) {
-            return cached.clone();
+            return Ok(cached.clone());
         }
 
-        let computed = if let Some(index) = &self.library
-            && let Ok(mesh) = flatten_part(&key, ColorId::MAIN, index)
-        {
-            let refs: Vec<(PartId, Affine3A)> = mesh
-                .subfile_refs
-                .iter()
-                .map(|r| (r.part.clone(), r.transform))
-                .collect();
-            let conn = infer_connectivity(PartId::new(key.clone()), &refs, mesh.bounds);
-            let bounds = body_bounds_from_mesh(mesh.bounds, conn.studs().next().is_some());
-            (conn, bounds)
-        } else {
-            // Sensible fallback (2x4 brick dimensions) when no LDraw library is loaded.
-            let default_bounds = (Vec3::new(-40.0, 0.0, -20.0), Vec3::new(40.0, 24.0, 20.0));
-            let stud_refs: Vec<(PartId, Affine3A)> = [-30.0, -10.0, 10.0, 30.0]
-                .into_iter()
-                .flat_map(|x| {
-                    [-10.0, 10.0].into_iter().map(move |z| {
-                        (
-                            PartId::from("stud.dat"),
-                            Affine3A::from_translation(Vec3::new(x, 0.0, z)),
-                        )
-                    })
-                })
-                .collect();
-            let conn = infer_connectivity(PartId::new(key.clone()), &stud_refs, Some(default_bounds));
-            (conn, default_bounds)
+        let computed = match &self.library {
+            Some(index) => {
+                if index.get(&key).is_none() {
+                    return Err(format!("part {part:?} is not in the loaded LDraw library"));
+                }
+                let mesh = flatten_part(&key, ColorId::MAIN, index)
+                    .map_err(|e| format!("failed to load part {part:?} from the LDraw library: {e}"))?;
+                let refs: Vec<(PartId, Affine3A)> = mesh
+                    .subfile_refs
+                    .iter()
+                    .map(|r| (r.part.clone(), r.transform))
+                    .collect();
+                let conn = infer_connectivity(PartId::new(key.clone()), &refs, mesh.bounds);
+                let bounds = body_bounds_from_mesh(mesh.bounds, conn.studs().next().is_some());
+                (conn, bounds, false)
+            }
+            None => placeholder_geometry(&key),
         };
 
         self.part_cache.insert(key, computed.clone());
-        computed
+        Ok(computed)
+    }
+
+    /// Geometry for a part already in the model (for example loaded from a file). Parts the
+    /// library cannot provide fall back to the placeholder so existing models stay editable.
+    fn connectivity_and_bounds(&mut self, part: &str) -> (PartConnectivity, (Vec3, Vec3)) {
+        let (conn, bounds, _) = self.part_geometry(part).unwrap_or_else(|_| {
+            let key = part.trim().replace('\\', "/").to_ascii_lowercase();
+            placeholder_geometry(&key)
+        });
+        (conn, bounds)
     }
 
     fn scene_world_connectors(&mut self, ignore: Option<PlacementId>) -> Vec<quickbrick_connect::WorldConnector> {
@@ -563,6 +580,40 @@ fn canonicalize_allowing_missing(path: &Path) -> Result<PathBuf, String> {
         out.push(name);
     }
     Ok(out)
+}
+
+/// Placeholder geometry (a 2x4 brick: 80x24x40 LDU body with 8 top studs) used without a library.
+fn placeholder_geometry(key: &str) -> PartGeometry {
+    let default_bounds = (Vec3::new(-40.0, 0.0, -20.0), Vec3::new(40.0, 24.0, 20.0));
+    let stud_refs: Vec<(PartId, Affine3A)> = [-30.0, -10.0, 10.0, 30.0]
+        .into_iter()
+        .flat_map(|x| {
+            [-10.0, 10.0].into_iter().map(move |z| {
+                (
+                    PartId::from("stud.dat"),
+                    Affine3A::from_translation(Vec3::new(x, 0.0, z)),
+                )
+            })
+        })
+        .collect();
+    let conn = infer_connectivity(PartId::new(key.to_owned()), &stud_refs, Some(default_bounds));
+    (conn, default_bounds, true)
+}
+
+/// Reject part names that would corrupt the saved file: empty names, names with leading or
+/// trailing whitespace (which do not survive a save and reopen), and names containing control
+/// characters such as newlines (which would inject extra LDraw lines).
+fn validate_part_name(part: &str) -> Result<(), String> {
+    if part.trim().is_empty() {
+        return Err("part name must not be empty".to_owned());
+    }
+    if part.chars().any(char::is_control) {
+        return Err(format!("part name {part:?} contains control characters or newlines"));
+    }
+    if part.trim() != part {
+        return Err(format!("part name {part:?} has leading or trailing whitespace"));
+    }
+    Ok(())
 }
 
 /// Reject NaN or infinite numeric tool input (JSON numbers beyond `f32` range parse as infinity).
