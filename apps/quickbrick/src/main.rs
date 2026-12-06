@@ -9,7 +9,9 @@ mod watcher;
 use eframe::egui;
 use eframe::egui_wgpu;
 use quickbrick_core::{ColorId, ColorTable, Model, Vec3};
-use quickbrick_ldraw::{PartIndex, flatten_part, line_color_for_placement, locate_library, open_model_bytes};
+use quickbrick_ldraw::{
+    FlattenedMesh, PartIndex, PartResolver, flatten_part, line_color_for_placement, locate_library, open_model_bytes,
+};
 use quickbrick_render::{
     Camera, CameraPreset, ConditionalLineVertex, EdgeVertex, GroundConfig, GroundMode, MeshVertex, RenderInstance,
 };
@@ -30,9 +32,34 @@ enum CameraFit {
     KeepView,
 }
 
+/// Flattened part meshes by lower-case part name, kept across scene rebuilds so each part is
+/// flattened once per session rather than once per placement on every load or reload.
+#[derive(Default)]
+struct PartMeshCache {
+    /// `None` records a part that could not be flattened, so it is not retried.
+    meshes: HashMap<String, Option<Arc<FlattenedMesh>>>,
+    /// Number of times a part was actually flattened.
+    flatten_count: usize,
+}
+
+impl PartMeshCache {
+    /// The flattened mesh for `key`, flattening it through `resolver` on first use.
+    fn get<R: PartResolver>(&mut self, key: &str, resolver: Option<&R>) -> Option<Arc<FlattenedMesh>> {
+        if let Some(mesh) = self.meshes.get(key) {
+            return mesh.clone();
+        }
+        let resolver = resolver?;
+        self.flatten_count += 1;
+        let mesh = flatten_part(key, ColorId::MAIN, resolver).ok().map(Arc::new);
+        self.meshes.insert(key.to_owned(), mesh.clone());
+        mesh
+    }
+}
+
 struct QuickBrickApp {
     model: Model,
     library: Option<PartIndex>,
+    part_meshes: PartMeshCache,
     colors: ColorTable,
     camera: Camera,
     ground: GroundConfig,
@@ -71,6 +98,7 @@ impl QuickBrickApp {
         Self {
             model: Model::new(),
             library,
+            part_meshes: PartMeshCache::default(),
             colors,
             camera: Camera::default(),
             ground: GroundConfig::default(),
@@ -125,10 +153,7 @@ impl QuickBrickApp {
 
         for placement in self.model.placements() {
             let key = placement.part.as_str().to_ascii_lowercase();
-            let flattened = self
-                .library
-                .as_ref()
-                .and_then(|idx| flatten_part(&key, ColorId::MAIN, idx).ok());
+            let flattened = self.part_meshes.get(&key, self.library.as_ref());
 
             let mesh_id = if let Some(&id) = part_to_mesh.get(&key) {
                 id
@@ -161,7 +186,7 @@ impl QuickBrickApp {
                 transform: placement.transform,
             });
 
-            if let Some(mesh) = &flattened {
+            if let Some(mesh) = flattened.as_deref() {
                 for e in &mesh.edges {
                     let color = line_rgba(&self.colors, e.color, e.main_color, placement.color);
                     let v1 = placement.transform.transform_point3(e.v1);
@@ -402,6 +427,30 @@ mod tests {
 
     const ONE_BRICK: &str = "1 4 0 0 0 1 0 0 0 1 0 0 0 1 3001.dat\n";
     const TWO_BRICKS: &str = "1 4 0 0 0 1 0 0 0 1 0 0 0 1 3001.dat\n1 4 400 0 0 1 0 0 0 1 0 0 0 1 3001.dat\n";
+
+    #[test]
+    fn each_part_is_flattened_once_across_placements_and_rebuilds() {
+        use quickbrick_ldraw::{MemoryResolver, parse_str};
+
+        let mut resolver = MemoryResolver::new();
+        resolver.insert(
+            "a.dat",
+            parse_str("0 a\n3 16 0 0 0 1 0 0 0 1 0\n", Some("a.dat")).unwrap(),
+        );
+        let mut cache = PartMeshCache::default();
+        for _ in 0..5 {
+            let mesh = cache.get("a.dat", Some(&resolver)).unwrap();
+            assert_eq!(mesh.triangles.len(), 1);
+        }
+        assert!(cache.get("missing.dat", Some(&resolver)).is_none());
+        assert!(cache.get("missing.dat", Some(&resolver)).is_none());
+        assert_eq!(cache.flatten_count, 2);
+
+        // Without a library nothing is flattened or cached.
+        let mut empty = PartMeshCache::default();
+        assert!(empty.get::<MemoryResolver>("a.dat", None).is_none());
+        assert_eq!(empty.flatten_count, 0);
+    }
 
     #[test]
     fn opening_a_file_fits_the_camera_but_a_reload_keeps_the_view() {
