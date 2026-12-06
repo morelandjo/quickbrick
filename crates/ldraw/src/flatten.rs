@@ -14,7 +14,8 @@ pub struct FlattenedTriangle {
     pub color: ColorId,
     pub vertices: [Vec3; 3],
     pub normal: Vec3,
-    /// `true` if BFC culling applies; `false` if emitted while BFC clipping was disabled (`NOCLIP` / uncertified).
+    /// `true` if BFC culling applies: every file from the top part down to this triangle is
+    /// certified with clipping on. `false` if this file or any ancestor was uncertified or `NOCLIP`.
     pub bfc_culled: bool,
 }
 
@@ -156,6 +157,7 @@ fn flatten_root<R: PartResolver>(
         Affine3A::IDENTITY,
         root_color,
         false,
+        true,
         &mut stack,
         resolver,
         &mut mesh,
@@ -225,6 +227,7 @@ fn flatten_file<R: PartResolver>(
     transform: Affine3A,
     parent_color: ColorId,
     invert_all: bool,
+    parent_culled: bool,
     stack: &mut Vec<String>,
     resolver: &R,
     out: &mut FlattenedMesh,
@@ -246,6 +249,10 @@ fn flatten_file<R: PartResolver>(
                 // flips it again (XOR).
                 let child_invert = invert_all ^ invert_next ^ det_neg;
                 let child_color = resolve_line_color(sub.color, parent_color);
+                // LDraw BFC spec: culling applies to a sub-file only if every file on the chain
+                // from the top part down is certified with clipping on at the point of reference.
+                // An uncertified or NOCLIP parent turns culling off for its children.
+                let child_culled = parent_culled && bfc.is_culled();
 
                 out.subfile_refs.push(SubfileVisit {
                     part: PartId::new(normalise_part_name(&sub.file)),
@@ -276,6 +283,7 @@ fn flatten_file<R: PartResolver>(
                         composed,
                         child_color,
                         child_invert,
+                        child_culled,
                         stack,
                         resolver,
                         out,
@@ -292,6 +300,7 @@ fn flatten_file<R: PartResolver>(
                         composed,
                         child_color,
                         child_invert,
+                        child_culled,
                         stack,
                         resolver,
                         out,
@@ -319,7 +328,7 @@ fn flatten_file<R: PartResolver>(
                 let p1 = transform.transform_point3(Vec3::from_array(tri.v2));
                 let p2 = transform.transform_point3(Vec3::from_array(tri.v3));
                 let flip = (bfc.winding == Winding::Cw) ^ invert_all;
-                emit_triangle(out, color, p0, p1, p2, flip, bfc.is_culled());
+                emit_triangle(out, color, p0, p1, p2, flip, parent_culled && bfc.is_culled());
             }
             Line::Quad(quad) => {
                 bfc.invert_next = false;
@@ -329,8 +338,8 @@ fn flatten_file<R: PartResolver>(
                 let p2 = transform.transform_point3(Vec3::from_array(quad.v3));
                 let p3 = transform.transform_point3(Vec3::from_array(quad.v4));
                 let flip = (bfc.winding == Winding::Cw) ^ invert_all;
-                emit_triangle(out, color, p0, p1, p2, flip, bfc.is_culled());
-                emit_triangle(out, color, p0, p2, p3, flip, bfc.is_culled());
+                emit_triangle(out, color, p0, p1, p2, flip, parent_culled && bfc.is_culled());
+                emit_triangle(out, color, p0, p2, p3, flip, parent_culled && bfc.is_culled());
             }
             Line::OptionalLine(opt) => {
                 bfc.invert_next = false;

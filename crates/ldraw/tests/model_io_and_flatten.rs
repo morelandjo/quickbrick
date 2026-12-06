@@ -201,3 +201,38 @@ fn flatten_accepts_diamond_references() {
     assert_eq!(mesh.triangles.len(), 2);
     assert_eq!(mesh.subfile_refs.len(), 4);
 }
+
+#[test]
+fn bfc_culling_requires_whole_chain_certified() {
+    let mut resolver = MemoryResolver::new();
+    let prim = "0 Certified primitive\n0 BFC CERTIFY CCW\n3 16 0 0 0 10 0 0 0 0 10\n";
+    resolver.insert("p/prim.dat", parse_str(prim, Some("p/prim.dat")).unwrap());
+
+    // Uncertified part referencing a certified primitive: not culled.
+    let uncertified = "0 Uncertified part\n1 16 0 0 0 1 0 0 0 1 0 0 0 1 p\\prim.dat\n";
+    resolver.insert("unc.dat", parse_str(uncertified, Some("unc.dat")).unwrap());
+    let mesh = flatten_part("unc.dat", ColorId(4), &resolver).unwrap();
+    assert_eq!(mesh.triangles.len(), 1);
+    assert!(!mesh.triangles[0].bfc_culled);
+
+    // Certified part: reference under NOCLIP is not culled, reference after CLIP is.
+    let noclip = "\
+0 Certified part with NOCLIP
+0 BFC CERTIFY CCW
+0 BFC NOCLIP
+1 16 0 0 0 1 0 0 0 1 0 0 0 1 p\\prim.dat
+0 BFC CLIP
+1 16 0 0 0 1 0 0 0 1 0 0 0 1 p\\prim.dat
+";
+    resolver.insert("noclip.dat", parse_str(noclip, Some("noclip.dat")).unwrap());
+    let mesh = flatten_part("noclip.dat", ColorId(4), &resolver).unwrap();
+    assert_eq!(mesh.triangles.len(), 2);
+    assert!(!mesh.triangles[0].bfc_culled);
+    assert!(mesh.triangles[1].bfc_culled);
+
+    // Grandchild: certified top -> uncertified middle -> certified primitive is not culled.
+    let top = "0 Top\n0 BFC CERTIFY CCW\n1 16 0 0 0 1 0 0 0 1 0 0 0 1 unc.dat\n";
+    resolver.insert("top.dat", parse_str(top, Some("top.dat")).unwrap());
+    let mesh = flatten_part("top.dat", ColorId(4), &resolver).unwrap();
+    assert!(!mesh.triangles[0].bfc_culled);
+}
