@@ -224,12 +224,70 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 }
 ";
 
+/// Smallest line vertex buffer allocated, in bytes.
+const MIN_LINE_BUFFER_BYTES: u64 = 4096;
+
+/// A vertex buffer that is kept between uploads and only reallocated, doubling, when the data no
+/// longer fits.
+#[derive(Default)]
+struct GrowthBuffer {
+    buffer: Option<wgpu::Buffer>,
+    capacity: u64,
+    /// Number of vertices last uploaded.
+    count: u32,
+}
+
+impl GrowthBuffer {
+    /// Upload `bytes` holding `count` vertices. Returns `true` if a new buffer was allocated.
+    fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, label: &str, bytes: &[u8], count: u32) -> bool {
+        self.count = count;
+        if bytes.is_empty() {
+            return false;
+        }
+        let needed = bytes.len() as u64;
+        let mut allocated = false;
+        if self.buffer.is_none() || needed > self.capacity {
+            let mut capacity = self.capacity.max(MIN_LINE_BUFFER_BYTES);
+            while capacity < needed {
+                capacity = capacity.saturating_mul(2);
+            }
+            self.buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: capacity,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+            self.capacity = capacity;
+            allocated = true;
+        }
+        if let Some(buffer) = &self.buffer {
+            queue.write_buffer(buffer, 0, bytes);
+        }
+        allocated
+    }
+
+    /// The uploaded buffer and vertex count, if anything was uploaded.
+    fn get(&self) -> Option<(&wgpu::Buffer, u32)> {
+        match &self.buffer {
+            Some(buffer) if self.count > 0 => Some((buffer, self.count)),
+            _ => None,
+        }
+    }
+}
+
 /// GPU renderer for type-2 edge lines, type-5 conditional lines, and ground grid lines.
+///
+/// Line vertices are uploaded with [`LineRenderer::upload`] into buffers the renderer keeps, so
+/// a frame that draws the same lines again allocates and uploads nothing.
 pub struct LineRenderer {
     edge_pipeline: wgpu::RenderPipeline,
     cond_pipeline: wgpu::RenderPipeline,
     camera_buffer: wgpu::Buffer,
     camera_bind_group: wgpu::BindGroup,
+    edges: GrowthBuffer,
+    conds: GrowthBuffer,
+    /// Number of vertex buffers created by [`LineRenderer::upload`] so far.
+    allocations: u64,
 }
 
 impl LineRenderer {
@@ -356,7 +414,52 @@ impl LineRenderer {
             cond_pipeline,
             camera_buffer,
             camera_bind_group,
+            edges: GrowthBuffer::default(),
+            conds: GrowthBuffer::default(),
+            allocations: 0,
         }
+    }
+
+    /// Replace the edge and conditional line vertices drawn by [`LineRenderer::draw`]. Call it
+    /// only when the lines change; the buffers are reused and grow only when the data outgrows
+    /// them.
+    pub fn upload(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        edges: &[EdgeVertex],
+        conds: &[ConditionalLineVertex],
+    ) {
+        let edge_count = u32::try_from(edges.len()).unwrap_or(u32::MAX);
+        let cond_count = u32::try_from(conds.len()).unwrap_or(u32::MAX);
+        if self.edges.upload(
+            device,
+            queue,
+            "quickbrick-edge-buf",
+            bytemuck::cast_slice(edges),
+            edge_count,
+        ) {
+            self.allocations += 1;
+        }
+        if self.conds.upload(
+            device,
+            queue,
+            "quickbrick-cond-buf",
+            bytemuck::cast_slice(conds),
+            cond_count,
+        ) {
+            self.allocations += 1;
+        }
+    }
+
+    /// Number of vertex buffers [`LineRenderer::upload`] has created so far.
+    pub fn allocations(&self) -> u64 {
+        self.allocations
+    }
+
+    /// Number of `(edge, conditional)` line vertices last uploaded.
+    pub fn vertex_counts(&self) -> (u32, u32) {
+        (self.edges.count, self.conds.count)
     }
 
     /// Update the line camera uniform for the current frame.
@@ -367,24 +470,16 @@ impl LineRenderer {
         queue.write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&uniform));
     }
 
-    /// Draw edge lines and conditional lines into an active render pass (that has a depth buffer).
-    pub fn draw<'a>(
-        &'a self,
-        pass: &mut wgpu::RenderPass<'a>,
-        edge_buf: Option<(&'a wgpu::Buffer, u32)>,
-        cond_buf: Option<(&'a wgpu::Buffer, u32)>,
-    ) {
+    /// Draw the uploaded edge and conditional lines into an active render pass that has a depth
+    /// buffer.
+    pub fn draw<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
         pass.set_bind_group(0, &self.camera_bind_group, &[]);
-        if let Some((buf, count)) = edge_buf
-            && count > 0
-        {
+        if let Some((buf, count)) = self.edges.get() {
             pass.set_pipeline(&self.edge_pipeline);
             pass.set_vertex_buffer(0, buf.slice(..));
             pass.draw(0..count, 0..1);
         }
-        if let Some((buf, count)) = cond_buf
-            && count > 0
-        {
+        if let Some((buf, count)) = self.conds.get() {
             pass.set_pipeline(&self.cond_pipeline);
             pass.set_vertex_buffer(0, buf.slice(..));
             pass.draw(0..count, 0..1);
@@ -395,7 +490,7 @@ impl LineRenderer {
     /// colour + depth target (preserving existing colour and depth contents).
     #[allow(clippy::too_many_arguments)]
     pub fn render_overlay(
-        &self,
+        &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         color_view: &wgpu::TextureView,
@@ -409,21 +504,7 @@ impl LineRenderer {
             return;
         }
         self.update_camera(queue, camera, aspect);
-
-        let edge_buf = (!edges.is_empty()).then(|| {
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("quickbrick-edge-buf"),
-                contents: bytemuck::cast_slice(edges),
-                usage: wgpu::BufferUsages::VERTEX,
-            })
-        });
-        let cond_buf = (!conds.is_empty()).then(|| {
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("quickbrick-cond-buf"),
-                contents: bytemuck::cast_slice(conds),
-                usage: wgpu::BufferUsages::VERTEX,
-            })
-        });
+        self.upload(device, queue, edges, conds);
 
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("quickbrick-lines-encoder"),
@@ -452,11 +533,7 @@ impl LineRenderer {
                 timestamp_writes: None,
                 multiview_mask: None,
             });
-            self.draw(
-                &mut pass,
-                edge_buf.as_ref().map(|b| (b, edges.len() as u32)),
-                cond_buf.as_ref().map(|b| (b, conds.len() as u32)),
-            );
+            self.draw(&mut pass);
         }
         queue.submit(Some(encoder.finish()));
     }

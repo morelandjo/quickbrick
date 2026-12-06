@@ -378,7 +378,7 @@ fn edge_and_conditional_lines_snapshot() {
 
     let target = OffscreenTarget::new(&ctx.device, 128, 128);
     let mut renderer = InstancedRenderer::new(&ctx.device, target.format);
-    let line_renderer = LineRenderer::new(&ctx.device, target.format, 1);
+    let mut line_renderer = LineRenderer::new(&ctx.device, target.format, 1);
 
     let box_mesh = GpuMesh::from_box(
         &ctx.device,
@@ -437,6 +437,7 @@ fn edge_and_conditional_lines_snapshot() {
     camera.set_preset(CameraPreset::Front);
     camera.fit_to_bounds(Vec3::splat(-20.0), Vec3::splat(20.0), 1.0);
 
+    line_renderer.upload(&ctx.device, &ctx.queue, &edges, &conds);
     renderer.render_scene(
         &ctx.device,
         &ctx.queue,
@@ -454,8 +455,6 @@ fn edge_and_conditional_lines_snapshot() {
         &[box_mesh],
         &instances,
         Some(&line_renderer),
-        &edges,
-        &conds,
     );
 
     let rgba = target.read_rgba(&ctx).unwrap();
@@ -508,7 +507,7 @@ fn hidden_back_edges_stay_hidden_when_viewed_from_far_away() {
 
     let target = OffscreenTarget::new(&ctx.device, 128, 128);
     let mut renderer = InstancedRenderer::new(&ctx.device, target.format);
-    let line_renderer = LineRenderer::new(&ctx.device, target.format, 1);
+    let mut line_renderer = LineRenderer::new(&ctx.device, target.format, 1);
 
     let box_mesh = GpuMesh::from_box(
         &ctx.device,
@@ -562,6 +561,7 @@ fn hidden_back_edges_stay_hidden_when_viewed_from_far_away() {
         fov_y_radians: (2.0 * (45.0_f32 / 4000.0).atan()).max(1e-3),
     };
 
+    line_renderer.upload(&ctx.device, &ctx.queue, &edges, &[]);
     renderer.render_scene(
         &ctx.device,
         &ctx.queue,
@@ -579,8 +579,6 @@ fn hidden_back_edges_stay_hidden_when_viewed_from_far_away() {
         &[box_mesh],
         &instances,
         Some(&line_renderer),
-        &edges,
-        &[],
     );
 
     let rgba = target.read_rgba(&ctx).unwrap();
@@ -624,4 +622,58 @@ fn hidden_back_edges_stay_hidden_when_viewed_from_far_away() {
         magenta_pixels, 0,
         "hidden back edges showed through the box from far away"
     );
+}
+
+#[test]
+fn line_renderer_reuses_vertex_buffers_between_uploads() {
+    let ctx = match HeadlessContext::new() {
+        Ok(ctx) => ctx,
+        Err(err) => {
+            if cfg!(target_os = "linux") && std::env::var_os("CI").is_some() {
+                panic!("headless wgpu context failed in Linux CI: {err}");
+            }
+            eprintln!("skipping line buffer reuse test (no adapter locally): {err}");
+            return;
+        }
+    };
+    let mut lines = LineRenderer::new(&ctx.device, wgpu::TextureFormat::Rgba8Unorm, 1);
+    let edges = |n: usize| -> Vec<EdgeVertex> {
+        (0..n)
+            .map(|i| EdgeVertex {
+                position: [i as f32, 0.0, 0.0],
+                color: [0.0, 0.0, 0.0, 1.0],
+            })
+            .collect()
+    };
+    let conds = |n: usize| -> Vec<ConditionalLineVertex> {
+        (0..n)
+            .flat_map(|i| {
+                let x = i as f32;
+                ConditionalLineVertex::pair(
+                    Vec3::new(x, 0.0, 0.0),
+                    Vec3::new(x, 1.0, 0.0),
+                    Vec3::new(x + 1.0, 0.0, 0.0),
+                    Vec3::new(x + 1.0, 1.0, 0.0),
+                    [0.0, 0.0, 0.0, 1.0],
+                )
+            })
+            .collect()
+    };
+
+    lines.upload(&ctx.device, &ctx.queue, &edges(10), &conds(5));
+    assert_eq!(lines.allocations(), 2);
+    assert_eq!(lines.vertex_counts(), (10, 10));
+
+    // Same or smaller data reuses both buffers, and empty uploads allocate nothing.
+    lines.upload(&ctx.device, &ctx.queue, &edges(10), &conds(5));
+    lines.upload(&ctx.device, &ctx.queue, &edges(3), &[]);
+    assert_eq!(lines.vertex_counts(), (3, 0));
+    assert_eq!(lines.allocations(), 2);
+
+    // Outgrowing the edge buffer reallocates only that buffer.
+    lines.upload(&ctx.device, &ctx.queue, &edges(10_000), &conds(5));
+    assert_eq!(lines.allocations(), 3);
+    assert_eq!(lines.vertex_counts(), (10_000, 10));
+    lines.upload(&ctx.device, &ctx.queue, &edges(10_000), &conds(5));
+    assert_eq!(lines.allocations(), 3);
 }

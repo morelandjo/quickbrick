@@ -67,8 +67,15 @@ pub struct ViewportResources {
     msaa_view: Option<wgpu::TextureView>,
     resolved_view: Option<wgpu::TextureView>,
     blit_bind_group: Option<wgpu::BindGroup>,
-    uploaded_version: u64,
+    /// Scene version and ground settings that `gpu_meshes`, `instances` and the line buffers
+    /// were last built for. Nothing is rebuilt or uploaded while they stay the same.
+    uploaded: Option<(u64, GroundConfig)>,
+    /// Scene version the part meshes in `gpu_meshes` were uploaded for.
+    meshes_version: Option<u64>,
+    /// One mesh per scene part, followed by the baseplate mesh when the baseplate is shown.
     gpu_meshes: Vec<GpuMesh>,
+    /// Scene instances, followed by the baseplate instance when the baseplate is shown.
+    instances: Vec<RenderInstance>,
 }
 
 impl ViewportResources {
@@ -152,8 +159,10 @@ impl ViewportResources {
             msaa_view: None,
             resolved_view: None,
             blit_bind_group: None,
-            uploaded_version: 0,
+            uploaded: None,
+            meshes_version: None,
             gpu_meshes: Vec::new(),
+            instances: Vec::new(),
         }
     }
 
@@ -216,28 +225,52 @@ impl ViewportResources {
         self.blit_bind_group = Some(blit_bg);
     }
 
-    fn sync_meshes(&mut self, device: &wgpu::Device, scene: &SceneData) {
-        if self.uploaded_version == scene.version && !self.gpu_meshes.is_empty() {
+    /// Upload meshes, instances and lines for `scene` with `ground`, only if either changed since
+    /// the last upload.
+    fn sync_scene(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, scene: &SceneData, ground: &GroundConfig) {
+        let key = (scene.version, *ground);
+        if self.uploaded == Some(key) {
             return;
         }
-        self.uploaded_version = scene.version;
-        self.gpu_meshes = scene
-            .mesh_vertices
-            .iter()
-            .enumerate()
-            .map(|(i, verts)| {
-                if verts.is_empty() {
-                    GpuMesh::from_box(
-                        device,
-                        &format!("fallback-box-{i}"),
-                        Vec3::new(-40.0, 0.0, -20.0),
-                        Vec3::new(40.0, 24.0, 20.0),
-                    )
-                } else {
-                    GpuMesh::from_vertices(device, &format!("part-mesh-{i}"), verts)
-                }
-            })
-            .collect();
+
+        if self.meshes_version == Some(scene.version) {
+            // Same parts; drop the old baseplate mesh, if any.
+            self.gpu_meshes.truncate(scene.mesh_vertices.len());
+        } else {
+            self.gpu_meshes = scene
+                .mesh_vertices
+                .iter()
+                .enumerate()
+                .map(|(i, verts)| {
+                    if verts.is_empty() {
+                        GpuMesh::from_box(
+                            device,
+                            &format!("fallback-box-{i}"),
+                            Vec3::new(-40.0, 0.0, -20.0),
+                            Vec3::new(40.0, 24.0, 20.0),
+                        )
+                    } else {
+                        GpuMesh::from_vertices(device, &format!("part-mesh-{i}"), verts)
+                    }
+                })
+                .collect();
+            self.meshes_version = Some(scene.version);
+        }
+
+        let (cx, cz) = scene.model_center_xz;
+        self.instances.clear();
+        self.instances.extend_from_slice(&scene.instances);
+        if ground.mode == GroundMode::Baseplate {
+            let (mesh, instance) = build_baseplate(device, ground, cx, cz, self.gpu_meshes.len());
+            self.gpu_meshes.push(mesh);
+            self.instances.push(instance);
+        }
+
+        let mut edges = build_ground_grid_vertices(ground, cx, cz);
+        edges.extend_from_slice(&scene.edges);
+        self.lines.upload(device, queue, &edges, &scene.conds);
+
+        self.uploaded = Some(key);
     }
 }
 
@@ -265,31 +298,7 @@ impl egui_wgpu::CallbackTrait for ViewportCallback {
         };
 
         res.ensure_targets(device, self.width, self.height);
-        res.sync_meshes(device, &self.scene);
-
-        let mut meshes_extra: Option<GpuMesh> = None;
-        let mut instances = self.scene.instances.clone();
-        if self.ground.mode == GroundMode::Baseplate {
-            let baseplate_id = res.gpu_meshes.len();
-            let (bp_mesh, bp_inst) = build_baseplate(
-                device,
-                &self.ground,
-                self.scene.model_center_xz.0,
-                self.scene.model_center_xz.1,
-                baseplate_id,
-            );
-            meshes_extra = Some(bp_mesh);
-            instances.push(bp_inst);
-        }
-
-        let mut all_edges =
-            build_ground_grid_vertices(&self.ground, self.scene.model_center_xz.0, self.scene.model_center_xz.1);
-        all_edges.extend_from_slice(&self.scene.edges);
-
-        // Temporarily append baseplate mesh if active so `InstancedRenderer` sees one contiguous slice.
-        if let Some(bp) = meshes_extra {
-            res.gpu_meshes.push(bp);
-        }
+        res.sync_scene(device, queue, &self.scene, &self.ground);
 
         if let (Some(resolved_view), Some(msaa_view)) = (&res.resolved_view, &res.msaa_view) {
             res.instanced.render_scene(
@@ -307,15 +316,9 @@ impl egui_wgpu::CallbackTrait for ViewportCallback {
                 },
                 &self.camera,
                 &res.gpu_meshes,
-                &instances,
+                &res.instances,
                 Some(&res.lines),
-                &all_edges,
-                &self.scene.conds,
             );
-        }
-
-        if self.ground.mode == GroundMode::Baseplate {
-            let _ = res.gpu_meshes.pop();
         }
 
         Vec::new()

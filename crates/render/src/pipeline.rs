@@ -2,7 +2,7 @@
 
 use crate::RenderStats;
 use crate::camera::Camera;
-use crate::lines::{ConditionalLineVertex, EdgeVertex, LineRenderer};
+use crate::lines::LineRenderer;
 use bytemuck::{Pod, Zeroable};
 use quickbrick_core::{Affine3A, ColorId, Mat4, Vec3};
 use std::collections::BTreeMap;
@@ -514,13 +514,13 @@ impl InstancedRenderer {
             meshes,
             instances,
             None,
-            &[],
-            &[],
         )
     }
 
-    /// Render instanced meshes plus optional edge lines and conditional lines in a single render
-    /// pass (supporting optional MSAA when `msaa_view` is `Some` and `color_view` is the resolve target).
+    /// Render instanced meshes plus the lines uploaded to `line_renderer` (see
+    /// [`LineRenderer::upload`]) in a single render pass, with optional MSAA when `msaa_view` is
+    /// `Some` and `color_view` is the resolve target. Reuses the renderer's instance buffer and
+    /// depth texture, and the line renderer's vertex buffers.
     #[allow(clippy::too_many_arguments)]
     pub fn render_scene(
         &mut self,
@@ -535,8 +535,6 @@ impl InstancedRenderer {
         meshes: &[GpuMesh],
         instances: &[RenderInstance],
         line_renderer: Option<&LineRenderer>,
-        edges: &[EdgeVertex],
-        conds: &[ConditionalLineVertex],
     ) -> RenderStats {
         let aspect = (width as f32) / (height.max(1) as f32);
         // Key light above, to the right of and in front of (-Z) the model, so the faces the Front
@@ -620,21 +618,6 @@ impl InstancedRenderer {
         if let Some(lr) = line_renderer {
             lr.update_camera(queue, camera, aspect);
         }
-        let edge_buf = (!edges.is_empty()).then(|| {
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("quickbrick-scene-edges"),
-                contents: bytemuck::cast_slice(edges),
-                usage: wgpu::BufferUsages::VERTEX,
-            })
-        });
-        let cond_buf = (!conds.is_empty()).then(|| {
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("quickbrick-scene-conds"),
-                contents: bytemuck::cast_slice(conds),
-                usage: wgpu::BufferUsages::VERTEX,
-            })
-        });
-
         let (attach_view, resolve_target) = match msaa_view {
             Some(msaa) if self.sample_count > 1 => (msaa, Some(color_view)),
             _ => (color_view, None),
@@ -697,11 +680,7 @@ impl InstancedRenderer {
             }
 
             if let Some(lr) = line_renderer {
-                lr.draw(
-                    &mut pass,
-                    edge_buf.as_ref().map(|b| (b, edges.len() as u32)),
-                    cond_buf.as_ref().map(|b| (b, conds.len() as u32)),
-                );
+                lr.draw(&mut pass);
             }
         }
 
