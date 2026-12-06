@@ -18,12 +18,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 const CACHE_MAGIC: &[u8; 4] = b"QBM1";
-const CACHE_VERSION: u32 = 1;
+/// Version 2 added the per-line main colour to edge and optional-line records.
+const CACHE_VERSION: u32 = 2;
 
 /// Version of the flattening output. Bump it whenever a change to `flatten.rs` (or anything it
 /// calls) changes the meshes it produces, so caches baked by older code are not reused. It is
 /// mixed into the release fingerprint, so a bump moves the cache to a new release directory.
-const FLATTEN_VERSION: u32 = 1;
+const FLATTEN_VERSION: u32 = 2;
 
 /// Summary statistics from a parallel batch bake.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -318,6 +319,7 @@ fn write_mesh_file(tmp: &Path, fingerprint: u64, mesh: &FlattenedMesh) -> std::i
         w.write_all(&(mesh.edges.len() as u32).to_le_bytes())?;
         for e in &mesh.edges {
             w.write_all(&e.color.0.to_le_bytes())?;
+            w.write_all(&e.main_color.0.to_le_bytes())?;
             write_vec3(&mut w, e.v1)?;
             write_vec3(&mut w, e.v2)?;
         }
@@ -326,6 +328,7 @@ fn write_mesh_file(tmp: &Path, fingerprint: u64, mesh: &FlattenedMesh) -> std::i
         w.write_all(&(mesh.optional_lines.len() as u32).to_le_bytes())?;
         for o in &mesh.optional_lines {
             w.write_all(&o.color.0.to_le_bytes())?;
+            w.write_all(&o.main_color.0.to_le_bytes())?;
             write_vec3(&mut w, o.v1)?;
             write_vec3(&mut w, o.v2)?;
             write_vec3(&mut w, o.c1)?;
@@ -349,10 +352,10 @@ fn write_mesh_file(tmp: &Path, fingerprint: u64, mesh: &FlattenedMesh) -> std::i
 
 /// Encoded size in bytes of one triangle record (color + 3 vertices + normal + culled flag).
 const TRI_RECORD: usize = 4 + 4 * 12 + 1;
-/// Encoded size in bytes of one edge record (color + 2 vertices).
-const EDGE_RECORD: usize = 4 + 2 * 12;
-/// Encoded size in bytes of one optional-line record (color + 4 vertices).
-const OPT_RECORD: usize = 4 + 4 * 12;
+/// Encoded size in bytes of one edge record (color + main color + 2 vertices).
+const EDGE_RECORD: usize = 4 + 4 + 2 * 12;
+/// Encoded size in bytes of one optional-line record (color + main color + 4 vertices).
+const OPT_RECORD: usize = 4 + 4 + 4 * 12;
 /// Minimum encoded size in bytes of one subfile record (name length + empty name + 12 floats).
 const SUBFILE_MIN_RECORD: usize = 4 + 12 * 4;
 
@@ -405,20 +408,34 @@ fn decode_cached_mesh(bytes: &[u8], expected_fingerprint: u64) -> Option<Flatten
     let mut edges = Vec::with_capacity(edge_len);
     for _ in 0..edge_len {
         let color = ColorId(r.u32()?);
+        let main_color = ColorId(r.u32()?);
         let v1 = r.vec3()?;
         let v2 = r.vec3()?;
-        edges.push(FlattenedEdge { color, v1, v2 });
+        edges.push(FlattenedEdge {
+            color,
+            main_color,
+            v1,
+            v2,
+        });
     }
 
     let opt_len = r.count(OPT_RECORD)?;
     let mut optional_lines = Vec::with_capacity(opt_len);
     for _ in 0..opt_len {
         let color = ColorId(r.u32()?);
+        let main_color = ColorId(r.u32()?);
         let v1 = r.vec3()?;
         let v2 = r.vec3()?;
         let c1 = r.vec3()?;
         let c2 = r.vec3()?;
-        optional_lines.push(FlattenedOptionalLine { color, v1, v2, c1, c2 });
+        optional_lines.push(FlattenedOptionalLine {
+            color,
+            main_color,
+            v1,
+            v2,
+            c1,
+            c2,
+        });
     }
 
     let sub_len = r.count(SUBFILE_MIN_RECORD)?;

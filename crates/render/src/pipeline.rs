@@ -2,6 +2,7 @@
 
 use crate::RenderStats;
 use crate::camera::Camera;
+use crate::lines::LineRenderer;
 use bytemuck::{Pod, Zeroable};
 use quickbrick_core::{Affine3A, ColorId, Mat4, Vec3};
 use std::collections::BTreeMap;
@@ -267,6 +268,7 @@ pub struct InstancedRenderer {
     depth: Option<DepthTarget>,
     /// Number of GPU buffers and textures created by [`InstancedRenderer::render`] so far.
     frame_allocations: u64,
+    sample_count: u32,
 }
 
 struct DepthTarget {
@@ -282,7 +284,28 @@ const MIN_INSTANCE_CAPACITY: u64 = 64;
 impl InstancedRenderer {
     pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
+    /// Depth bias that pushes mesh faces back so the edge and conditional lines lying on them
+    /// win the depth test (classic polygon offset for hidden-line drawing).
+    ///
+    /// Both terms are relative to the face's own depth: the constant term is in units of the depth
+    /// format's precision at the face's depth, and the slope term scales with how fast the face's
+    /// depth changes per pixel. So the offset tracks depth precision at any camera distance and
+    /// near plane, and grows for faces seen at grazing angles, where lines would otherwise fight
+    /// the face. A fixed offset in clip space grows as `depth^2 / near` in view space instead, and
+    /// from far away it exceeds a brick's depth so hidden back edges show through. WebGPU allows
+    /// depth bias only on triangle pipelines, which is why it sits on the faces, not the lines.
+    pub const FACE_DEPTH_BIAS: wgpu::DepthBiasState = wgpu::DepthBiasState {
+        constant: 4,
+        slope_scale: 1.5,
+        clamp: 0.0,
+    };
+
     pub fn new(device: &wgpu::Device, color_format: wgpu::TextureFormat) -> Self {
+        Self::new_with_msaa(device, color_format, 1)
+    }
+
+    pub fn new_with_msaa(device: &wgpu::Device, color_format: wgpu::TextureFormat, sample_count: u32) -> Self {
+        let sample_count = sample_count.max(1);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("quickbrick-instanced-mesh-shader"),
             source: wgpu::ShaderSource::Wgsl(INSTANCED_MESH_WGSL.into()),
@@ -326,7 +349,7 @@ impl InstancedRenderer {
             immediate_size: 0,
         });
 
-        let make_pipeline = |label: &str, blend: wgpu::BlendState, depth_write: bool| {
+        let make_pipeline = |label: &str, blend: wgpu::BlendState, depth_write: bool, bias: wgpu::DepthBiasState| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&pipeline_layout),
@@ -356,19 +379,30 @@ impl InstancedRenderer {
                     depth_write_enabled: Some(depth_write),
                     depth_compare: Some(wgpu::CompareFunction::Less),
                     stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
+                    bias,
                 }),
-                multisample: wgpu::MultisampleState::default(),
+                multisample: wgpu::MultisampleState {
+                    count: sample_count,
+                    ..wgpu::MultisampleState::default()
+                },
                 multiview_mask: None,
                 cache: None,
             })
         };
 
-        let opaque_pipeline = make_pipeline("quickbrick-opaque-pipeline", wgpu::BlendState::REPLACE, true);
+        let opaque_pipeline = make_pipeline(
+            "quickbrick-opaque-pipeline",
+            wgpu::BlendState::REPLACE,
+            true,
+            Self::FACE_DEPTH_BIAS,
+        );
+        // Same bias as the opaque faces, so a transparent face coplanar with an opaque one keeps
+        // losing the depth test exactly as it would without bias.
         let transparent_pipeline = make_pipeline(
             "quickbrick-transparent-pipeline",
             wgpu::BlendState::ALPHA_BLENDING,
             false,
+            Self::FACE_DEPTH_BIAS,
         );
 
         Self {
@@ -380,7 +414,12 @@ impl InstancedRenderer {
             instance_capacity: 0,
             depth: None,
             frame_allocations: 0,
+            sample_count,
         }
+    }
+
+    pub const fn sample_count(&self) -> u32 {
+        self.sample_count
     }
 
     /// Capacity of the persistent instance buffer, in instances (`0` before the first draw).
@@ -432,7 +471,7 @@ impl InstancedRenderer {
                     depth_or_array_layers: 1,
                 },
                 mip_level_count: 1,
-                sample_count: 1,
+                sample_count: self.sample_count,
                 dimension: wgpu::TextureDimension::D2,
                 format: Self::DEPTH_FORMAT,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -462,6 +501,40 @@ impl InstancedRenderer {
         camera: &Camera,
         meshes: &[GpuMesh],
         instances: &[RenderInstance],
+    ) -> RenderStats {
+        self.render_scene(
+            device,
+            queue,
+            color_view,
+            None,
+            width,
+            height,
+            clear_color,
+            camera,
+            meshes,
+            instances,
+            None,
+        )
+    }
+
+    /// Render instanced meshes plus the lines uploaded to `line_renderer` (see
+    /// [`LineRenderer::upload`]) in a single render pass, with optional MSAA when `msaa_view` is
+    /// `Some` and `color_view` is the resolve target. Reuses the renderer's instance buffer and
+    /// depth texture, and the line renderer's vertex buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_scene(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        color_view: &wgpu::TextureView,
+        msaa_view: Option<&wgpu::TextureView>,
+        width: u32,
+        height: u32,
+        clear_color: wgpu::Color,
+        camera: &Camera,
+        meshes: &[GpuMesh],
+        instances: &[RenderInstance],
+        line_renderer: Option<&LineRenderer>,
     ) -> RenderStats {
         let aspect = (width as f32) / (height.max(1) as f32);
         // Key light above, to the right of and in front of (-Z) the model, so the faces the Front
@@ -542,6 +615,14 @@ impl InstancedRenderer {
             self.instance_buffer.as_ref()
         };
 
+        if let Some(lr) = line_renderer {
+            lr.update_camera(queue, camera, aspect);
+        }
+        let (attach_view, resolve_target) = match msaa_view {
+            Some(msaa) if self.sample_count > 1 => (msaa, Some(color_view)),
+            _ => (color_view, None),
+        };
+
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("quickbrick-instanced-encoder"),
         });
@@ -551,9 +632,9 @@ impl InstancedRenderer {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("quickbrick-instanced-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: color_view,
+                    view: attach_view,
                     depth_slice: None,
-                    resolve_target: None,
+                    resolve_target,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(clear_color),
                         store: wgpu::StoreOp::Store,
@@ -596,6 +677,10 @@ impl InstancedRenderer {
                         draw_calls += 1;
                     }
                 }
+            }
+
+            if let Some(lr) = line_renderer {
+                lr.draw(&mut pass);
             }
         }
 

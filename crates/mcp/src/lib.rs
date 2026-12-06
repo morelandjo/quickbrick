@@ -153,6 +153,43 @@ mod tests {
     }
 
     #[test]
+    fn saving_replaces_the_file_by_rename_and_leaves_no_temp_files() {
+        let dir = temp_dir("atomic-save");
+        let target = dir.join("model.mpd");
+        fs::write(&target, "0 old contents\n").unwrap();
+        let mut session = ModelSession::new(None);
+        session.new_model(Some(&target), true).unwrap();
+        session.save_model(None, false).unwrap();
+        session.save_model(None, false).unwrap();
+
+        let text = fs::read_to_string(&target).unwrap();
+        assert!(text.contains("0 FILE"), "{text}");
+        let names: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["model.mpd"], "temporary save files left behind");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn colliding_pairs_reports_overlapping_placements_only() {
+        let mut session = ModelSession::new(None);
+        session
+            .add_part("3001.dat", 4, [0.0, 0.0, 0.0], 0.0, false, true)
+            .unwrap();
+        session
+            .add_part("3001.dat", 4, [80.0, 0.0, 0.0], 0.0, false, true)
+            .unwrap();
+        assert!(session.colliding_pairs().is_empty());
+        // Overlaps the first brick by half its length.
+        session
+            .add_part("3001.dat", 4, [40.0, 0.0, 0.0], 0.0, false, false)
+            .unwrap();
+        assert_eq!(session.colliding_pairs(), [(1, 3), (2, 3)]);
+    }
+
+    #[test]
     fn root_confines_paths_after_canonicalisation() {
         let base = temp_dir("root");
         let root = base.join("root");
