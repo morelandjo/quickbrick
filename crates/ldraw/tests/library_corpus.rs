@@ -136,9 +136,16 @@ fn flattens_3001_from_complete_zip() {
     let index = PartIndex::build(source).unwrap();
 
     let mesh = flatten_part("3001.dat", ColorId(4), &index).unwrap();
-    // 3001.dat (2x4 brick) has 8 studs and hundreds of triangles/edges.
-    assert!(mesh.triangles.len() > 200, "triangles: {}", mesh.triangles.len());
-    assert!(mesh.edges.len() > 100, "edges: {}", mesh.edges.len());
+    // Exact counts for 3001.dat (2x4 brick) from the official library, 3001.dat header
+    // `!LDRAW_ORG Part UPDATE 2026-11` (complete.zip with LDConfig `UPDATE 2026-11-09`).
+    // Derived by flattening 3001.dat with this crate (`flatten_part`, recursing through all
+    // sub-parts and primitives, quads split into two triangles) and printing the lengths of
+    // `triangles`, `edges` and `optional_lines`; two separate release runs gave identical
+    // numbers. If a library update changes 3001.dat or a primitive it uses, re-derive them.
+    assert_eq!(mesh.triangles.len(), 700, "triangles");
+    assert_eq!(mesh.edges.len(), 472, "edges");
+    assert_eq!(mesh.optional_lines.len(), 224, "conditional lines");
+    assert_eq!(mesh.subfile_refs.len(), 67, "sub-file references");
 
     let stud_refs = mesh
         .subfile_refs
