@@ -3792,8 +3792,8 @@ name = "xtask"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "quickbrick-ldraw",
  "serde_json",
- "ureq",
 ]
 
 [[package]]

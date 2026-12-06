@@ -4,7 +4,18 @@ use crate::library::{LibraryError, LibrarySource};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use thiserror::Error;
+
+/// Limit for DNS resolution of the download host.
+const RESOLVE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Limit for establishing the connection, including the TLS handshake.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Limit for receiving the complete response headers after the request is sent.
+const RESPONSE_HEADERS_TIMEOUT: Duration = Duration::from_secs(60);
+/// Limit for each individual socket read. A stalled transfer fails after this long with no
+/// data; the overall transfer time is deliberately unbounded because `complete.zip` is ~130 MB.
+const PER_READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Official LDraw `complete.zip` download URL.
 pub const LDRAW_COMPLETE_ZIP_URL: &str = "https://library.ldraw.org/library/updates/complete.zip";
@@ -61,8 +72,7 @@ where
         Err(_) => 0,
     };
 
-    let config = ureq::Agent::config_builder().http_status_as_error(false).build();
-    let agent = ureq::Agent::new_with_config(config);
+    let agent = download_agent();
 
     let mut req = agent.get(url);
     if existing_len > 0 {
@@ -171,6 +181,20 @@ pub fn use_existing_library(path: &Path) -> Result<LibrarySource, DownloadError>
         verify_zip(zip_path)?;
     }
     Ok(source)
+}
+
+/// HTTP agent with connect and per-read timeouts but no overall (global or body) limit.
+fn download_agent() -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_resolve(Some(RESOLVE_TIMEOUT))
+        .timeout_connect(Some(CONNECT_TIMEOUT))
+        .timeout_recv_response(Some(RESPONSE_HEADERS_TIMEOUT))
+        .timeout_per_read(Some(PER_READ_TIMEOUT))
+        .timeout_global(None)
+        .timeout_recv_body(None)
+        .build();
+    ureq::Agent::new_with_config(config)
 }
 
 fn part_file_path(dest: &Path) -> PathBuf {
