@@ -10,11 +10,13 @@ QuickBrick is licensed MIT OR Apache-2.0. To keep it that way, and to stay clear
 
 3. **Proprietary formats.** We interoperate with proprietary file formats only through specifications that are publicly documented, or that were independently worked out from sample files. Write the findings up in `docs/formats/` before implementing anything.
 
-4. **GPL code.** Code under the GPL (LeoCAD, for example) may be read for ideas, but never copied, translated or closely paraphrased. QuickBrick is MIT/Apache-2.0 and cannot take GPL code.
+4. **No proprietary data.** Never extract, copy, convert or consult data files bundled with proprietary tools: Stud.io's connectivity, collider, element and part-mapping data, its BrickLink-specific ("UnOfficial") parts, palettes, or renderer assets. Our connectivity data is inferred from LDraw primitives and written by hand. Parts come from the official LDraw library only.
 
-5. **AI-assisted work.** AI-assisted contributions follow the same rules. Do not paste proprietary or decompiled code into an assistant, and do not accept output you suspect was derived from it. You are responsible for what you submit.
+5. **GPL code.** Code under the GPL (LeoCAD, for example) may be read for ideas, but never copied, translated or closely paraphrased. QuickBrick is MIT/Apache-2.0 and cannot take GPL code.
 
-6. **Pull requests.** Every pull request must tick the clean-room checkbox in the template. If you are unsure, say so in the PR and a maintainer will add the `clean-room-review` label.
+6. **AI-assisted work.** AI-assisted contributions follow the same rules. Do not paste proprietary or decompiled code into an assistant, and do not accept output you suspect was derived from it. You are responsible for what you submit.
+
+7. **Pull requests.** Every pull request must tick the clean-room checkbox in the template. If you are unsure, say so in the PR and a maintainer will add the `clean-room-review` label.
 
 ## What is fine
 

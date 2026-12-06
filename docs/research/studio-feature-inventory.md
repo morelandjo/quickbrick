@@ -185,11 +185,17 @@ data was copied (see [CLEAN_ROOM.md](../../CLEAN_ROOM.md)).
 | Bundled third-party libraries (by name) | Newtonsoft.Json, LiteDB (embedded database), Ionic.Zip, SharpPDF (PDF output), Parabox.Stl (STL), LxfmlReader (LDD `.lxfml`), Serilog, UniTask, Zenject, DOTween, TextMeshPro |
 | Telemetry components (by name) | Snowplow tracker, Unity Analytics, Unity Cloud Diagnostics, crash and performance reporting modules |
 | Updater | Separate Unity-based patcher app |
+| Bundled parts data (entry counts from the macOS package listing) | `ldraw/parts` ~20.2k and `ldraw/p` ~2.7k (standard LDraw library); `ldraw/UnOfficial` ~30.4k (BrickLink-specific parts); `ldraw/connectivity` ~9.3k and `ldraw/collider` ~10.8k (BrickLink connection and collision data); `data/` with element info, an LDraw-to-LXFML mapping, split/merge rules and custom colours |
+| Bundled renderer | `PhotoRealisticRenderer/` (Eyesight, HDR environment maps, ffmpeg libraries), about 150 MB |
+| Licence terms | The bundled software licence agreement prohibits reverse engineering, decompiling, disassembling, and separating the product into its component parts |
 
 What this means for QuickBrick:
 
 - **Footprint target:** a single native binary plus a downloaded parts cache, measured against the
   installer sizes above. Our scaffold's release binary is 11,886,048 bytes (measured 2026-12-05,
   placeholder window only).
+- **Connectivity data is ours to build.** Stud.io ships roughly 9.3k connectivity files; that scale is
+  our rough coverage target. QuickBrick infers connections from the LDraw primitives parts already use
+  (studs, anti-studs, axles, pins), plus hand-written overrides. Stud.io's data is not used.
 - **No telemetry by default.** Any future crash reporting is opt-in.
 - **Inventory additions:** STL export (P2) and UI localization (P2) were not in the tables above.
