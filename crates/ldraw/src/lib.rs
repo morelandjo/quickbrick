@@ -26,7 +26,10 @@ pub use flatten::{
     FlattenWarning, FlattenedEdge, FlattenedMesh, FlattenedOptionalLine, FlattenedTriangle, MemoryResolver,
     PartResolver, SubfileVisit, flatten_document, flatten_part,
 };
-pub use library::{LibraryError, LibrarySource, PartEntry, PartIndex, PartKind, locate_library};
+pub use library::{
+    LibraryError, LibrarySource, PartEntry, PartIndex, PartKind, SHADOW_ZIP_NAME, ShadowLibrary, locate_library,
+    locate_shadow_library,
+};
 pub use model_io::{open_model_bytes, open_model_document, open_model_str, save_model_document, save_model_mpd};
 pub use parser::{parse_bytes, parse_line, parse_str};
 pub use writer::{write_document, write_document_to, write_file_lines, write_line};
