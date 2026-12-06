@@ -18,16 +18,30 @@ Pass `--flatten` to flatten embedded MPD submodels into top-level placements bef
 
 ### `validate`
 
-Parse an `.ldr`/`.mpd` file and, when an LDraw library is available (via `--library`, `LDRAWDIR`,
-or the default local library path), check for missing part references and OBB collisions:
+Parse an `.ldr`/`.mpd` file and check it against an LDraw library (from `--library`,
+`QUICKBRICK_LDRAW_ZIP`, `QUICKBRICK_LDRAW_DIR`, `LDRAWDIR`, or the default local library paths)
+for missing part references, parts that fail to flatten, and OBB collisions:
 
 ```sh
 quickbrick-cli validate model.mpd
 quickbrick-cli validate model.mpd --library /path/to/complete.zip
 ```
 
-Exits with status `0` when valid and non-zero if parse errors, missing parts, or collisions are
-found.
+A library is required: if none is found, `validate` prints an error and exits non-zero rather
+than reporting the model as valid. The last line of output is a summary that starts with `OK`
+when every check passes and `INVALID` otherwise, for example:
+
+```text
+OK model.mpd: 2 placement(s), 0 missing part(s), 0 flatten error(s), 0 collision(s)
+INVALID model.mpd: 3 placement(s), 1 missing part(s), 0 flatten error(s), 1 collision(s)
+```
+
+Each missing part and flatten error is also listed on standard error. Collision boxes are the
+parts' body boxes: studs are cut off using the part's connectivity, so studs seated in the part
+above do not count as a collision.
+
+Exits with status `0` when valid and non-zero if parse errors, a missing library, missing parts,
+flatten errors, or collisions are found.
 
 ### `library fetch`
 

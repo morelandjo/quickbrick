@@ -3,7 +3,7 @@
 mod connectivity;
 
 use quickbrick_connect::{CollisionWorld, ConnectorKind, DEFAULT_INWARD_TOLERANCE, Obb, body_bounds, resolve_connectivity};
-use quickbrick_core::{Affine3A, ColorId, PartId};
+use quickbrick_core::{Affine3A, ColorId, Model, PartId};
 use quickbrick_ldraw::{
     DownloadProgress, LibrarySource, PartIndex, default_mesh_cache_dir, download_ldraw_library,
     download_shadow_library, flatten_part, locate_library, locate_shadow_library, open_model_bytes, parse_bytes,
@@ -185,9 +185,6 @@ fn run_validate(args: &[String]) -> ExitCode {
         }
     };
 
-    let mut missing_parts = 0usize;
-    let mut collisions = 0usize;
-
     let lib_source = match &library_path {
         Some(p) => match LibrarySource::from_path(p) {
             Ok(src) => Some(src),
@@ -199,57 +196,83 @@ fn run_validate(args: &[String]) -> ExitCode {
         None => locate_library(None),
     };
 
-    if let Some(source) = lib_source {
-        match PartIndex::build(source) {
-            Ok(index) => {
-                let mut world = CollisionWorld::new();
-                for placement in model.placements() {
-                    if index.get(placement.part.as_str()).is_none() {
-                        eprintln!("missing part: {}", placement.part.as_str());
-                        missing_parts += 1;
-                        continue;
-                    }
-                    if let Ok(mesh) = flatten_part(placement.part.as_str(), ColorId::MAIN, &index)
-                        && let Some((min, max)) = mesh.bounds
-                    {
-                        // Collide on the body box (studs cut off, D5 connectivity), not the mesh
-                        // bounds: studs sit inside the part above and must not count as overlap.
-                        let refs: Vec<(PartId, Affine3A)> = mesh
-                            .subfile_refs
-                            .iter()
-                            .map(|s| (s.part.clone(), s.transform))
-                            .collect();
-                        let conn = resolve_connectivity(placement.part.clone(), None, &refs, Some((min, max)), None);
-                        let (min, max) = body_bounds(min, max, &conn);
-                        let obb = Obb::from_local_bounds(min, max, placement.transform, DEFAULT_INWARD_TOLERANCE);
-                        let hits = world.query_colliding(&obb, Some(placement.id));
-                        if !hits.is_empty() {
-                            collisions += hits.len();
-                        }
-                        world.insert(placement.id, obb);
-                    }
-                }
-            }
-            Err(err) => {
-                eprintln!("quickbrick-cli validate: failed to index library: {err}");
-                return ExitCode::FAILURE;
-            }
+    validate_with_library(&input_path, &model, lib_source)
+}
+
+/// Check `model` for missing parts, parts that fail to flatten, and collisions against
+/// `lib_source`. A missing library is an error: without one nothing can be checked, so the
+/// model must not be reported as valid.
+fn validate_with_library(input_path: &Path, model: &Model, lib_source: Option<LibrarySource>) -> ExitCode {
+    let Some(source) = lib_source else {
+        eprintln!(
+            "quickbrick-cli validate: no LDraw library found; pass --library PATH, set LDRAWDIR, \
+             or run `quickbrick-cli library fetch`"
+        );
+        println!(
+            "INVALID {}: no LDraw library to check parts against",
+            input_path.display()
+        );
+        return ExitCode::FAILURE;
+    };
+
+    let index = match PartIndex::build(source) {
+        Ok(index) => index,
+        Err(err) => {
+            eprintln!("quickbrick-cli validate: failed to index library: {err}");
+            return ExitCode::FAILURE;
         }
+    };
+
+    let mut missing_parts = 0usize;
+    let mut flatten_errors = 0usize;
+    let mut collisions = 0usize;
+    let mut world = CollisionWorld::new();
+
+    for placement in model.placements() {
+        let part = placement.part.as_str();
+        if index.get(part).is_none() {
+            eprintln!("missing part: {part}");
+            missing_parts += 1;
+            continue;
+        }
+        let mesh = match flatten_part(part, ColorId::MAIN, &index) {
+            Ok(mesh) => mesh,
+            Err(err) => {
+                eprintln!("flatten error: {part}: {err}");
+                flatten_errors += 1;
+                continue;
+            }
+        };
+        // A part with no geometry has nothing to collide with.
+        let Some((min, max)) = mesh.bounds else {
+            continue;
+        };
+        // Collide on the body box (studs cut off, D5 connectivity), not the mesh bounds:
+        // studs sit inside the part above and must not count as overlap.
+        let refs: Vec<(PartId, Affine3A)> = mesh
+            .subfile_refs
+            .iter()
+            .map(|s| (s.part.clone(), s.transform))
+            .collect();
+        let conn = resolve_connectivity(placement.part.clone(), None, &refs, Some((min, max)), None);
+        let (min, max) = body_bounds(min, max, &conn);
+        let obb = Obb::from_local_bounds(min, max, placement.transform, DEFAULT_INWARD_TOLERANCE);
+        collisions += world.query_colliding(&obb, Some(placement.id)).len();
+        world.insert(placement.id, obb);
     }
 
+    let valid = missing_parts == 0 && flatten_errors == 0 && collisions == 0;
     println!(
-        "OK {}: {} placement(s), {} missing part(s), {} collision(s)",
+        "{} {}: {} placement(s), {} missing part(s), {} flatten error(s), {} collision(s)",
+        if valid { "OK" } else { "INVALID" },
         input_path.display(),
         model.len(),
         missing_parts,
+        flatten_errors,
         collisions
     );
 
-    if missing_parts > 0 || collisions > 0 {
-        ExitCode::FAILURE
-    } else {
-        ExitCode::SUCCESS
-    }
+    if valid { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
 
 fn run_library(args: &[String]) -> ExitCode {
@@ -600,6 +623,33 @@ mod tests {
             run(&["validate".into(), bad.to_string_lossy().into_owned()]),
             ExitCode::FAILURE
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_without_library_is_invalid() {
+        let input = fixture_path("simple_model.ldr");
+        let model = open_model_bytes(&fs::read(&input).unwrap(), Some("simple_model.ldr")).unwrap();
+        assert_eq!(validate_with_library(&input, &model, None), ExitCode::FAILURE);
+    }
+
+    #[test]
+    fn validate_reports_flatten_errors_as_problems() {
+        let dir = temp_dir("flatten_err");
+        let lib = dir.join("lib");
+        fs::create_dir_all(lib.join("parts")).unwrap();
+        // A part file that is indexed but cannot be parsed, so flattening fails.
+        fs::write(
+            lib.join("parts/3001.dat"),
+            "0 Broken brick\n9 this is not a line type\n",
+        )
+        .unwrap();
+
+        let input = fixture_path("simple_model.ldr");
+        let model = open_model_bytes(&fs::read(&input).unwrap(), Some("simple_model.ldr")).unwrap();
+        let source = LibrarySource::from_path(&lib).unwrap();
+        assert_eq!(validate_with_library(&input, &model, Some(source)), ExitCode::FAILURE);
 
         let _ = fs::remove_dir_all(&dir);
     }
