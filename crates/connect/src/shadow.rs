@@ -6,12 +6,59 @@
 use crate::connector::{ConnectivitySource, Connector, ConnectorKind, Gender, PartConnectivity};
 use quickbrick_core::{Mat3A, PartId, Vec3, Vec3A};
 
-/// Parse `0 !LDCAD SNAP_*` lines from an LDCad shadow `.dat` file into [`PartConnectivity`].
+/// How a snap shape may be inherited through a scaled reference (`scale` parameter).
 ///
-/// Returns `None` if the text contains no LDCad snap directives.
-pub fn parse_shadow_connectivity(part: PartId, shadow_text: &str) -> Option<PartConnectivity> {
-    let mut connectors: Vec<Connector> = Vec::new();
-    let mut saw_snap = false;
+/// Per the snap meta documentation: `none` (the default) drops the info when scaling is
+/// detected, `YOnly` allows scaling along the shape's Y axis, `ROnly` allows symmetric radial
+/// scaling, and `YandR` allows either.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScalePolicy {
+    None,
+    YOnly,
+    ROnly,
+    YAndR,
+}
+
+/// How a snap shape is inherited through a mirroring reference (`mirror` parameter).
+///
+/// Per the documentation: `none` drops the info when mirroring is detected, `cor` corrects it by
+/// flipping one radius axis. The default is `cor` for `SNAP_CYL` and `none` for the others.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MirrorPolicy {
+    None,
+    Correct,
+}
+
+/// One snap shape in file-local coordinates together with its inheritance rules.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SnapItem {
+    pub(crate) connector: Connector,
+    pub(crate) scale: ScalePolicy,
+    pub(crate) mirror: MirrorPolicy,
+}
+
+/// A parsed `0 !LDCAD SNAP_*` meta line.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ShadowMeta {
+    /// `SNAP_CLEAR`: flush inherited/gathered snap info, all of it or only one `id`.
+    Clear(Option<String>),
+    /// A shape meta (`SNAP_CYL` expands to one item per grid position).
+    Snap(Vec<SnapItem>),
+    /// `SNAP_INCL`: include another shadow file's own snap info at `pos`/`ori`/`scale`, once per
+    /// grid position.
+    Include {
+        reference: String,
+        pos: Vec3,
+        ori: Mat3A,
+        scale: Vec3,
+        grid: Vec<Vec3>,
+        id: Option<String>,
+    },
+}
+
+/// Parse every `0 !LDCAD SNAP_*` line of a shadow file, in file order.
+pub(crate) fn parse_shadow_metas(shadow_text: &str) -> Vec<ShadowMeta> {
+    let mut metas = Vec::new();
 
     for raw_line in shadow_text.lines() {
         let trimmed = raw_line.trim_start_matches('\u{FEFF}').trim();
@@ -33,33 +80,76 @@ pub fn parse_shadow_connectivity(part: PartId, shadow_text: &str) -> Option<Part
 
         match directive.as_str() {
             "SNAP_CLEAR" => {
-                saw_snap = true;
-                if let Some(target_id) = params.get("id") {
-                    connectors.retain(|c| c.id.as_deref() != Some(*target_id));
-                } else {
-                    connectors.clear();
-                }
+                let id = params.get("id").map(|s| (*s).to_owned()).filter(|s| !s.is_empty());
+                metas.push(ShadowMeta::Clear(id));
             }
-            "SNAP_CYL" => {
-                saw_snap = true;
-                emit_snap_cyl(&params, &mut connectors);
-            }
-            "SNAP_CLP" => {
-                saw_snap = true;
-                emit_snap_clp(&params, &mut connectors);
-            }
-            "SNAP_FGR" | "SNAP_GEN" => {
-                saw_snap = true;
-                emit_snap_generic(&directive, &params, &mut connectors);
+            "SNAP_CYL" => metas.push(ShadowMeta::Snap(emit_snap_cyl(&params))),
+            "SNAP_CLP" => metas.push(ShadowMeta::Snap(vec![emit_snap_clp(&params)])),
+            "SNAP_FGR" | "SNAP_GEN" => metas.push(ShadowMeta::Snap(vec![emit_snap_generic(&directive, &params)])),
+            "SNAP_INCL" => {
+                let Some(reference) = params.get("ref").map(|s| (*s).to_owned()).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                metas.push(ShadowMeta::Include {
+                    reference,
+                    pos: params.get("pos").and_then(|s| parse_vec3(s)).unwrap_or(Vec3::ZERO),
+                    ori: params.get("ori").and_then(|s| parse_ori(s)).unwrap_or(Mat3A::IDENTITY),
+                    scale: params.get("scale").and_then(|s| parse_vec3(s)).unwrap_or(Vec3::ONE),
+                    grid: expand_grid_offsets(params.get("grid").copied()),
+                    id: params.get("id").map(|s| (*s).to_owned()),
+                });
             }
             _ => {}
         }
     }
 
-    if saw_snap {
-        Some(PartConnectivity::new(part, connectors, ConnectivitySource::Shadow))
-    } else {
-        None
+    metas
+}
+
+/// Remove gathered items matching a `SNAP_CLEAR` (all of them when `id` is `None`).
+pub(crate) fn apply_clear(items: &mut Vec<SnapItem>, id: Option<&str>) {
+    match id {
+        Some(target) => items.retain(|i| i.connector.id.as_deref() != Some(target)),
+        None => items.clear(),
+    }
+}
+
+/// Parse `0 !LDCAD SNAP_*` lines from a single LDCad shadow `.dat` file into [`PartConnectivity`].
+///
+/// This reads only the given text: inheritance through type-1 references and `SNAP_INCL` need a
+/// resolver, see [`crate::collect_shadow_connectivity`]. Returns `None` if the text contains no
+/// LDCad snap directives.
+pub fn parse_shadow_connectivity(part: PartId, shadow_text: &str) -> Option<PartConnectivity> {
+    let metas = parse_shadow_metas(shadow_text);
+    if metas.is_empty() {
+        return None;
+    }
+    let mut items: Vec<SnapItem> = Vec::new();
+    for meta in metas {
+        match meta {
+            ShadowMeta::Clear(id) => apply_clear(&mut items, id.as_deref()),
+            ShadowMeta::Snap(new) => items.extend(new),
+            ShadowMeta::Include { .. } => {}
+        }
+    }
+    let connectors = items.into_iter().map(|i| i.connector).collect();
+    Some(PartConnectivity::new(part, connectors, ConnectivitySource::Shadow))
+}
+
+fn parse_scale_policy(params: &std::collections::HashMap<String, &str>) -> ScalePolicy {
+    match params.get("scale").map(|s| s.to_ascii_lowercase()).as_deref() {
+        Some("yonly") => ScalePolicy::YOnly,
+        Some("ronly") => ScalePolicy::ROnly,
+        Some("yandr") => ScalePolicy::YAndR,
+        _ => ScalePolicy::None,
+    }
+}
+
+fn parse_mirror_policy(params: &std::collections::HashMap<String, &str>, default: MirrorPolicy) -> MirrorPolicy {
+    match params.get("mirror").map(|s| s.to_ascii_lowercase()).as_deref() {
+        Some("none") => MirrorPolicy::None,
+        Some("cor") => MirrorPolicy::Correct,
+        _ => default,
     }
 }
 
@@ -258,28 +348,34 @@ fn classify_cyl(gender: Gender, secs: Option<&str>) -> (ConnectorKind, f32, f32)
     (kind, radius, total_length)
 }
 
-fn emit_snap_cyl(params: &std::collections::HashMap<String, &str>, out: &mut Vec<Connector>) {
+fn emit_snap_cyl(params: &std::collections::HashMap<String, &str>) -> Vec<SnapItem> {
     let gender = parse_gender(params);
     let base_pos = params.get("pos").and_then(|s| parse_vec3(s)).unwrap_or(Vec3::ZERO);
     let ori = params.get("ori").and_then(|s| parse_ori(s)).unwrap_or(Mat3A::IDENTITY);
     let (kind, radius, length) = classify_cyl(gender, params.get("secs").copied());
     let id = params.get("id").map(|s| (*s).to_owned());
+    let scale = parse_scale_policy(params);
+    let mirror = parse_mirror_policy(params, MirrorPolicy::Correct);
 
-    for offset in expand_grid_offsets(params.get("grid").copied()) {
-        let pos = base_pos + ori.mul_vec3(offset);
-        out.push(Connector {
-            kind: kind.clone(),
-            gender,
-            position: pos,
-            orientation: ori,
-            radius,
-            length,
-            id: id.clone(),
-        });
-    }
+    expand_grid_offsets(params.get("grid").copied())
+        .into_iter()
+        .map(|offset| SnapItem {
+            connector: Connector {
+                kind: kind.clone(),
+                gender,
+                position: base_pos + ori.mul_vec3(offset),
+                orientation: ori,
+                radius,
+                length,
+                id: id.clone(),
+            },
+            scale,
+            mirror,
+        })
+        .collect()
 }
 
-fn emit_snap_clp(params: &std::collections::HashMap<String, &str>, out: &mut Vec<Connector>) {
+fn emit_snap_clp(params: &std::collections::HashMap<String, &str>) -> SnapItem {
     let gender = parse_gender(params);
     let base_pos = params.get("pos").and_then(|s| parse_vec3(s)).unwrap_or(Vec3::ZERO);
     let ori = params.get("ori").and_then(|s| parse_ori(s)).unwrap_or(Mat3A::IDENTITY);
@@ -290,36 +386,42 @@ fn emit_snap_clp(params: &std::collections::HashMap<String, &str>, out: &mut Vec
         Gender::Female => ConnectorKind::Clip,
         Gender::Neutral => ConnectorKind::Generic("CLP".to_owned()),
     };
-    let id = params.get("id").map(|s| (*s).to_owned());
 
     // The documentation defines `grid` only for SNAP_CYL and SNAP_INCL, so clips place once.
-    out.push(Connector {
-        kind,
-        gender,
-        position: base_pos,
-        orientation: ori,
-        radius,
-        length,
-        id,
-    });
+    SnapItem {
+        connector: Connector {
+            kind,
+            gender,
+            position: base_pos,
+            orientation: ori,
+            radius,
+            length,
+            id: params.get("id").map(|s| (*s).to_owned()),
+        },
+        scale: parse_scale_policy(params),
+        mirror: parse_mirror_policy(params, MirrorPolicy::None),
+    }
 }
 
-fn emit_snap_generic(directive: &str, params: &std::collections::HashMap<String, &str>, out: &mut Vec<Connector>) {
+fn emit_snap_generic(directive: &str, params: &std::collections::HashMap<String, &str>) -> SnapItem {
     let gender = parse_gender(params);
     let base_pos = params.get("pos").and_then(|s| parse_vec3(s)).unwrap_or(Vec3::ZERO);
     let ori = params.get("ori").and_then(|s| parse_ori(s)).unwrap_or(Mat3A::IDENTITY);
-    let id = params.get("id").map(|s| (*s).to_owned());
 
     // No `grid` parameter is documented for SNAP_FGR / SNAP_GEN: one placement.
-    out.push(Connector {
-        kind: ConnectorKind::Generic(directive.to_owned()),
-        gender,
-        position: base_pos,
-        orientation: ori,
-        radius: 0.0,
-        length: 0.0,
-        id,
-    });
+    SnapItem {
+        connector: Connector {
+            kind: ConnectorKind::Generic(directive.to_owned()),
+            gender,
+            position: base_pos,
+            orientation: ori,
+            radius: 0.0,
+            length: 0.0,
+            id: params.get("id").map(|s| (*s).to_owned()),
+        },
+        scale: parse_scale_policy(params),
+        mirror: parse_mirror_policy(params, MirrorPolicy::None),
+    }
 }
 
 #[cfg(test)]

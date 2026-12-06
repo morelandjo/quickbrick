@@ -4,11 +4,13 @@
 
 pub mod connector;
 pub mod infer;
+pub mod inherit;
 pub mod overrides;
 pub mod shadow;
 
 pub use connector::{ConnectivitySource, Connector, ConnectorKind, Gender, PartConnectivity};
 pub use infer::{infer_connectivity, is_stud_primitive};
+pub use inherit::{MemorySnapResolver, SnapResolver, collect_shadow_connectivity};
 pub use overrides::{ConnectivityOverrides, OverrideMode, OverrideParseError, PartOverride};
 pub use shadow::parse_shadow_connectivity;
 
@@ -16,18 +18,20 @@ use quickbrick_core::{Affine3A, PartId, StudPos, Vec3};
 use std::collections::HashSet;
 
 /// Resolve connectivity for a part using the D5 priority order:
-/// 1. LDCad shadow metadata (if provided and containing snap directives)
-/// 2. Geometry inference fallback (`stud*.dat` primitives + bottom footprint)
+/// 1. LDCad shadow metadata: the part's own shadow metas plus everything inherited through its
+///    type-1 references and `SNAP_INCL`, read through `snap` (see [`collect_shadow_connectivity`])
+/// 2. Geometry inference fallback (`stud*.dat` primitives + bottom footprint), when no shadow
+///    data is found or no resolver is given
 /// 3. Optional QuickBrick overrides (`replace` or `append`)
 pub fn resolve_connectivity(
     part: PartId,
-    shadow_text: Option<&str>,
+    snap: Option<&dyn SnapResolver>,
     subfile_refs: &[(PartId, Affine3A)],
     bounds: Option<(Vec3, Vec3)>,
     overrides: Option<&ConnectivityOverrides>,
 ) -> PartConnectivity {
-    let base = shadow_text
-        .and_then(|txt| parse_shadow_connectivity(part.clone(), txt))
+    let base = snap
+        .and_then(|resolver| collect_shadow_connectivity(part.clone(), resolver))
         .unwrap_or_else(|| infer_connectivity(part, subfile_refs, bounds));
 
     match overrides {
@@ -165,6 +169,23 @@ mod tests {
         );
         assert_eq!(slope.studs().count(), 2);
         assert_eq!(slope.tubes().count(), 4);
+    }
+
+    #[test]
+    fn resolve_prefers_inherited_shadow_and_falls_back_to_inference() {
+        let resolver = MemorySnapResolver::new()
+            .with_ldraw("9998.dat", "1 16 0 0 0 1 0 0 0 1 0 0 0 1 stud.dat\n")
+            .with_shadow("stud.dat", "0 !LDCAD SNAP_CYL [gender=M] [secs=R 6 4]\n");
+        let bounds = Some((Vec3::new(-10.0, -4.0, -10.0), Vec3::new(10.0, 8.0, 10.0)));
+        let refs = [(PartId::from("stud.dat"), Affine3A::IDENTITY)];
+
+        let shadow = resolve_connectivity(PartId::from("9998.dat"), Some(&resolver), &refs, bounds, None);
+        assert_eq!(shadow.source, ConnectivitySource::Shadow);
+        assert_eq!(shadow.studs().count(), 1);
+
+        let inferred = resolve_connectivity(PartId::from("other.dat"), Some(&resolver), &refs, bounds, None);
+        assert_eq!(inferred.source, ConnectivitySource::Inferred);
+        assert_eq!(inferred.tubes().count(), 1);
     }
 
     #[test]
