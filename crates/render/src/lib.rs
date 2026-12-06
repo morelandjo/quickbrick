@@ -1,10 +1,13 @@
 //! wgpu renderer for QuickBrick models. Has no dependency on egui.
 //!
-//! Layer 2. Planned design (wgpu is added in the MVP):
-//! - Instanced draws, one batch per (part, color), so large models stay cheap.
-//! - LDraw edge lines and conditional lines drawn as a separate pass.
-//! - Level of detail for studs (full geometry near, flat or omitted far away).
-//! - GPU picking: render object ids to an offscreen target and read back under the cursor.
+//! Layer 2. Depends only on `quickbrick-core` (and `wgpu` / `png` / `pollster`).
+
+pub mod harness;
+
+pub use harness::{
+    HeadlessContext, OffscreenTarget, RenderError, SnapshotDiff, compare_rgba, decode_png, encode_png,
+    render_smoke_triangle_png,
+};
 
 /// Per-frame counters, used by tests and a future debug overlay.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

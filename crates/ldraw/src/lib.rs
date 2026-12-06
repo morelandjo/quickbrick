@@ -3,6 +3,7 @@
 //! Layer 1. Depends only on `quickbrick-core`; it must not depend on `quickbrick-connect`.
 
 pub mod ast;
+pub mod cache;
 pub mod color;
 pub mod download;
 pub mod error;
@@ -16,6 +17,7 @@ pub use ast::{
     BfcCommand, ColourFinish, ColourMeta, Document, EdgeColour, LdrFile, Line, LineSegment, Meta, OptionalLine, Quad,
     SubfileRef, Triangle, Winding,
 };
+pub use cache::{BakeStats, BakedMeshCache, default_mesh_cache_dir};
 pub use color::{color_table_from_document, parse_ldconfig_bytes, parse_ldconfig_str};
 pub use download::{
     DownloadError, DownloadProgress, DownloadResult, LDCAD_SHADOW_ZIP_URL, LDRAW_COMPLETE_ZIP_URL,

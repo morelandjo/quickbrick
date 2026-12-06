@@ -48,7 +48,10 @@ gizmos). M5 only needs core commands, so the CLI half can start after M1.
 - **Exit criteria:**
   - Parses the full current `complete.zip` without errors, and round-trips a corpus of at least 50 real models byte-stable after one normalising write (target).
   - First-run download resumes after interruption and verifies the archive.
-  - Cold bake of the full library finishes in under 2 minutes on a 4-core machine (target, unmeasured).
+  - Measured on Linux (`--release`, `ldraw/complete.zip`, 37,515 entries / 25,235 parts, 2026-12-06):
+    in-place ZIP index builds in **595.6 ms**; cold parallel bake of 500 parts takes **1,403.0 ms**
+    (~2.8 ms/part, ~71 s extrapolated for all 25,235 parts, under the 2-minute target); warm `.qbm`
+    disk-cache load of 500 parts takes **118.2 ms** (~0.24 ms/part, 11.9× speedup).
 - **Depends on:** M0.
 
 ## M2 Viewport

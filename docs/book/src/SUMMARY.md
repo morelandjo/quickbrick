@@ -9,6 +9,7 @@
 - [Setting up the parts library](parts-library.md)
 - [Building basics](building-basics.md)
 - [Keyboard shortcuts](shortcuts.md)
+- [Command-line tool](cli.md)
 - [AI agents (MCP)](mcp.md)
 - [Troubleshooting](troubleshooting.md)
 

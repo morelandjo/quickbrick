@@ -8,7 +8,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use quickbrick_core::{ColorId, Vec3};
-use quickbrick_ldraw::{LibrarySource, PartIndex, PartKind, flatten_part, parse_bytes, parse_str, write_document};
+use quickbrick_ldraw::{
+    BakedMeshCache, LibrarySource, PartIndex, PartKind, flatten_part, parse_bytes, parse_str, write_document,
+};
 use std::fs::File;
 use std::io::Read;
 use std::path::PathBuf;
@@ -165,4 +167,44 @@ fn flattens_3001_from_complete_zip() {
     let (min, max) = mesh.bounds.unwrap();
     assert!((min - Vec3::new(-40.0, -4.0, -20.0)).length() < 0.5, "min={min}");
     assert!((max - Vec3::new(40.0, 24.0, 20.0)).length() < 0.5, "max={max}");
+}
+
+#[test]
+#[ignore = "requires local LDraw complete.zip (run `cargo xtask fetch-library`)"]
+fn benchmark_library_parse_and_bake() {
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+    let zip_path = locate_complete_zip();
+    let t_idx = Instant::now();
+    let index = PartIndex::build(LibrarySource::from_path(&zip_path).unwrap()).unwrap();
+    let idx_ms = t_idx.elapsed().as_secs_f64() * 1000.0;
+    let total_parts = index.parts().count();
+    let total_entries = index.len();
+
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let cache_root = std::env::temp_dir().join(format!("quickbrick_bench_{nanos}"));
+    let cache = BakedMeshCache::new(index, cache_root.clone()).unwrap();
+
+    // Pick a deterministic sample of 500 top-level parts for cold & warm timing.
+    let mut part_ids: Vec<String> = cache.index().parts().map(|p| p.id.as_str().to_owned()).collect();
+    part_ids.sort();
+    let sample: Vec<String> = part_ids.iter().take(500).cloned().collect();
+
+    let cold = cache.bake_parts_parallel(&sample);
+    cache.clear_memory();
+    let warm = cache.bake_parts_parallel(&sample);
+
+    println!(
+        "BENCH: entries={total_entries} parts={total_parts} index_ms={idx_ms:.1} \
+         cold_500_ms={:.1} (baked={}, failed={}) warm_500_ms={:.1} (hits={})",
+        cold.elapsed.as_secs_f64() * 1000.0,
+        cold.baked,
+        cold.failed,
+        warm.elapsed.as_secs_f64() * 1000.0,
+        warm.cache_hits,
+    );
+
+    assert_eq!(cold.failed, 0);
+    assert_eq!(warm.cache_hits, sample.len());
+    let _ = std::fs::remove_dir_all(&cache_root);
 }
