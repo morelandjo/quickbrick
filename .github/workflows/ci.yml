@@ -53,6 +53,9 @@ jobs:
           toolchain: 1.99.1
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace
+        env:
+          # Render snapshot goldens on Mesa lavapipe (the CPU Vulkan adapter) on Linux.
+          QUICKBRICK_FORCE_FALLBACK_ADAPTER: ${{ runner.os == 'Linux' && '1' || '0' }}
 
   layers:
     runs-on: ubuntu-latest

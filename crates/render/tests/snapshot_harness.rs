@@ -1,4 +1,22 @@
 //! Headless wgpu PNG snapshot test (issue #12, runs on Mesa lavapipe in Linux CI).
+//!
+//! # Golden images (issue #13)
+//!
+//! Rendered frames are compared with reference PNGs in `tests/golden/`, generated on Mesa
+//! lavapipe (the Vulkan software rasteriser Linux CI uses). Goldens are only compared when the
+//! adapter is lavapipe; on other adapters (hardware GPUs, macOS and Windows CI) the comparison is
+//! skipped and only the pixel-count assertions run.
+//!
+//! Regenerate on Linux with:
+//!
+//! ```text
+//! VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json QUICKBRICK_FORCE_FALLBACK_ADAPTER=1 \
+//!     QUICKBRICK_UPDATE_GOLDENS=1 cargo test -p quickbrick-render --test snapshot_harness
+//! ```
+//!
+//! `QUICKBRICK_FORCE_FALLBACK_ADAPTER=1` makes `HeadlessContext` ask for the CPU adapter first, so
+//! a machine with a GPU does not pick a GL adapter over lavapipe. In Linux CI (`CI` set) a
+//! non-lavapipe adapter is an error, so the golden comparison cannot be skipped silently there.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use quickbrick_core::{Affine3A, ColorId, Vec3};
@@ -6,6 +24,91 @@ use quickbrick_render::{
     Camera, CameraPreset, GpuMesh, HeadlessContext, InstancedRenderer, OffscreenTarget, RenderInstance, compare_rgba,
     decode_png, encode_png, render_smoke_triangle_png,
 };
+
+/// Per-channel difference a pixel may have before it counts as differing.
+const GOLDEN_CHANNEL_TOLERANCE: u8 = 8;
+/// Largest share of pixels (in parts per thousand) allowed to differ beyond the tolerance, to absorb
+/// edge rasterisation differences between Mesa versions.
+const GOLDEN_MAX_DIFFERING_PER_MILLE: usize = 10;
+
+fn is_lavapipe(info: &wgpu::AdapterInfo) -> bool {
+    info.backend == wgpu::Backend::Vulkan
+        && (info.name.to_ascii_lowercase().contains("llvmpipe")
+            || info.driver.to_ascii_lowercase().contains("llvmpipe"))
+}
+
+fn env_flag(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+/// Compare `rgba` with `tests/golden/<name>.png`, or write it when regenerating.
+fn check_golden(ctx: &HeadlessContext, name: &str, width: u32, height: u32, rgba: &[u8]) {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden");
+    let path = dir.join(format!("{name}.png"));
+    let update = env_flag("QUICKBRICK_UPDATE_GOLDENS");
+    let info = &ctx.adapter_info;
+
+    if !is_lavapipe(info) {
+        assert!(
+            !(cfg!(target_os = "linux") && std::env::var_os("CI").is_some()),
+            "golden {name}: Linux CI must render on the lavapipe Vulkan adapter, got {:?} ({:?}); \
+             set QUICKBRICK_FORCE_FALLBACK_ADAPTER=1",
+            info.name,
+            info.backend
+        );
+        assert!(
+            !update,
+            "QUICKBRICK_UPDATE_GOLDENS=1 needs the lavapipe Vulkan adapter, got {:?} ({:?}); \
+             run with VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json QUICKBRICK_FORCE_FALLBACK_ADAPTER=1",
+            info.name, info.backend
+        );
+        eprintln!(
+            "skipping golden {name}: adapter {:?} ({:?}) is not lavapipe",
+            info.name, info.backend
+        );
+        return;
+    }
+
+    let png = encode_png(width, height, rgba).unwrap();
+    if update {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, png).unwrap();
+        eprintln!("wrote golden {}", path.display());
+        return;
+    }
+
+    if !path.exists() {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, png).unwrap();
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "golden {} was missing; wrote the lavapipe render there. Regenerate goldens locally with \
+             QUICKBRICK_UPDATE_GOLDENS=1 on lavapipe and commit them",
+            path.display()
+        );
+        eprintln!("golden {} was missing; wrote it (commit it)", path.display());
+        return;
+    }
+
+    let (ew, eh, expected) = decode_png(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!((ew, eh), (width, height), "golden {name} has a different size");
+    let diff = compare_rgba(&expected, rgba, GOLDEN_CHANNEL_TOLERANCE).unwrap();
+    let total = (width * height) as usize;
+    let allowed = total * GOLDEN_MAX_DIFFERING_PER_MILLE / 1000;
+    if diff.differing_pixels > allowed {
+        let out_dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("golden-failures");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let actual_path = out_dir.join(format!("{name}.actual.png"));
+        std::fs::write(&actual_path, png).unwrap();
+        panic!(
+            "golden {name}: {} of {total} pixels differ by more than {GOLDEN_CHANNEL_TOLERANCE} (allowed {allowed}, \
+             max channel diff {}); actual render written to {}",
+            diff.differing_pixels,
+            diff.max_channel_diff,
+            actual_path.display()
+        );
+    }
+}
 
 #[test]
 fn png_round_trip_and_diff_helper() {
@@ -45,6 +148,7 @@ fn headless_smoke_triangle_snapshot() {
     let png_bytes = render_smoke_triangle_png(&ctx, 64, 64).unwrap();
     let (w, h, rgba) = decode_png(&png_bytes).unwrap();
     assert_eq!((w, h), (64, 64));
+    check_golden(&ctx, "smoke_triangle", w, h, &rgba);
 
     let pixel = |x: u32, y: u32| -> [u8; 4] {
         let i = ((y * w + x) * 4) as usize;
@@ -157,6 +261,7 @@ fn instanced_ten_part_model_with_transparency_snapshot() {
     let png = encode_png(160, 120, &rgba).unwrap();
     let (w, h, decoded) = decode_png(&png).unwrap();
     assert_eq!((w, h), (160, 120));
+    check_golden(&ctx, "instanced_ten_part_front", w, h, &decoded);
 
     // Verify we have background pixels, red-dominant opaque pixels, yellow-dominant opaque pixels,
     // and blended purple-ish pixels where Trans-Blue overlaps the Red bricks behind it.
