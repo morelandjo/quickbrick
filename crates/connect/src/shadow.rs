@@ -185,33 +185,77 @@ fn axis_offsets(centre: bool, count: usize, step: f32) -> Vec<f32> {
     (0..count).map(|i| start + (i as f32) * step).collect()
 }
 
-/// Classify an LDCad `SNAP_CYL` section list (`secs=R 6 4` etc.) into kind, radius, length.
+/// Classify an LDCad `SNAP_CYL` section list into kind, radius and total length.
+///
+/// Per the snap meta documentation, `secs` is a sequence of `shape radius length` blocks listed
+/// along -Y: `R` round, `A` axle, `S` square, and `_L` / `L_` flexible radius extensions of the
+/// previous / next block (e.g. a pin hole is `R 8 2 R 6 16 R 8 2`). Every block is read:
+/// - any `A` block makes it an axle (hole); any `S` block makes it a generic square shape;
+/// - otherwise it is all-round: a stud/anti-stud when every main block has a stud radius
+///   (5..=6.5) and the total length is at most 6, else a pin (hole).
+///
+/// Radius is that of the longest main block; length is the sum of the main block lengths.
+/// `_L` / `L_` blocks only extend a neighbour's radius, so they do not affect the result.
 fn classify_cyl(gender: Gender, secs: Option<&str>) -> (ConnectorKind, f32, f32) {
-    let Some(secs_str) = secs else {
-        let kind = match gender {
-            Gender::Male => ConnectorKind::Stud,
-            Gender::Female => ConnectorKind::Tube,
-            Gender::Neutral => ConnectorKind::Generic("CYL".to_owned()),
+    let default_kind = |gender| match gender {
+        Gender::Male => ConnectorKind::Stud,
+        Gender::Female => ConnectorKind::Tube,
+        Gender::Neutral => ConnectorKind::Generic("CYL".to_owned()),
+    };
+
+    let tokens: Vec<&str> = secs.map(|s| s.split_whitespace().collect()).unwrap_or_default();
+    let mut blocks: Vec<(String, f32, f32)> = Vec::new();
+    for chunk in tokens.chunks(3) {
+        let [shape, radius, length] = chunk else {
+            break;
         };
-        return (kind, 6.0, 4.0);
+        let (Ok(radius), Ok(length)) = (radius.parse::<f32>(), length.parse::<f32>()) else {
+            break;
+        };
+        let shape = shape.to_ascii_uppercase();
+        if shape == "_L" || shape == "L_" {
+            continue;
+        }
+        blocks.push((shape, radius, length));
+    }
+
+    if blocks.is_empty() {
+        return (default_kind(gender), 6.0, 4.0);
+    }
+
+    let total_length: f32 = blocks.iter().map(|b| b.2).sum();
+    let radius = blocks
+        .iter()
+        .fold(None::<&(String, f32, f32)>, |best, b| match best {
+            Some(cur) if cur.2 >= b.2 => Some(cur),
+            _ => Some(b),
+        })
+        .map_or(6.0, |b| b.1);
+    let any = |letter: &str| blocks.iter().any(|b| b.0 == letter);
+    let all_stud_radius = blocks.iter().all(|b| (5.0..=6.5).contains(&b.1));
+
+    let kind = if any("A") {
+        match gender {
+            Gender::Male => ConnectorKind::Axle,
+            Gender::Female => ConnectorKind::AxleHole,
+            Gender::Neutral => ConnectorKind::Generic("CYL:A".to_owned()),
+        }
+    } else if any("S") {
+        ConnectorKind::Generic("CYL:S".to_owned())
+    } else if blocks.iter().all(|b| b.0 == "R") {
+        match (gender, all_stud_radius && total_length <= 6.0) {
+            (Gender::Male, true) => ConnectorKind::Stud,
+            (Gender::Female, true) => ConnectorKind::Tube,
+            (Gender::Male, false) => ConnectorKind::Pin,
+            (Gender::Female, false) => ConnectorKind::PinHole,
+            (Gender::Neutral, _) => ConnectorKind::Generic("CYL:R".to_owned()),
+        }
+    } else {
+        let shapes: Vec<&str> = blocks.iter().map(|b| b.0.as_str()).collect();
+        ConnectorKind::Generic(format!("CYL:{}", shapes.join("")))
     };
 
-    let tokens: Vec<&str> = secs_str.split_whitespace().collect();
-    let shape = tokens.first().copied().unwrap_or("R").to_ascii_uppercase();
-    let radius = tokens.get(1).and_then(|t| t.parse::<f32>().ok()).unwrap_or(6.0);
-    let length = tokens.get(2).and_then(|t| t.parse::<f32>().ok()).unwrap_or(4.0);
-
-    let kind = match (shape.as_str(), gender) {
-        ("A", Gender::Male) => ConnectorKind::Axle,
-        ("A", Gender::Female) => ConnectorKind::AxleHole,
-        ("R", Gender::Male) if (5.0..=6.5).contains(&radius) && length <= 6.0 => ConnectorKind::Stud,
-        ("R", Gender::Female) if (5.0..=6.5).contains(&radius) && length <= 6.0 => ConnectorKind::Tube,
-        ("R", Gender::Male) => ConnectorKind::Pin,
-        ("R", Gender::Female) => ConnectorKind::PinHole,
-        _ => ConnectorKind::Generic(format!("CYL:{shape}")),
-    };
-
-    (kind, radius, length)
+    (kind, radius, total_length)
 }
 
 fn emit_snap_cyl(params: &std::collections::HashMap<String, &str>, out: &mut Vec<Connector>) {
@@ -281,6 +325,25 @@ fn emit_snap_generic(directive: &str, params: &std::collections::HashMap<String,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classify_reads_every_secs_block() {
+        // Technic pin hole: counter-bores around a pin-radius bore. The first block alone
+        // (R 8 2) would look like neither; all three give a 20 LDU pin hole of radius 6.
+        let (kind, radius, length) = classify_cyl(Gender::Female, Some("R 8 2 R 6 16 R 8 2"));
+        assert_eq!(kind, ConnectorKind::PinHole);
+        assert_eq!((radius, length), (6.0, 20.0));
+        // An axle block after a round block still makes an axle hole.
+        let (kind, _, length) = classify_cyl(Gender::Female, Some("R 8 2 A 6 18"));
+        assert_eq!(kind, ConnectorKind::AxleHole);
+        assert_eq!(length, 20.0);
+        // Flex extension blocks do not count; a plain stud stays a stud.
+        let (kind, _, length) = classify_cyl(Gender::Male, Some("R 6 4 _L 6.5 1"));
+        assert_eq!((kind, length), (ConnectorKind::Stud, 4.0));
+        // Two stud-radius blocks totalling over 6 LDU are a pin, not a stud.
+        let (kind, _, _) = classify_cyl(Gender::Male, Some("R 6 4 R 6 4"));
+        assert_eq!(kind, ConnectorKind::Pin);
+    }
 
     fn positions(text: &str) -> Vec<(f32, f32, f32)> {
         parse_shadow_connectivity(PartId::from("t.dat"), text)
