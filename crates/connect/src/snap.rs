@@ -116,8 +116,10 @@ impl SnapSolver {
                     continue;
                 }
                 let scene_axis = Vec3::from(scene_wc.connector.orientation.y_axis.normalize_or_zero());
-                // Axes must be parallel (dot close to +1 or -1).
-                if inc_axis.dot(scene_axis).abs() < 0.99 {
+                // Axes must point the same way: a stud mates a tube only when both connector
+                // axes agree. Antiparallel axes mean the incoming part is upside down relative to
+                // the scene part, and snapping there would push it into the scene part's body.
+                if !axes_aligned(*inc_axis, scene_axis) {
                     continue;
                 }
 
@@ -172,16 +174,28 @@ fn is_compatible_pair(a: &Connector, b: &Connector) -> bool {
     )
 }
 
+/// Minimum dot product between two connector axes for them to count as the same direction.
+const AXIS_ALIGN_MIN_DOT: f32 = 0.99;
+
+fn axes_aligned(a: Vec3, b: Vec3) -> bool {
+    a.dot(b) > AXIS_ALIGN_MIN_DOT
+}
+
 fn count_matched_pairs(
     incoming_local: &[(&Connector, Vec3, Vec3)],
     candidate_pos: Vec3,
     scene: &[WorldConnector],
 ) -> usize {
     let mut matches = 0usize;
-    for (inc_conn, inc_offset, _) in incoming_local {
+    for (inc_conn, inc_offset, inc_axis) in incoming_local {
         let world_pos = candidate_pos + *inc_offset;
         if scene.iter().any(|s| {
-            is_compatible_pair(inc_conn, &s.connector) && world_pos.distance_squared(s.connector.position) <= 0.25
+            is_compatible_pair(inc_conn, &s.connector)
+                && world_pos.distance_squared(s.connector.position) <= 0.25
+                && axes_aligned(
+                    *inc_axis,
+                    Vec3::from(s.connector.orientation.y_axis.normalize_or_zero()),
+                )
         }) {
             matches += 1;
         }

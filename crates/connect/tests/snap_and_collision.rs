@@ -119,3 +119,23 @@ fn stacked_and_adjacent_bricks_do_not_collide_while_overlapping_and_rotated_ones
     world.remove(base_id);
     assert!(!world.collides(&overlap_y, None));
 }
+
+#[test]
+fn upside_down_brick_does_not_snap_into_base() {
+    let brick = brick_2x4_connectivity();
+    let base_id = PlacementId::from_raw(1);
+    let scene = world_connectors(base_id, &brick, Affine3A::IDENTITY);
+
+    // 180 degrees about X: local +Y (into the brick) becomes world -Y, so every incoming
+    // connector axis is antiparallel to the base brick's.
+    let flipped = Mat3A::from_rotation_x(std::f32::consts::PI);
+    let target = Affine3A {
+        matrix3: flipped,
+        translation: Vec3::new(1.0, 20.0, -1.0).into(),
+    };
+    let res = SnapSolver::solve(&brick, target, &scene, 24.0, GridMode::MediumPlate);
+    assert_eq!(res.snapped_to, None, "snapped to {:?}", res.transform.translation);
+    assert_eq!(res.matched_pairs, 0);
+    // Before the fix the inverted studs and tubes mated with the base's tubes and studs
+    // (antiparallel axes were accepted) and reported a stud-to-tube connection.
+}
