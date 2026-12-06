@@ -9,3 +9,10 @@ publish = false
 
 [lints]
 workspace = true
+
+[dependencies]
+png.workspace = true
+pollster.workspace = true
+quickbrick-core.workspace = true
+thiserror.workspace = true
+wgpu.workspace = true

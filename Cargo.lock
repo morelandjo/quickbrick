@@ -2215,6 +2215,13 @@ version = "0.0.1"
 [[package]]
 name = "quickbrick-render"
 version = "0.0.1"
+dependencies = [
+ "png",
+ "pollster",
+ "quickbrick-core",
+ "thiserror 2.0.21",
+ "wgpu",
+]
 
 [[package]]
 name = "quote"

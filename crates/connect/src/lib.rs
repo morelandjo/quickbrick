@@ -2,17 +2,21 @@
 //!
 //! Layer 1. Depends only on `quickbrick-core`; it must not depend on `quickbrick-ldraw`.
 
+pub mod collision;
 pub mod connector;
 pub mod infer;
 pub mod inherit;
 pub mod overrides;
 pub mod shadow;
+pub mod snap;
 
+pub use collision::{CollisionWorld, DEFAULT_INWARD_TOLERANCE, Obb};
 pub use connector::{ConnectivitySource, Connector, ConnectorKind, Gender, PartConnectivity};
 pub use infer::{infer_connectivity, is_stud_primitive};
 pub use inherit::{MemorySnapResolver, SnapResolver, collect_shadow_connectivity};
 pub use overrides::{ConnectivityOverrides, OverrideMode, OverrideParseError, PartOverride};
 pub use shadow::parse_shadow_connectivity;
+pub use snap::{GridMode, SnapResult, SnapSolver, WorldConnector, world_connectors};
 
 use quickbrick_core::{Affine3A, PartId, StudPos, Vec3};
 use std::collections::HashSet;
