@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -266,9 +267,27 @@ fn compute_library_fingerprint(index: &PartIndex) -> Result<u64, LibraryError> {
 }
 
 fn write_cached_mesh(path: &Path, fingerprint: u64, mesh: &FlattenedMesh) -> std::io::Result<()> {
-    let tmp = path.with_extension(format!("qbm.{:?}.tmp", std::thread::current().id()));
+    let tmp = temp_path_for(path);
+    let result = write_mesh_file(&tmp, fingerprint, mesh).and_then(|()| fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Process-wide counter that makes temp file names unique within one process.
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// A temp path next to `path` that is unique across processes (PID) and across threads and
+/// calls within a process (atomic counter), so concurrent writers never share a temp file.
+fn temp_path_for(path: &Path) -> PathBuf {
+    let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    path.with_extension(format!("qbm.{}.{n}.tmp", std::process::id()))
+}
+
+fn write_mesh_file(tmp: &Path, fingerprint: u64, mesh: &FlattenedMesh) -> std::io::Result<()> {
     {
-        let file = File::create(&tmp)?;
+        let file = File::create(tmp)?;
         let mut w = BufWriter::new(file);
         w.write_all(CACHE_MAGIC)?;
         w.write_all(&CACHE_VERSION.to_le_bytes())?;
@@ -325,7 +344,6 @@ fn write_cached_mesh(path: &Path, fingerprint: u64, mesh: &FlattenedMesh) -> std
         }
         w.flush()?;
     }
-    fs::rename(&tmp, path)?;
     Ok(())
 }
 
@@ -499,6 +517,20 @@ mod tests {
         b.extend_from_slice(&fingerprint.to_le_bytes());
         b.push(0); // no bounds
         b
+    }
+
+    #[test]
+    fn temp_paths_are_unique_and_carry_the_pid() {
+        let target = Path::new("/cache/3001.dat.qbm");
+        let a = temp_path_for(target);
+        let b = temp_path_for(target);
+        assert_ne!(a, b);
+        let name = a.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_owned();
+        assert!(
+            name.starts_with(&format!("3001.dat.qbm.{}.", std::process::id())),
+            "{name}"
+        );
+        assert!(name.ends_with(".tmp"), "{name}");
     }
 
     #[test]
