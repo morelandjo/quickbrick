@@ -133,21 +133,31 @@ impl Camera {
         self.proj_matrix(aspect) * self.view_matrix()
     }
 
-    /// Orbit around `target` by `(delta_yaw, delta_pitch)` radians.
+    /// Orbit around `target` by `(delta_yaw, delta_pitch)` radians. Non-finite input is ignored.
     pub fn orbit(&mut self, delta_yaw: f32, delta_pitch: f32) {
+        if !delta_yaw.is_finite() || !delta_pitch.is_finite() {
+            return;
+        }
         self.yaw = (self.yaw + delta_yaw).rem_euclid(std::f32::consts::TAU);
         self.pitch = (self.pitch + delta_pitch).clamp(-MAX_PITCH, MAX_PITCH);
     }
 
-    /// Pan `target` along the camera's right and up axes (in LDU).
+    /// Pan `target` along the camera's right and up axes (in LDU). Non-finite input is ignored.
     pub fn pan(&mut self, delta_right: f32, delta_up: f32) {
+        if !delta_right.is_finite() || !delta_up.is_finite() {
+            return;
+        }
         let r = self.right();
         let u = self.camera_up();
         self.target += r * delta_right + u * delta_up;
     }
 
     /// Zoom by multiplying `distance` (and orthographic `half_height`) by `factor` (`< 1` zooms in).
+    /// A non-finite or non-positive `factor` is ignored.
     pub fn zoom(&mut self, factor: f32) {
+        if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
         let f = factor.clamp(0.05, 20.0);
         self.distance = (self.distance * f).clamp(MIN_DISTANCE, MAX_DISTANCE);
         if let Projection::Orthographic { half_height } = &mut self.projection {
@@ -206,7 +216,13 @@ impl Camera {
     }
 
     /// Frame an axis-aligned bounding box `(min, max)` with a comfortable margin.
+    ///
+    /// Leaves the camera unchanged if the box is empty (`min > max` on any axis) or any input is
+    /// NaN or infinite.
     pub fn fit_to_bounds(&mut self, min: Vec3, max: Vec3, aspect: f32) {
+        if !min.is_finite() || !max.is_finite() || !aspect.is_finite() || min.cmpgt(max).any() {
+            return;
+        }
         let center = (min + max) * 0.5;
         let radius = ((max - min) * 0.5).length().max(10.0);
         let aspect = aspect.max(1e-4);
@@ -356,6 +372,30 @@ mod tests {
         assert!(matches!(cam.projection, Projection::Orthographic { .. }));
         cam.toggle_orthographic();
         assert!(matches!(cam.projection, Projection::Perspective { .. }));
+    }
+
+    #[test]
+    fn non_finite_or_empty_input_keeps_the_previous_state() {
+        let mut cam = Camera::default();
+        let before = cam;
+        cam.zoom(f32::NAN);
+        cam.zoom(f32::INFINITY);
+        cam.zoom(0.0);
+        cam.zoom(-2.0);
+        cam.orbit(f32::NAN, 0.1);
+        cam.orbit(0.1, f32::INFINITY);
+        cam.pan(f32::NAN, 0.0);
+        cam.fit_to_bounds(Vec3::splat(f32::NAN), Vec3::ONE, 1.0);
+        cam.fit_to_bounds(Vec3::ZERO, Vec3::splat(f32::INFINITY), 1.0);
+        cam.fit_to_bounds(Vec3::ZERO, Vec3::ONE, f32::NAN);
+        // Empty box: min > max.
+        cam.fit_to_bounds(Vec3::splat(10.0), Vec3::splat(-10.0), 1.0);
+        assert_eq!(cam, before);
+
+        // A degenerate (single-point) box is still valid.
+        cam.fit_to_bounds(Vec3::ONE, Vec3::ONE, 1.0);
+        assert_eq!(cam.target, Vec3::ONE);
+        assert!(cam.eye().is_finite());
     }
 
     #[test]

@@ -250,6 +250,9 @@ mod tests {
         .unwrap();
         let index = quickbrick_ldraw::PartIndex::build(quickbrick_ldraw::LibrarySource::Folder(dir.clone())).unwrap();
         let mut session = ModelSession::new(Some(index));
+        let found = session.search_parts("brick", 10).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, "3001.dat");
 
         let err = session
             .add_part("9999.dat", 4, [0.0, 0.0, 0.0], 0.0, false, true)

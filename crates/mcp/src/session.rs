@@ -208,11 +208,16 @@ impl ModelSession {
         Ok(canonical)
     }
 
-    pub fn search_parts(&self, query: &str, limit: usize) -> Vec<PartSummary> {
+    /// Search the loaded library. Fails if no library is loaded.
+    pub fn search_parts(&self, query: &str, limit: usize) -> Result<Vec<PartSummary>, String> {
         let Some(index) = &self.library else {
-            return Vec::new();
+            return Err(
+                "no LDraw library is loaded; start the server with --library PATH or install the \
+                 library with `quickbrick-cli library fetch`"
+                    .to_owned(),
+            );
         };
-        index
+        Ok(index
             .search(query, limit.clamp(1, 100))
             .into_iter()
             .map(|e| PartSummary {
@@ -221,7 +226,7 @@ impl ModelSession {
                 category: e.category.clone(),
                 keywords: e.keywords.clone(),
             })
-            .collect()
+            .collect())
     }
 
     pub fn add_part(

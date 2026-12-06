@@ -161,7 +161,7 @@ impl QuickBrickMcpServer {
     #[tool(description = "Search the LDraw parts library by number, name, category, or keywords")]
     fn part_search(&self, Parameters(args): Parameters<PartSearchArgs>) -> Result<String, String> {
         let s = self.lock_session();
-        let results = s.search_parts(&args.query, args.limit.unwrap_or(20));
+        let results = s.search_parts(&args.query, args.limit.unwrap_or(20))?;
         serde_json::to_string_pretty(&results).map_err(|e| e.to_string())
     }
 
@@ -209,21 +209,21 @@ impl QuickBrickMcpServer {
     fn part_remove(&self, Parameters(args): Parameters<PartRemoveArgs>) -> Result<String, String> {
         let mut s = self.lock_session();
         let id = s.remove_part(args.id)?;
-        Ok(format!("{{\"removed_id\": {id}}}"))
+        to_json(&serde_json::json!({ "removed_id": id }))
     }
 
     #[tool(description = "Undo the most recent model edit")]
     fn model_undo(&self) -> Result<String, String> {
         let mut s = self.lock_session();
         let undone = s.undo()?;
-        Ok(format!("{{\"undone\": {undone}}}"))
+        to_json(&serde_json::json!({ "undone": undone }))
     }
 
     #[tool(description = "Redo the most recently undone model edit")]
     fn model_redo(&self) -> Result<String, String> {
         let mut s = self.lock_session();
         let redone = s.redo()?;
-        Ok(format!("{{\"redone\": {redone}}}"))
+        to_json(&serde_json::json!({ "redone": redone }))
     }
 
     #[tool(description = "Describe the current model and all placed parts")]
@@ -242,8 +242,13 @@ impl QuickBrickMcpServer {
         let mut s = self.lock_session();
         let path = args.path.map(PathBuf::from);
         let saved = s.save_model(path.as_deref(), args.overwrite.unwrap_or(false))?;
-        Ok(format!("{{\"saved\": {:?}}}", saved.display().to_string()))
+        to_json(&serde_json::json!({ "saved": saved.display().to_string() }))
     }
+}
+
+/// Serialise a tool result as pretty JSON.
+fn to_json<T: serde::Serialize>(value: &T) -> Result<String, String> {
+    serde_json::to_string_pretty(value).map_err(|e| e.to_string())
 }
 
 #[tool_handler]
@@ -273,4 +278,45 @@ pub async fn serve_stdio(
         .map_err(|e| format!("failed to start MCP stdio server: {e}"))?;
     let _ = running.waiting().await.map_err(|e| format!("MCP server error: {e}"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn model_save_returns_valid_json_for_unusual_paths() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("quickbrick_mcp_json_{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A quote, a DEL control character and a non-ASCII letter: `{:?}` escapes DEL as
+        // `\u{7f}`, which is not valid JSON.
+        let path = dir.join("we\"ird \u{7f}\u{e9}.mpd");
+        let server = QuickBrickMcpServer::new(ModelSession::new(None));
+        let out = server
+            .model_save(Parameters(ModelSaveArgs {
+                path: Some(path.to_string_lossy().into_owned()),
+                overwrite: None,
+            }))
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(value["saved"].as_str(), Some(path.to_string_lossy().as_ref()));
+
+        let undone: serde_json::Value = serde_json::from_str(&server.model_undo().unwrap()).unwrap();
+        assert_eq!(undone["undone"], serde_json::Value::Bool(false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn part_search_errors_without_a_library() {
+        let server = QuickBrickMcpServer::new(ModelSession::new(None));
+        let err = server
+            .part_search(Parameters(PartSearchArgs {
+                query: "brick".to_owned(),
+                limit: None,
+            }))
+            .unwrap_err();
+        assert!(err.contains("no LDraw library is loaded"), "{err}");
+    }
 }
