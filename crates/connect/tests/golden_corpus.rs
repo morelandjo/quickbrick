@@ -16,6 +16,8 @@ struct PartSpec {
     height_ldu: f32,
     has_top_studs: bool,
     top_stud_rows_z: Option<usize>,
+    /// One male stud centred on the `-Z` face, pointing outward along `-Z`.
+    side_stud_neg_z: bool,
 }
 
 impl PartSpec {
@@ -34,6 +36,14 @@ impl PartSpec {
                     conns.push(Connector::stud(Vec3::new(x, 0.0, z), Mat3A::IDENTITY));
                 }
             }
+        }
+        if self.side_stud_neg_z {
+            // A stud points along `-orientation.y_axis`; rotating +90 deg about X maps the local
+            // Y axis to +Z, so this stud points along -Z from the centre of the -Z face.
+            conns.push(Connector::stud(
+                Vec3::new(0.0, self.height_ldu * 0.5, -half_z),
+                Mat3A::from_rotation_x(FRAC_PI_2),
+            ));
         }
         PartConnectivity::new(PartId::from(self.id), conns, ConnectivitySource::Inferred)
     }
@@ -57,6 +67,7 @@ const BRICK_2X4: PartSpec = PartSpec {
     height_ldu: 24.0,
     has_top_studs: true,
     top_stud_rows_z: None,
+    side_stud_neg_z: false,
 };
 const BRICK_2X2: PartSpec = PartSpec {
     id: "3003.dat",
@@ -65,6 +76,7 @@ const BRICK_2X2: PartSpec = PartSpec {
     height_ldu: 24.0,
     has_top_studs: true,
     top_stud_rows_z: None,
+    side_stud_neg_z: false,
 };
 const PLATE_2X4: PartSpec = PartSpec {
     id: "3020.dat",
@@ -73,6 +85,7 @@ const PLATE_2X4: PartSpec = PartSpec {
     height_ldu: 8.0,
     has_top_studs: true,
     top_stud_rows_z: None,
+    side_stud_neg_z: false,
 };
 const TILE_2X4: PartSpec = PartSpec {
     id: "87079.dat",
@@ -81,6 +94,7 @@ const TILE_2X4: PartSpec = PartSpec {
     height_ldu: 8.0,
     has_top_studs: false,
     top_stud_rows_z: None,
+    side_stud_neg_z: false,
 };
 const SLOPE_2X2: PartSpec = PartSpec {
     id: "3039.dat",
@@ -89,6 +103,25 @@ const SLOPE_2X2: PartSpec = PartSpec {
     height_ldu: 24.0,
     has_top_studs: true,
     top_stud_rows_z: Some(1), // Only the back row has studs
+    side_stud_neg_z: false,
+};
+const BRICK_1X1_SIDE_STUD: PartSpec = PartSpec {
+    id: "87087.dat",
+    width_studs: 1,
+    depth_studs: 1,
+    height_ldu: 24.0,
+    has_top_studs: true,
+    top_stud_rows_z: None,
+    side_stud_neg_z: true,
+};
+const PLATE_1X1: PartSpec = PartSpec {
+    id: "3024.dat",
+    width_studs: 1,
+    depth_studs: 1,
+    height_ldu: 8.0,
+    has_top_studs: true,
+    top_stud_rows_z: None,
+    side_stud_neg_z: false,
 };
 const BRICK_1X2: PartSpec = PartSpec {
     id: "3004.dat",
@@ -97,13 +130,14 @@ const BRICK_1X2: PartSpec = PartSpec {
     height_ldu: 24.0,
     has_top_studs: true,
     top_stud_rows_z: None,
+    side_stud_neg_z: false,
 };
 
 struct SnapGoldenCase {
     name: &'static str,
     base: PartSpec,
     incoming: PartSpec,
-    incoming_rot: f32,
+    incoming_rot: Mat3A,
     target_pos: Vec3,
     expected_pos: Vec3,
     expected_snapped: bool,
@@ -118,7 +152,7 @@ fn golden_snap_and_collision_corpus() {
             name: "brick_2x4_stacked_aligned",
             base: BRICK_2X4,
             incoming: BRICK_2X4,
-            incoming_rot: 0.0,
+            incoming_rot: Mat3A::IDENTITY,
             target_pos: Vec3::new(4.0, -20.0, -3.0),
             expected_pos: Vec3::new(0.0, -24.0, 0.0),
             expected_snapped: true,
@@ -129,7 +163,7 @@ fn golden_snap_and_collision_corpus() {
             name: "brick_2x4_stacked_offset_2_studs",
             base: BRICK_2X4,
             incoming: BRICK_2X4,
-            incoming_rot: 0.0,
+            incoming_rot: Mat3A::IDENTITY,
             target_pos: Vec3::new(43.0, -22.0, 2.0),
             expected_pos: Vec3::new(40.0, -24.0, 0.0),
             expected_snapped: true,
@@ -140,7 +174,7 @@ fn golden_snap_and_collision_corpus() {
             name: "brick_2x4_cross_rotated_90_on_brick_2x4",
             base: BRICK_2X4,
             incoming: BRICK_2X4,
-            incoming_rot: FRAC_PI_2,
+            incoming_rot: Mat3A::from_rotation_y(FRAC_PI_2),
             target_pos: Vec3::new(2.0, -23.0, -1.0),
             expected_pos: Vec3::new(0.0, -24.0, 0.0),
             expected_snapped: true,
@@ -151,7 +185,7 @@ fn golden_snap_and_collision_corpus() {
             name: "plate_2x4_on_brick_2x4",
             base: BRICK_2X4,
             incoming: PLATE_2X4,
-            incoming_rot: 0.0,
+            incoming_rot: Mat3A::IDENTITY,
             target_pos: Vec3::new(-2.0, -6.0, 1.5),
             expected_pos: Vec3::new(0.0, -8.0, 0.0),
             expected_snapped: true,
@@ -162,7 +196,7 @@ fn golden_snap_and_collision_corpus() {
             name: "tile_2x4_on_brick_2x4",
             base: BRICK_2X4,
             incoming: TILE_2X4,
-            incoming_rot: 0.0,
+            incoming_rot: Mat3A::IDENTITY,
             target_pos: Vec3::new(1.0, -9.0, -1.0),
             expected_pos: Vec3::new(0.0, -8.0, 0.0),
             expected_snapped: true,
@@ -173,7 +207,7 @@ fn golden_snap_and_collision_corpus() {
             name: "brick_above_studless_tile_falls_back_to_grid",
             base: TILE_2X4,
             incoming: BRICK_2X2,
-            incoming_rot: 0.0,
+            incoming_rot: Mat3A::IDENTITY,
             target_pos: Vec3::new(4.0, -22.0, 3.0),
             expected_pos: Vec3::new(0.0, -24.0, 0.0),
             expected_snapped: false,
@@ -184,12 +218,73 @@ fn golden_snap_and_collision_corpus() {
             name: "brick_1x2_on_slope_2x2_back_studs",
             base: SLOPE_2X2,
             incoming: BRICK_1X2,
-            incoming_rot: 0.0,
+            incoming_rot: Mat3A::IDENTITY,
             target_pos: Vec3::new(1.0, -22.0, -12.0),
             expected_pos: Vec3::new(0.0, -24.0, -10.0),
             expected_snapped: true,
             expected_matches: 2,
             expect_collision: false,
+        },
+        // Upside-down 2x4 (180 deg about X) above a 2x4: every connector axis is antiparallel to
+        // the base's (+Y vs -Y), so nothing mates and the grid fallback applies. MediumPlate grid
+        // (20 LDU horizontal, 8 LDU vertical): x 3/20 -> 0, y -21/8 = -2.625 -> -3 -> -24,
+        // z -2/20 -> 0. The flipped body spans y -48..-24, clear of the base's 0..24.
+        SnapGoldenCase {
+            name: "brick_2x4_upside_down_antiparallel_does_not_snap",
+            base: BRICK_2X4,
+            incoming: BRICK_2X4,
+            incoming_rot: Mat3A::from_rotation_x(std::f32::consts::PI),
+            target_pos: Vec3::new(3.0, -21.0, -2.0),
+            expected_pos: Vec3::new(0.0, -24.0, 0.0),
+            expected_snapped: false,
+            expected_matches: 0,
+            expect_collision: false,
+        },
+        // Plate 1x1 on the side stud of a 1x1 brick. The side stud sits at (0, 12, -10) pointing
+        // -Z. Rotating the plate +90 deg about X maps local (x, y, z) to (x, -z, y), so its tube at
+        // local (0, 8, 0) moves to (0, 0, 8) with axis +Z, matching the stud's axis. Placement =
+        // stud - tube offset = (0, 12, -18): the plate spans z -18..-10, flush with the -Z face.
+        // One pair mates (the plate's single tube).
+        SnapGoldenCase {
+            name: "plate_1x1_on_side_stud_of_brick_1x1",
+            base: BRICK_1X1_SIDE_STUD,
+            incoming: PLATE_1X1,
+            incoming_rot: Mat3A::from_rotation_x(FRAC_PI_2),
+            target_pos: Vec3::new(2.0, 10.0, -20.0),
+            expected_pos: Vec3::new(0.0, 12.0, -18.0),
+            expected_snapped: true,
+            expected_matches: 1,
+            expect_collision: false,
+        },
+        // 2x2 dropped level with a 2x4 at (8, 0, 9). Stud-to-tube candidates sit at y = -24 (on
+        // top) or y = +24 (underneath) on a 20 LDU x/z lattice through 0, so the nearest is at
+        // least sqrt(24^2 + 8^2 + 9^2) = 26.9 LDU away, beyond the 24 LDU snap range. Grid:
+        // x 8/20 -> 0, y 0, z 9/20 -> 0, so the 2x2 lands inside the 2x4 and collides.
+        SnapGoldenCase {
+            name: "brick_2x2_dropped_inside_brick_2x4_collides",
+            base: BRICK_2X4,
+            incoming: BRICK_2X2,
+            incoming_rot: Mat3A::IDENTITY,
+            target_pos: Vec3::new(8.0, 0.0, 9.0),
+            expected_pos: Vec3::new(0.0, 0.0, 0.0),
+            expected_snapped: false,
+            expected_matches: 0,
+            expect_collision: true,
+        },
+        // 2x2 at (8, -14, 9) over a studless tile. The only candidates put the 2x2's studs in the
+        // tile's tubes at y = +8, at least sqrt(22^2 + 8^2 + 9^2) = 25.4 LDU away, so no snap.
+        // Grid: y -14/8 = -1.75 -> -2 -> -16, so the 24 LDU brick spans y -16..8 and passes
+        // through the 8 LDU tile (y 0..8): collision.
+        SnapGoldenCase {
+            name: "brick_2x2_sunk_into_tile_2x4_collides",
+            base: TILE_2X4,
+            incoming: BRICK_2X2,
+            incoming_rot: Mat3A::IDENTITY,
+            target_pos: Vec3::new(8.0, -14.0, 9.0),
+            expected_pos: Vec3::new(0.0, -16.0, 0.0),
+            expected_snapped: false,
+            expected_matches: 0,
+            expect_collision: true,
         },
     ];
 
@@ -199,7 +294,7 @@ fn golden_snap_and_collision_corpus() {
         let inc_conn = case.incoming.connectivity();
         let scene = world_connectors(base_id, &base_conn, Affine3A::IDENTITY);
 
-        let target = Affine3A::from_translation(case.target_pos) * Affine3A::from_rotation_y(case.incoming_rot);
+        let target = Affine3A::from_translation(case.target_pos) * Affine3A::from_mat3(case.incoming_rot.into());
         let res = SnapSolver::solve(&inc_conn, target, &scene, 24.0, GridMode::MediumPlate);
 
         assert_eq!(
@@ -262,4 +357,25 @@ fn golden_interlocking_wall_has_zero_collisions_and_detects_intrusions() {
     let intruding =
         BRICK_2X2.obb(Affine3A::from_translation(Vec3::new(0.0, -10.0, 0.0)) * Affine3A::from_rotation_y(FRAC_PI_4));
     assert!(world.collides(&intruding, None));
+}
+
+/// Collision tolerance edge. Each box is shrunk by `DEFAULT_INWARD_TOLERANCE` (0.25 LDU) per face,
+/// so two boxes only collide once they overlap by more than 2 x 0.25 = 0.5 LDU.
+#[test]
+fn golden_collision_tolerance_edge() {
+    assert_eq!(DEFAULT_INWARD_TOLERANCE, 0.25);
+    let mut world = CollisionWorld::new();
+    world.insert(PlacementId::from_raw(1), BRICK_2X4.obb(Affine3A::IDENTITY));
+
+    // Side by side along X: flush is at x = 80 (half-widths 40 + 40).
+    for (overlap, collides) in [(0.0, false), (0.4, false), (0.6, true), (2.0, true)] {
+        let obb = BRICK_2X4.obb(Affine3A::from_translation(Vec3::new(80.0 - overlap, 0.0, 0.0)));
+        assert_eq!(world.collides(&obb, None), collides, "x overlap {overlap} LDU");
+    }
+
+    // Stacked: flush is at y = -24 (a brick is 24 LDU tall).
+    for (overlap, collides) in [(0.0, false), (0.4, false), (0.6, true), (4.0, true)] {
+        let obb = BRICK_2X4.obb(Affine3A::from_translation(Vec3::new(0.0, -24.0 + overlap, 0.0)));
+        assert_eq!(world.collides(&obb, None), collides, "y overlap {overlap} LDU");
+    }
 }
