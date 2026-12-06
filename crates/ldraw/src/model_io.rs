@@ -2,6 +2,11 @@
 //!
 //! In the MVP (RFC 0001 / D1), files containing MPD submodels open flattened for editing
 //! and save back as valid `.mpd` documents.
+//!
+//! Saving is lossy with respect to the original file: [`save_model_document`] writes a single
+//! flat `0 FILE` block containing one type-1 line per placement, plus a title, `Name:` and
+//! `Author:` header. Submodels (MPD blocks), steps (`0 STEP`), comments, and any META commands
+//! QuickBrick does not model are dropped, because the core [`Model`] holds only placements.
 
 use crate::ast::{Document, LdrFile, Line, Meta, SubfileRef};
 use crate::error::ParseError;

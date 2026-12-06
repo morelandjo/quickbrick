@@ -46,6 +46,19 @@ pub struct SubfileVisit {
     pub transform: Affine3A,
 }
 
+/// A non-fatal problem found while flattening.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FlattenWarning {
+    /// A type-1 line referenced a file that is neither an embedded MPD block nor in the library.
+    /// Its geometry is missing from the mesh; the reference is still listed in `subfile_refs`.
+    MissingSubfile {
+        /// The file name as written in the reference.
+        name: String,
+        /// Normalised name of the file containing the reference, if known.
+        referenced_from: Option<String>,
+    },
+}
+
 /// Flattened geometry of an LDraw part or sub-file.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct FlattenedMesh {
@@ -53,6 +66,8 @@ pub struct FlattenedMesh {
     pub edges: Vec<FlattenedEdge>,
     pub optional_lines: Vec<FlattenedOptionalLine>,
     pub subfile_refs: Vec<SubfileVisit>,
+    /// Non-fatal problems, such as references to missing sub-files.
+    pub warnings: Vec<FlattenWarning>,
     /// Axis-aligned bounding box `(min, max)` in LDU across all vertices.
     pub bounds: Option<(Vec3, Vec3)>,
 }
@@ -290,23 +305,28 @@ fn flatten_file<R: PartResolver>(
                     );
                     stack.pop();
                     result?;
-                } else if let Some(child_doc) = resolver.load_part(&sub.file)?
-                    && let Some(child_main) = child_doc.main_file()
-                {
-                    stack.push(key);
-                    let result = flatten_file(
-                        &child_doc,
-                        child_main,
-                        composed,
-                        child_color,
-                        child_invert,
-                        child_culled,
-                        stack,
-                        resolver,
-                        out,
-                    );
-                    stack.pop();
-                    result?;
+                } else if let Some(child_doc) = resolver.load_part(&sub.file)? {
+                    if let Some(child_main) = child_doc.main_file() {
+                        stack.push(key);
+                        let result = flatten_file(
+                            &child_doc,
+                            child_main,
+                            composed,
+                            child_color,
+                            child_invert,
+                            child_culled,
+                            stack,
+                            resolver,
+                            out,
+                        );
+                        stack.pop();
+                        result?;
+                    }
+                } else {
+                    out.warnings.push(FlattenWarning::MissingSubfile {
+                        name: sub.file.clone(),
+                        referenced_from: stack.last().cloned(),
+                    });
                 }
             }
             Line::LineSegment(seg) => {
@@ -363,6 +383,14 @@ fn flatten_file<R: PartResolver>(
     Ok(())
 }
 
+/// Resolve colour 16 (main/inherited) to the parent's colour.
+///
+/// Colour 24 (edge/complement) is deliberately left as-is: its value depends on the final
+/// resolved main colour's `EDGE` entry in LDConfig, which is the renderer's job (see
+/// `quickbrick_core::ColorTable::resolve`). Flattened edges and conditional lines therefore
+/// usually carry `ColorId(24)`. Known limitation: the renderer resolves it against the part's
+/// root colour, so a sub-file referenced with an explicit non-16 colour gets the root colour's
+/// edge rather than its own.
 fn resolve_line_color(color: ColorId, parent_color: ColorId) -> ColorId {
     if color == ColorId::MAIN { parent_color } else { color }
 }

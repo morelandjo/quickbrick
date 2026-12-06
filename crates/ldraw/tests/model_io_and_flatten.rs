@@ -3,7 +3,8 @@
 
 use quickbrick_core::{Affine3A, ColorId, Vec3};
 use quickbrick_ldraw::{
-    LibraryError, MemoryResolver, flatten_document, flatten_part, open_model_str, parse_str, save_model_mpd,
+    FlattenWarning, LibraryError, MemoryResolver, flatten_document, flatten_part, open_model_str, parse_str,
+    save_model_mpd,
 };
 use std::path::PathBuf;
 
@@ -235,4 +236,24 @@ fn bfc_culling_requires_whole_chain_certified() {
     resolver.insert("top.dat", parse_str(top, Some("top.dat")).unwrap());
     let mesh = flatten_part("top.dat", ColorId(4), &resolver).unwrap();
     assert!(!mesh.triangles[0].bfc_culled);
+}
+
+#[test]
+fn flatten_collects_missing_subfile_as_warning() {
+    let mut resolver = MemoryResolver::new();
+    let src = "\
+0 Part with a missing reference
+1 16 0 0 0 1 0 0 0 1 0 0 0 1 s\\gone.dat
+3 16 0 0 0 10 0 0 0 0 10
+";
+    resolver.insert("p.dat", parse_str(src, Some("p.dat")).unwrap());
+    let mesh = flatten_part("p.dat", ColorId(4), &resolver).unwrap();
+    assert_eq!(mesh.triangles.len(), 1);
+    assert_eq!(
+        mesh.warnings,
+        vec![FlattenWarning::MissingSubfile {
+            name: "s\\gone.dat".to_owned(),
+            referenced_from: Some("p.dat".to_owned()),
+        }]
+    );
 }

@@ -146,6 +146,7 @@ fn flattens_3001_from_complete_zip() {
     assert_eq!(mesh.edges.len(), 472, "edges");
     assert_eq!(mesh.optional_lines.len(), 224, "conditional lines");
     assert_eq!(mesh.subfile_refs.len(), 67, "sub-file references");
+    assert!(mesh.warnings.is_empty(), "warnings: {:?}", mesh.warnings);
 
     let stud_refs = mesh
         .subfile_refs

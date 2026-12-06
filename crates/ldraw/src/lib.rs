@@ -23,8 +23,8 @@ pub use download::{
 };
 pub use error::{ParseError, ParseErrorKind};
 pub use flatten::{
-    FlattenedEdge, FlattenedMesh, FlattenedOptionalLine, FlattenedTriangle, MemoryResolver, PartResolver, SubfileVisit,
-    flatten_document, flatten_part,
+    FlattenWarning, FlattenedEdge, FlattenedMesh, FlattenedOptionalLine, FlattenedTriangle, MemoryResolver,
+    PartResolver, SubfileVisit, flatten_document, flatten_part,
 };
 pub use library::{LibraryError, LibrarySource, PartEntry, PartIndex, PartKind, locate_library};
 pub use model_io::{open_model_bytes, open_model_document, open_model_str, save_model_document, save_model_mpd};
