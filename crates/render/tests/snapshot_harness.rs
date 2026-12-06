@@ -1,7 +1,114 @@
 //! Headless wgpu PNG snapshot test (issue #12, runs on Mesa lavapipe in Linux CI).
+//!
+//! # Golden images (issue #13)
+//!
+//! Rendered frames are compared with reference PNGs in `tests/golden/`, generated on Mesa
+//! lavapipe (the Vulkan software rasteriser Linux CI uses). Goldens are only compared when the
+//! adapter is lavapipe; on other adapters (hardware GPUs, macOS and Windows CI) the comparison is
+//! skipped and only the pixel-count assertions run.
+//!
+//! Regenerate on Linux with:
+//!
+//! ```text
+//! VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json QUICKBRICK_FORCE_FALLBACK_ADAPTER=1 \
+//!     QUICKBRICK_UPDATE_GOLDENS=1 cargo test -p quickbrick-render --test snapshot_harness
+//! ```
+//!
+//! `QUICKBRICK_FORCE_FALLBACK_ADAPTER=1` makes `HeadlessContext` ask for the CPU adapter first, so
+//! a machine with a GPU does not pick a GL adapter over lavapipe. In Linux CI (`CI` set) a
+//! non-lavapipe adapter is an error, so the golden comparison cannot be skipped silently there.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use quickbrick_render::{HeadlessContext, compare_rgba, decode_png, encode_png, render_smoke_triangle_png};
+use quickbrick_core::{Affine3A, ColorId, Vec3};
+use quickbrick_render::{
+    Camera, CameraPreset, GpuMesh, HeadlessContext, InstancedRenderer, OffscreenTarget, RenderInstance, compare_rgba,
+    decode_png, encode_png, render_smoke_triangle_png,
+};
+
+/// Per-channel difference a pixel may have before it counts as differing.
+const GOLDEN_CHANNEL_TOLERANCE: u8 = 8;
+/// Largest share of pixels (in parts per thousand) allowed to differ beyond the tolerance, to absorb
+/// edge rasterisation differences between Mesa versions.
+const GOLDEN_MAX_DIFFERING_PER_MILLE: usize = 10;
+
+fn is_lavapipe(info: &wgpu::AdapterInfo) -> bool {
+    info.backend == wgpu::Backend::Vulkan
+        && (info.name.to_ascii_lowercase().contains("llvmpipe")
+            || info.driver.to_ascii_lowercase().contains("llvmpipe"))
+}
+
+fn env_flag(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+/// Compare `rgba` with `tests/golden/<name>.png`, or write it when regenerating.
+fn check_golden(ctx: &HeadlessContext, name: &str, width: u32, height: u32, rgba: &[u8]) {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden");
+    let path = dir.join(format!("{name}.png"));
+    let update = env_flag("QUICKBRICK_UPDATE_GOLDENS");
+    let info = &ctx.adapter_info;
+
+    if !is_lavapipe(info) {
+        assert!(
+            !(cfg!(target_os = "linux") && std::env::var_os("CI").is_some()),
+            "golden {name}: Linux CI must render on the lavapipe Vulkan adapter, got {:?} ({:?}); \
+             set QUICKBRICK_FORCE_FALLBACK_ADAPTER=1",
+            info.name,
+            info.backend
+        );
+        assert!(
+            !update,
+            "QUICKBRICK_UPDATE_GOLDENS=1 needs the lavapipe Vulkan adapter, got {:?} ({:?}); \
+             run with VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json QUICKBRICK_FORCE_FALLBACK_ADAPTER=1",
+            info.name, info.backend
+        );
+        eprintln!(
+            "skipping golden {name}: adapter {:?} ({:?}) is not lavapipe",
+            info.name, info.backend
+        );
+        return;
+    }
+
+    let png = encode_png(width, height, rgba).unwrap();
+    if update {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, png).unwrap();
+        eprintln!("wrote golden {}", path.display());
+        return;
+    }
+
+    if !path.exists() {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, png).unwrap();
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "golden {} was missing; wrote the lavapipe render there. Regenerate goldens locally with \
+             QUICKBRICK_UPDATE_GOLDENS=1 on lavapipe and commit them",
+            path.display()
+        );
+        eprintln!("golden {} was missing; wrote it (commit it)", path.display());
+        return;
+    }
+
+    let (ew, eh, expected) = decode_png(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!((ew, eh), (width, height), "golden {name} has a different size");
+    let diff = compare_rgba(&expected, rgba, GOLDEN_CHANNEL_TOLERANCE).unwrap();
+    let total = (width * height) as usize;
+    let allowed = total * GOLDEN_MAX_DIFFERING_PER_MILLE / 1000;
+    if diff.differing_pixels > allowed {
+        let out_dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("golden-failures");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let actual_path = out_dir.join(format!("{name}.actual.png"));
+        std::fs::write(&actual_path, png).unwrap();
+        panic!(
+            "golden {name}: {} of {total} pixels differ by more than {GOLDEN_CHANNEL_TOLERANCE} (allowed {allowed}, \
+             max channel diff {}); actual render written to {}",
+            diff.differing_pixels,
+            diff.max_channel_diff,
+            actual_path.display()
+        );
+    }
+}
 
 #[test]
 fn png_round_trip_and_diff_helper() {
@@ -41,6 +148,7 @@ fn headless_smoke_triangle_snapshot() {
     let png_bytes = render_smoke_triangle_png(&ctx, 64, 64).unwrap();
     let (w, h, rgba) = decode_png(&png_bytes).unwrap();
     assert_eq!((w, h), (64, 64));
+    check_golden(&ctx, "smoke_triangle", w, h, &rgba);
 
     let pixel = |x: u32, y: u32| -> [u8; 4] {
         let i = ((y * w + x) * 4) as usize;
@@ -60,4 +168,197 @@ fn headless_smoke_triangle_snapshot() {
     assert!(center[1].abs_diff(26) <= 4, "center={center:?}");
     assert!(center[2].abs_diff(13) <= 4, "center={center:?}");
     assert_eq!(center[3], 255);
+}
+
+#[test]
+fn instanced_ten_part_model_with_transparency_snapshot() {
+    let ctx = match HeadlessContext::new() {
+        Ok(ctx) => ctx,
+        Err(err) => {
+            if cfg!(target_os = "linux") && std::env::var_os("CI").is_some() {
+                panic!("headless wgpu context failed in Linux CI: {err}");
+            }
+            eprintln!("skipping instanced snapshot (no adapter locally): {err}");
+            return;
+        }
+    };
+
+    let target = OffscreenTarget::new(&ctx.device, 160, 120);
+    let mut renderer = InstancedRenderer::new(&ctx.device, target.format);
+
+    // One shared 2x2 brick box mesh (40 x 24 x 40 LDU).
+    let brick_mesh = GpuMesh::from_box(
+        &ctx.device,
+        "brick-2x2",
+        Vec3::new(-20.0, 0.0, -20.0),
+        Vec3::new(20.0, 24.0, 20.0),
+    );
+    let meshes = [brick_mesh];
+
+    // Build a 10-part model:
+    // - 4 opaque Red bricks (bottom row)
+    // - 4 opaque Yellow bricks (top row)
+    // - 2 translucent Trans-Blue bricks placed in front of the Red bricks (-Z, toward the Front camera)
+    let red = [0.85, 0.12, 0.10, 1.0];
+    let yellow = [0.95, 0.80, 0.10, 1.0];
+    let trans_blue = [0.10, 0.45, 0.95, 0.5];
+
+    let mut instances = Vec::with_capacity(10);
+    for i in 0..4 {
+        let x = -60.0 + (i as f32) * 40.0;
+        instances.push(RenderInstance {
+            mesh_id: 0,
+            color_id: ColorId(4),
+            rgba: red,
+            transform: Affine3A::from_translation(Vec3::new(x, 0.0, 0.0)),
+        });
+        instances.push(RenderInstance {
+            mesh_id: 0,
+            color_id: ColorId(14),
+            rgba: yellow,
+            transform: Affine3A::from_translation(Vec3::new(x, -24.0, 0.0)),
+        });
+    }
+    for x in [-20.0, 20.0] {
+        instances.push(RenderInstance {
+            mesh_id: 0,
+            color_id: ColorId(41),
+            rgba: trans_blue,
+            transform: Affine3A::from_translation(Vec3::new(x, 0.0, -40.0)),
+        });
+    }
+
+    let mut camera = Camera::default();
+    camera.set_preset(CameraPreset::Front);
+    camera.fit_to_bounds(
+        Vec3::new(-80.0, -24.0, -60.0),
+        Vec3::new(80.0, 24.0, 20.0),
+        160.0 / 120.0,
+    );
+
+    let stats = renderer.render(
+        &ctx.device,
+        &ctx.queue,
+        target.view(),
+        160,
+        120,
+        wgpu::Color {
+            r: 0.08,
+            g: 0.09,
+            b: 0.12,
+            a: 1.0,
+        },
+        &camera,
+        &meshes,
+        &instances,
+    );
+
+    // 8 opaque bricks batched into 2 (mesh, color) draw calls + 2 trans bricks coalesced into 1 draw call = 3 draws!
+    assert_eq!(stats.instances, 10);
+    assert_eq!(stats.draw_calls, 3);
+
+    let rgba = target.read_rgba(&ctx).unwrap();
+    let png = encode_png(160, 120, &rgba).unwrap();
+    let (w, h, decoded) = decode_png(&png).unwrap();
+    assert_eq!((w, h), (160, 120));
+    check_golden(&ctx, "instanced_ten_part_front", w, h, &decoded);
+
+    // Verify we have background pixels, red-dominant opaque pixels, yellow-dominant opaque pixels,
+    // and blended purple-ish pixels where Trans-Blue overlaps the Red bricks behind it.
+    let mut yellow_pixels = 0usize;
+    let mut blended_pixels = 0usize;
+    for px in decoded.as_chunks::<4>().0 {
+        if px[0] > 120 && px[1] > 100 && px[2] < 50 {
+            yellow_pixels += 1;
+        }
+        // Trans-Blue (high B) over Red (high R) produces a pixel with both noticeable R and B.
+        if px[0] > 60 && px[2] > 60 && px[1] < px[2] {
+            blended_pixels += 1;
+        }
+    }
+    assert!(
+        yellow_pixels > 100,
+        "expected yellow opaque bricks, got {yellow_pixels} px"
+    );
+    assert!(
+        blended_pixels > 50,
+        "expected alpha-blended transparent-over-opaque pixels, got {blended_pixels} px"
+    );
+}
+
+#[test]
+fn renderer_reuses_instance_buffer_and_depth_texture_between_frames() {
+    let ctx = match HeadlessContext::new() {
+        Ok(ctx) => ctx,
+        Err(err) => {
+            if cfg!(target_os = "linux") && std::env::var_os("CI").is_some() {
+                panic!("headless wgpu context failed in Linux CI: {err}");
+            }
+            eprintln!("skipping renderer reuse test (no adapter locally): {err}");
+            return;
+        }
+    };
+
+    let small = OffscreenTarget::new(&ctx.device, 32, 32);
+    let large = OffscreenTarget::new(&ctx.device, 48, 32);
+    let mut renderer = InstancedRenderer::new(&ctx.device, small.format);
+    let meshes = [GpuMesh::from_box(
+        &ctx.device,
+        "box",
+        Vec3::new(-10.0, -10.0, -10.0),
+        Vec3::new(10.0, 10.0, 10.0),
+    )];
+    let make = |n: usize| -> Vec<RenderInstance> {
+        (0..n)
+            .map(|i| RenderInstance {
+                mesh_id: 0,
+                color_id: ColorId(4),
+                rgba: [0.8, 0.1, 0.1, 1.0],
+                transform: Affine3A::from_translation(Vec3::new(i as f32, 0.0, 0.0)),
+            })
+            .collect()
+    };
+    let camera = Camera::default();
+    let clear = wgpu::Color::BLACK;
+    let frame = |r: &mut InstancedRenderer, target: &OffscreenTarget, w: u32, h: u32, n: usize| {
+        let stats = r.render(
+            &ctx.device,
+            &ctx.queue,
+            target.view(),
+            w,
+            h,
+            clear,
+            &camera,
+            &meshes,
+            &make(n),
+        );
+        assert_eq!(stats.instances as usize, n);
+    };
+
+    // First frame: one instance buffer (minimum 64) and one depth texture.
+    frame(&mut renderer, &small, 32, 32, 10);
+    assert_eq!(renderer.instance_capacity(), 64);
+    assert_eq!(renderer.depth_size(), Some((32, 32)));
+    assert_eq!(renderer.frame_allocations(), 2);
+
+    // Same size and fewer or equal instances: nothing is allocated.
+    for n in [10, 64, 1] {
+        frame(&mut renderer, &small, 32, 32, n);
+    }
+    assert_eq!(renderer.frame_allocations(), 2);
+
+    // More instances than capacity: the buffer doubles until it fits (64 -> 128 -> 256).
+    frame(&mut renderer, &small, 32, 32, 200);
+    assert_eq!(renderer.instance_capacity(), 256);
+    assert_eq!(renderer.frame_allocations(), 3);
+
+    // A size change recreates only the depth texture.
+    frame(&mut renderer, &large, 48, 32, 200);
+    assert_eq!(renderer.depth_size(), Some((48, 32)));
+    assert_eq!(renderer.instance_capacity(), 256);
+    assert_eq!(renderer.frame_allocations(), 4);
+
+    // An empty frame still clears and allocates nothing.
+    frame(&mut renderer, &large, 48, 32, 0);
+    assert_eq!(renderer.frame_allocations(), 4);
 }

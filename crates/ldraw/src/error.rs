@@ -22,6 +22,15 @@ pub enum ParseErrorKind {
     BadBfc(String),
     #[error("invalid !COLOUR meta: {0}")]
     BadColourMeta(String),
+    #[error("placement of {file:?} has a non-finite (NaN or infinite) transform value")]
+    NonFiniteTransform { file: String },
+    #[error("placement of {file:?} has a singular (zero or near-zero determinant) transform matrix")]
+    SingularTransform { file: String },
+    #[error(
+        "placement of {file:?} scales an axis by about {scale}, beyond the allowed maximum of {}",
+        crate::model_io::MAX_PLACEMENT_SCALE
+    )]
+    TransformScaleTooLarge { file: String, scale: u32 },
 }
 
 /// An LDraw parse error with optional file name and 1-based line number.
@@ -56,9 +65,13 @@ impl ParseError {
 
 impl fmt::Display for ParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.file {
-            Some(file) => write!(f, "{file}:{}", self.line)?,
-            None => write!(f, "line {}", self.line)?,
+        // Line 0 means the error is not tied to a single source line (for example a transform
+        // that only becomes invalid once submodel transforms are composed).
+        match (&self.file, self.line) {
+            (Some(file), 0) => write!(f, "{file}")?,
+            (Some(file), line) => write!(f, "{file}:{line}")?,
+            (None, 0) => write!(f, "model")?,
+            (None, line) => write!(f, "line {line}")?,
         }
         if let Some(block) = &self.block {
             write!(f, " (in block {block})")?;

@@ -44,8 +44,9 @@ QuickBrick uses the LDraw coordinate system natively throughout `quickbrick-core
 
 - **Units:** LDraw Units (`f32` LDU). `1 stud = 20 LDU` horizontally (`LDU_PER_STUD = 20`),
   `1 plate = 8 LDU` vertically (`LDU_PER_PLATE = 8`), `1 brick = 24 LDU` (`LDU_PER_BRICK = 24`).
-- **Axes:** right-handed, `+X` right, `-Y` up, `+Z` toward the front/viewer (matching the LDraw
-  File Format Specification).
+- **Axes:** right-handed, `+X` right, `+Y` down (so `-Y` is up), `+Z` away from a viewer looking at
+  the model's front (matching the LDraw File Format Specification). The front view looks from `-Z`
+  toward `+Z`.
 - **Transform representation:** `glam::Affine3A` (`f32` 3×3 linear matrix + 3D translation).
 
 LDraw line type 1 stores 12 floats `[x, y, z, a, b, c, d, e, f, g, h, i]` representing the row-major

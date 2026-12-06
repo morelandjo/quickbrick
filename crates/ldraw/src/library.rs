@@ -232,6 +232,43 @@ impl PartIndex {
         self.by_id.get(&key).map(|&idx| &self.entries[idx])
     }
 
+    /// Search top-level parts by case-insensitive whitespace-separated query terms across
+    /// part ID, description, `!CATEGORY`, and `!KEYWORDS`.
+    pub fn search(&self, query: &str, limit: usize) -> Vec<&PartEntry> {
+        let terms: Vec<String> = query.split_whitespace().map(str::to_ascii_lowercase).collect();
+        if terms.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let mut matches: Vec<(u8, &PartEntry)> = Vec::new();
+        for entry in self.parts() {
+            let id_l = entry.id.as_str();
+            let desc_l = entry.description.to_ascii_lowercase();
+            let cat_l = entry
+                .category
+                .as_deref()
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default();
+            let kw_l: Vec<String> = entry.keywords.iter().map(|k| k.to_ascii_lowercase()).collect();
+
+            let all_match = terms.iter().all(|t| {
+                id_l.contains(t) || desc_l.contains(t) || cat_l.contains(t) || kw_l.iter().any(|k| k.contains(t))
+            });
+            if all_match {
+                // Rank exact ID / prefix ID matches ahead of description/keyword matches.
+                let rank = if terms.len() == 1 && (id_l == terms[0] || id_l == format!("{}.dat", terms[0])) {
+                    0
+                } else if id_l.starts_with(&terms[0]) {
+                    1
+                } else {
+                    2
+                };
+                matches.push((rank, entry));
+            }
+        }
+        matches.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.id.cmp(&b.1.id)));
+        matches.into_iter().take(limit).map(|(_, e)| e).collect()
+    }
+
     /// Read the raw bytes of an indexed part/subpart/primitive from the backing ZIP or folder.
     pub fn read_entry_bytes(&self, id: &str) -> Result<Vec<u8>, LibraryError> {
         let entry = self.get(id).ok_or_else(|| LibraryError::NotFound(id.to_owned()))?;

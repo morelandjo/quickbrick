@@ -33,7 +33,9 @@ SUBCOMMANDS:
                 Show the located LDraw library, part counts, LDConfig colours, and cache path
     connectivity <PART> [--library PATH] [--shadow PATH]
                 Print a part's connectors (LDCad shadow data, else inferred)
-    mcp         Run the MCP server (planned)
+    mcp [--library PATH] [--model PATH] [--root DIR]
+                Run the stdio MCP server over core model commands; --root confines
+                the model paths its tools may read and write to DIR
     help        Print this message
 ";
 
@@ -51,10 +53,7 @@ fn run(args: &[String]) -> ExitCode {
         Some("validate") => run_validate(&args[1..]),
         Some("library") => run_library(&args[1..]),
         Some("connectivity") => run_connectivity(&args[1..]),
-        Some("mcp") => {
-            eprintln!("quickbrick-cli: 'mcp' is not implemented yet");
-            ExitCode::FAILURE
-        }
+        Some("mcp") => run_mcp(&args[1..]),
         Some(other) => {
             eprintln!("quickbrick-cli: unknown argument '{other}'\n\n{USAGE}");
             ExitCode::from(2)
@@ -525,6 +524,70 @@ fn run_connectivity(args: &[String]) -> ExitCode {
     }
 }
 
+fn run_mcp(args: &[String]) -> ExitCode {
+    let mut library_path: Option<PathBuf> = None;
+    let mut model_path: Option<PathBuf> = None;
+    let mut root: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "help" | "--help" | "-h" => {
+                println!("USAGE: quickbrick-cli mcp [--library PATH] [--model PATH] [--root DIR]");
+                return ExitCode::SUCCESS;
+            }
+            "--library" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("quickbrick-cli mcp: missing path after --library");
+                    return ExitCode::from(2);
+                };
+                library_path = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--model" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("quickbrick-cli mcp: missing path after --model");
+                    return ExitCode::from(2);
+                };
+                model_path = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--root" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("quickbrick-cli mcp: missing directory after --root");
+                    return ExitCode::from(2);
+                };
+                let dir = PathBuf::from(val);
+                if !dir.is_dir() {
+                    eprintln!("quickbrick-cli mcp: --root {} is not a directory", dir.display());
+                    return ExitCode::from(2);
+                }
+                root = Some(dir);
+                i += 2;
+            }
+            other => {
+                eprintln!("quickbrick-cli mcp: unknown option '{other}'");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("quickbrick-cli mcp: failed to start runtime: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    match rt.block_on(quickbrick_mcp::serve_stdio(library_path, model_path, root)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("quickbrick-cli mcp: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     run(&args)
@@ -555,6 +618,12 @@ mod tests {
         assert_eq!(run(&["bogus".into()]), ExitCode::from(2));
         assert_eq!(run(&["library".into(), "help".into()]), ExitCode::SUCCESS);
         assert_eq!(run(&["connectivity".into()]), ExitCode::from(2));
+        assert_eq!(run(&["mcp".into(), "--help".into()]), ExitCode::SUCCESS);
+        assert_eq!(run(&["mcp".into(), "--root".into()]), ExitCode::from(2));
+        assert_eq!(
+            run(&["mcp".into(), "--root".into(), "/nonexistent/quickbrick-root".into()]),
+            ExitCode::from(2)
+        );
     }
 
     #[test]

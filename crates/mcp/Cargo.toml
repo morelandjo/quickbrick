@@ -9,3 +9,13 @@ publish = false
 
 [lints]
 workspace = true
+
+[dependencies]
+quickbrick-connect.workspace = true
+quickbrick-core.workspace = true
+quickbrick-ldraw.workspace = true
+rmcp.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
