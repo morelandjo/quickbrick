@@ -183,11 +183,13 @@ fn parse_bracket_params(s: &str) -> std::collections::HashMap<String, &str> {
     map
 }
 
-fn parse_gender(params: &std::collections::HashMap<String, &str>) -> Gender {
+/// LDCad's snap meta docs give `SNAP_CYL` and `SNAP_GEN` a default gender of male, and treat
+/// `SNAP_CLP` as female; callers pass that default for a missing or unknown `gender`.
+fn parse_gender(params: &std::collections::HashMap<String, &str>, default: Gender) -> Gender {
     match params.get("gender").map(|s| s.to_ascii_uppercase()).as_deref() {
         Some("M") => Gender::Male,
         Some("F") => Gender::Female,
-        _ => Gender::Neutral,
+        _ => default,
     }
 }
 
@@ -349,7 +351,7 @@ fn classify_cyl(gender: Gender, secs: Option<&str>) -> (ConnectorKind, f32, f32)
 }
 
 fn emit_snap_cyl(params: &std::collections::HashMap<String, &str>) -> Vec<SnapItem> {
-    let gender = parse_gender(params);
+    let gender = parse_gender(params, Gender::Male);
     let base_pos = params.get("pos").and_then(|s| parse_vec3(s)).unwrap_or(Vec3::ZERO);
     let ori = params.get("ori").and_then(|s| parse_ori(s)).unwrap_or(Mat3A::IDENTITY);
     let (kind, radius, length) = classify_cyl(gender, params.get("secs").copied());
@@ -376,7 +378,7 @@ fn emit_snap_cyl(params: &std::collections::HashMap<String, &str>) -> Vec<SnapIt
 }
 
 fn emit_snap_clp(params: &std::collections::HashMap<String, &str>) -> SnapItem {
-    let gender = parse_gender(params);
+    let gender = parse_gender(params, Gender::Female);
     let base_pos = params.get("pos").and_then(|s| parse_vec3(s)).unwrap_or(Vec3::ZERO);
     let ori = params.get("ori").and_then(|s| parse_ori(s)).unwrap_or(Mat3A::IDENTITY);
     let radius = params.get("radius").and_then(|s| s.parse::<f32>().ok()).unwrap_or(4.0);
@@ -404,7 +406,14 @@ fn emit_snap_clp(params: &std::collections::HashMap<String, &str>) -> SnapItem {
 }
 
 fn emit_snap_generic(directive: &str, params: &std::collections::HashMap<String, &str>) -> SnapItem {
-    let gender = parse_gender(params);
+    let gender = parse_gender(
+        params,
+        if directive == "SNAP_GEN" {
+            Gender::Male
+        } else {
+            Gender::Neutral
+        },
+    );
     let base_pos = params.get("pos").and_then(|s| parse_vec3(s)).unwrap_or(Vec3::ZERO);
     let ori = params.get("ori").and_then(|s| parse_ori(s)).unwrap_or(Mat3A::IDENTITY);
 
@@ -456,6 +465,25 @@ mod tests {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn missing_gender_uses_documented_defaults() {
+        let genders = |text: &str| -> Vec<Gender> {
+            parse_shadow_connectivity(PartId::from("t.dat"), text)
+                .map(|c| c.connectors.iter().map(|k| k.gender).collect())
+                .unwrap_or_default()
+        };
+        assert_eq!(genders("0 !LDCAD SNAP_CYL [secs=R 6 4]\n"), vec![Gender::Male]);
+        assert_eq!(genders("0 !LDCAD SNAP_GEN [bounding=box 4 4 4]\n"), vec![Gender::Male]);
+        assert_eq!(
+            genders("0 !LDCAD SNAP_CLP [radius=4] [length=8]\n"),
+            vec![Gender::Female]
+        );
+        assert_eq!(
+            genders("0 !LDCAD SNAP_CYL [gender=F] [secs=R 8 4]\n"),
+            vec![Gender::Female]
+        );
     }
 
     #[test]
