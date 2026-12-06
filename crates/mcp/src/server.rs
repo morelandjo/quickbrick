@@ -291,8 +291,14 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("quickbrick_mcp_json_{nanos}"));
         std::fs::create_dir_all(&dir).unwrap();
         // A quote, a DEL control character and a non-ASCII letter: `{:?}` escapes DEL as
-        // `\u{7f}`, which is not valid JSON.
-        let path = dir.join("we\"ird \u{7f}\u{e9}.mpd");
+        // `\u{7f}`, which is not valid JSON. Windows forbids `"` in file names; there the
+        // path's own backslashes still need JSON escaping.
+        let name = if cfg!(windows) {
+            "we'ird \u{7f}\u{e9}.mpd"
+        } else {
+            "we\"ird \u{7f}\u{e9}.mpd"
+        };
+        let path = dir.join(name);
         let server = QuickBrickMcpServer::new(ModelSession::new(None));
         let out = server
             .model_save(Parameters(ModelSaveArgs {
