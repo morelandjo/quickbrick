@@ -19,12 +19,12 @@ documentation and the clean-room policy.
 
 ## In progress now
 
-- **[M1 Parts library and LDraw I/O](https://github.com/morelandjo/quickbrick/milestone/2)**: LDraw parser and writer, LDConfig colours, library download and cache, open and save `.ldr` / `.mpd`. 0 of 11 pieces done (as of 2026-12-06, rough, not a promise).
+- **[M1 Parts library and LDraw I/O](https://github.com/morelandjo/quickbrick/milestone/2)**: LDraw parser and writer, LDConfig colours, library download and cache, open and save `.ldr` / `.mpd`. 6 of 12 pieces done (as of 2026-12-06, rough, not a promise).
 
 ## Next (M2 to M5 make up the MVP)
 
 - **[M2 Viewport](https://github.com/morelandjo/quickbrick/milestone/3)**: wgpu instanced rendering, camera (orbit, pan, zoom, presets, orthographic), edge lines, ground grid, picking. 0 of 9 pieces done (as of 2026-12-06, rough, not a promise).
-- **[M3 Building basics](https://github.com/morelandjo/quickbrick/milestone/4)**: place a part, grid modes, stud snapping, collision, move and rotate gizmos, selection modes, clone, delete, undo and redo. 0 of 9 pieces done (as of 2026-12-06, rough, not a promise).
+- **[M3 Building basics](https://github.com/morelandjo/quickbrick/milestone/4)**: place a part, grid modes, stud snapping, collision, move and rotate gizmos, selection modes, clone, delete, undo and redo. 1 of 9 pieces done (as of 2026-12-06, rough, not a promise).
 - **[M4 Parts palette and colours](https://github.com/morelandjo/quickbrick/milestone/5)**: search, categories, thumbnails, colour picker, favourites. 0 of 4 pieces done (as of 2026-12-06, rough, not a promise).
 - **[M5 MCP and CLI](https://github.com/morelandjo/quickbrick/milestone/6)**: headless MCP stdio server and CLI (convert, validate) with tools that mirror core commands. A live in-app MCP server is optional. 0 of 5 pieces done (as of 2026-12-06, rough, not a promise).
 
