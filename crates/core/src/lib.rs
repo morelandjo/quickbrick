@@ -9,6 +9,11 @@
 
 use std::fmt;
 
+pub mod color;
+pub mod command;
+
+pub use color::{ColorDef, ColorFinish, ColorTable, EdgeColorSpec, ResolvedColor};
+pub use command::{Command, CommandError, CommandStack};
 pub use glam::{Affine3A, Mat3A, Vec3, Vec3A};
 
 /// LDraw units (LDU) per stud on the horizontal (`X`/`Z`) grid.
@@ -219,10 +224,21 @@ impl Model {
         self.placements.iter_mut().find(|p| p.id == id)
     }
 
-    /// Insert a new placement and return its newly allocated [`PlacementId`].
-    pub fn insert(&mut self, part: PartId, color: ColorId, transform: Affine3A) -> PlacementId {
+    /// Allocate a fresh monotonic [`PlacementId`] without inserting a placement yet.
+    pub fn allocate_id(&mut self) -> PlacementId {
         let id = PlacementId(self.next_id);
         self.next_id = self.next_id.saturating_add(1);
+        id
+    }
+
+    /// Peek at the next raw ID that would be allocated (useful for tests/diagnostics).
+    pub const fn peek_next_id(&self) -> u64 {
+        self.next_id
+    }
+
+    /// Insert a new placement and return its newly allocated [`PlacementId`].
+    pub fn insert(&mut self, part: PartId, color: ColorId, transform: Affine3A) -> PlacementId {
+        let id = self.allocate_id();
         self.placements.push(Placement {
             id,
             part,
@@ -237,6 +253,11 @@ impl Model {
     /// Returns `false` without modifying the model if a placement with the same ID already exists.
     /// Advances the internal ID allocator past `placement.id` so future [`Self::insert`] calls never collide.
     pub fn insert_with_id(&mut self, placement: Placement) -> bool {
+        self.insert_at_with_id(self.placements.len(), placement)
+    }
+
+    /// Insert a placement with a predetermined [`PlacementId`] at a specific position (clamped to `len`).
+    pub fn insert_at_with_id(&mut self, index: usize, placement: Placement) -> bool {
         if self.get(placement.id).is_some() {
             return false;
         }
@@ -244,15 +265,21 @@ impl Model {
         if next_needed > self.next_id {
             self.next_id = next_needed;
         }
-        self.placements.push(placement);
+        let pos = index.min(self.placements.len());
+        self.placements.insert(pos, placement);
         true
     }
 
     /// Remove and return the placement with the given [`PlacementId`], preserving the order of
     /// remaining placements.
     pub fn remove(&mut self, id: PlacementId) -> Option<Placement> {
+        self.remove_with_index(id).map(|(_, p)| p)
+    }
+
+    /// Remove and return `(original_index, placement)` for the given [`PlacementId`].
+    pub fn remove_with_index(&mut self, id: PlacementId) -> Option<(usize, Placement)> {
         let idx = self.placements.iter().position(|p| p.id == id)?;
-        Some(self.placements.remove(idx))
+        Some((idx, self.placements.remove(idx)))
     }
 }
 
