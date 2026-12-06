@@ -458,6 +458,7 @@ fn edge_and_conditional_lines_snapshot() {
     );
 
     let rgba = target.read_rgba(&ctx).unwrap();
+    check_golden(&ctx, "edge_and_conditional_lines", 128, 128, &rgba);
     let mut black_edge_pixels = 0usize;
     let mut green_silhouette_pixels = 0usize;
     let mut magenta_interior_pixels = 0usize;
@@ -582,6 +583,7 @@ fn hidden_back_edges_stay_hidden_when_viewed_from_far_away() {
     );
 
     let rgba = target.read_rgba(&ctx).unwrap();
+    check_golden(&ctx, "far_back_edges_hidden", 128, 128, &rgba);
     // Where a hidden edge meets the silhouette it is within a pixel or two of the visible faces
     // in depth and on screen, so any depth bias lets it through there. Ignore those spots.
     let view_proj = camera.view_proj(1.0);
