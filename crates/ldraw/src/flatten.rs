@@ -118,7 +118,7 @@ pub fn flatten_part<R: PartResolver>(
     let Some(doc) = resolver.load_part(name)? else {
         return Err(LibraryError::NotFound(name.to_owned()));
     };
-    flatten_document(&doc, root_color, resolver)
+    flatten_root(&doc, Some(name), root_color, resolver)
 }
 
 /// Flatten a parsed [`Document`] (resolving external references through `resolver`).
@@ -127,11 +127,39 @@ pub fn flatten_document<R: PartResolver>(
     root_color: ColorId,
     resolver: &R,
 ) -> Result<FlattenedMesh, LibraryError> {
+    flatten_root(doc, None, root_color, resolver)
+}
+
+fn flatten_root<R: PartResolver>(
+    doc: &Document,
+    root_name: Option<&str>,
+    root_color: ColorId,
+    resolver: &R,
+) -> Result<FlattenedMesh, LibraryError> {
     let mut mesh = FlattenedMesh::default();
     let Some(main) = doc.main_file() else {
         return Ok(mesh);
     };
-    flatten_file(doc, main, Affine3A::IDENTITY, root_color, false, 0, resolver, &mut mesh)?;
+    // The reference stack holds the normalised names of the files currently being flattened,
+    // from the root down. A reference to a name already on the stack is a cycle; a name that
+    // was visited and popped again (a diamond such as A->B->D, A->C->D) is not.
+    let mut stack: Vec<String> = Vec::new();
+    for name in [root_name, main.name.as_deref()].into_iter().flatten() {
+        let key = normalise_part_name(name);
+        if !stack.contains(&key) {
+            stack.push(key);
+        }
+    }
+    flatten_file(
+        doc,
+        main,
+        Affine3A::IDENTITY,
+        root_color,
+        false,
+        &mut stack,
+        resolver,
+        &mut mesh,
+    )?;
     Ok(mesh)
 }
 
@@ -197,14 +225,10 @@ fn flatten_file<R: PartResolver>(
     transform: Affine3A,
     parent_color: ColorId,
     invert_all: bool,
-    depth: usize,
+    stack: &mut Vec<String>,
     resolver: &R,
     out: &mut FlattenedMesh,
 ) -> Result<(), LibraryError> {
-    if depth >= MAX_FLATTEN_DEPTH {
-        return Ok(());
-    }
-
     let mut bfc = BfcState::default();
 
     for line in &file.lines {
@@ -228,32 +252,52 @@ fn flatten_file<R: PartResolver>(
                     transform: composed,
                 });
 
+                let key = normalise_part_name(&sub.file);
+                if stack.contains(&key) {
+                    let mut chain = stack.clone();
+                    chain.push(key);
+                    return Err(LibraryError::ReferenceCycle(chain));
+                }
+                // Backstop for pathological but acyclic nesting.
+                if stack.len() >= MAX_FLATTEN_DEPTH {
+                    return Err(LibraryError::NestingTooDeep {
+                        name: sub.file.clone(),
+                        limit: MAX_FLATTEN_DEPTH,
+                    });
+                }
+
                 if container_doc.is_mpd
                     && let Some(embedded) = container_doc.find_file(&sub.file)
                 {
-                    flatten_file(
+                    stack.push(key);
+                    let result = flatten_file(
                         container_doc,
                         embedded,
                         composed,
                         child_color,
                         child_invert,
-                        depth + 1,
+                        stack,
                         resolver,
                         out,
-                    )?;
+                    );
+                    stack.pop();
+                    result?;
                 } else if let Some(child_doc) = resolver.load_part(&sub.file)?
                     && let Some(child_main) = child_doc.main_file()
                 {
-                    flatten_file(
+                    stack.push(key);
+                    let result = flatten_file(
                         &child_doc,
                         child_main,
                         composed,
                         child_color,
                         child_invert,
-                        depth + 1,
+                        stack,
                         resolver,
                         out,
-                    )?;
+                    );
+                    stack.pop();
+                    result?;
                 }
             }
             Line::LineSegment(seg) => {

@@ -21,6 +21,12 @@ pub enum LibraryError {
     Parse(#[from] ParseError),
     #[error("library entry not found: {0}")]
     NotFound(String),
+    /// A sub-file reference chain loops back on itself (for example `a.ldr` referencing `a.ldr`).
+    #[error("sub-file reference cycle: {}", .0.join(" -> "))]
+    ReferenceCycle(Vec<String>),
+    /// Sub-file nesting exceeded the flattening depth limit.
+    #[error("sub-file nesting deeper than {limit} levels at {name}")]
+    NestingTooDeep { name: String, limit: usize },
     #[error("not a valid LDraw library zip or folder: {}", .0.display())]
     InvalidSource(PathBuf),
 }

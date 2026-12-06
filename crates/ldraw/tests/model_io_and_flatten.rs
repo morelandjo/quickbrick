@@ -2,7 +2,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use quickbrick_core::{Affine3A, ColorId, Vec3};
-use quickbrick_ldraw::{MemoryResolver, flatten_part, open_model_str, parse_str, save_model_mpd};
+use quickbrick_ldraw::{
+    LibraryError, MemoryResolver, flatten_document, flatten_part, open_model_str, parse_str, save_model_mpd,
+};
 use std::path::PathBuf;
 
 fn fixture_path(rel: &str) -> PathBuf {
@@ -137,4 +139,65 @@ fn flattens_triangles_quads_edges_optional_lines_and_bfc_winding() {
     // Subfile visits preserve transforms.
     assert_eq!(mesh.subfile_refs[0].part.as_str(), "s/sub.dat");
     assert_eq!(mesh.subfile_refs[0].transform, Affine3A::IDENTITY);
+}
+
+#[test]
+fn flatten_rejects_mpd_block_that_references_itself_twice() {
+    // Without a reference stack this would recurse 2^64 times.
+    let src = "\
+0 FILE a.ldr
+0 Self referencing block
+1 16 0 0 0 1 0 0 0 1 0 0 0 1 a.ldr
+1 16 0 0 0 1 0 0 0 1 0 0 0 1 A.LDR
+3 16 0 0 0 10 0 0 0 0 10
+";
+    let doc = parse_str(src, Some("a.mpd")).unwrap();
+    let start = std::time::Instant::now();
+    let err = flatten_document(&doc, ColorId(4), &MemoryResolver::new()).unwrap_err();
+    assert!(
+        matches!(&err, LibraryError::ReferenceCycle(chain) if chain == &["a.ldr".to_owned(), "a.ldr".to_owned()]),
+        "unexpected error: {err}"
+    );
+    assert!(start.elapsed() < std::time::Duration::from_secs(1));
+}
+
+#[test]
+fn flatten_rejects_indirect_library_cycle() {
+    let mut resolver = MemoryResolver::new();
+    resolver.insert(
+        "a.dat",
+        parse_str("0 A\n1 16 0 0 0 1 0 0 0 1 0 0 0 1 b.dat\n", Some("a.dat")).unwrap(),
+    );
+    resolver.insert(
+        "b.dat",
+        parse_str("0 B\n1 16 0 0 0 1 0 0 0 1 0 0 0 1 a.dat\n", Some("b.dat")).unwrap(),
+    );
+    let err = flatten_part("a.dat", ColorId(4), &resolver).unwrap_err();
+    assert!(
+        matches!(err, LibraryError::ReferenceCycle(_)),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn flatten_accepts_diamond_references() {
+    // A -> B, A -> C, B -> D, C -> D: D is reached twice but is never its own ancestor.
+    let src = "\
+0 FILE a.ldr
+1 16 0 0 0 1 0 0 0 1 0 0 0 1 b.ldr
+1 16 0 0 0 1 0 0 0 1 0 0 0 1 c.ldr
+
+0 FILE b.ldr
+1 16 0 0 0 1 0 0 0 1 0 0 0 1 d.ldr
+
+0 FILE c.ldr
+1 16 0 0 0 1 0 0 0 1 0 0 0 1 d.ldr
+
+0 FILE d.ldr
+3 16 0 0 0 10 0 0 0 0 10
+";
+    let doc = parse_str(src, Some("diamond.mpd")).unwrap();
+    let mesh = flatten_document(&doc, ColorId(4), &MemoryResolver::new()).unwrap();
+    assert_eq!(mesh.triangles.len(), 2);
+    assert_eq!(mesh.subfile_refs.len(), 4);
 }
