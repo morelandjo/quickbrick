@@ -2,7 +2,9 @@
 
 mod connectivity;
 
-use quickbrick_connect::{CollisionWorld, ConnectorKind, DEFAULT_INWARD_TOLERANCE, Obb, body_bounds, resolve_connectivity};
+use quickbrick_connect::{
+    CollisionWorld, ConnectorKind, DEFAULT_INWARD_TOLERANCE, Obb, body_bounds, resolve_connectivity,
+};
 use quickbrick_core::{Affine3A, ColorId, Model, PartId};
 use quickbrick_ldraw::{
     DownloadProgress, LibrarySource, PartIndex, default_mesh_cache_dir, download_ldraw_library,
@@ -223,6 +225,13 @@ fn validate_with_library(input_path: &Path, model: &Model, lib_source: Option<Li
         }
     };
 
+    // Shadow-first connectivity (D5) when the LDCad Shadow Library is installed; inference otherwise.
+    let shadow = locate_shadow_library(None);
+    let resolver = connectivity::LibrarySnapResolver {
+        index: &index,
+        shadow: shadow.as_ref(),
+    };
+
     let mut missing_parts = 0usize;
     let mut flatten_errors = 0usize;
     let mut collisions = 0usize;
@@ -254,7 +263,7 @@ fn validate_with_library(input_path: &Path, model: &Model, lib_source: Option<Li
             .iter()
             .map(|s| (s.part.clone(), s.transform))
             .collect();
-        let conn = resolve_connectivity(placement.part.clone(), None, &refs, Some((min, max)), None);
+        let conn = resolve_connectivity(placement.part.clone(), Some(&resolver), &refs, Some((min, max)), None);
         let (min, max) = body_bounds(min, max, &conn);
         let obb = Obb::from_local_bounds(min, max, placement.transform, DEFAULT_INWARD_TOLERANCE);
         collisions += world.query_colliding(&obb, Some(placement.id)).len();
