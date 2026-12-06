@@ -1,0 +1,17 @@
+0 FILE main model.ldr
+0 Main Assembly
+0 Name: main model.ldr
+0 Author: QuickBrick Test Suite
+1 4 0 0 0 1 0 0 0 1 0 0 0 1 sub assembly.ldr
+1 14 40 0 0 1 0 0 0 1 0 0 0 1 3001.dat
+0 STEP
+0 NOFILE
+0 Trailing commentary after NOFILE is ignored by MPD readers
+
+0 FILE sub assembly.ldr
+0 Sub Assembly
+0 Name: sub assembly.ldr
+0 Author: QuickBrick Test Suite
+1 16 0 0 0 1 0 0 0 1 0 0 0 1 3003.dat
+1 0x2FF8800 0 -24 0 1 0 0 0 1 0 0 0 1 3003.dat
+0 NOFILE

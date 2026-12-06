@@ -1,0 +1,13 @@
+0 Edge Cases Fixture
+0
+0 // Empty comment above, tabs and scientific notation below
+	1	4	1e-5	-2.5E+1	0.0	1	0	0	0	1	0	0	0	1	my part with spaces.dat   
+
+0 WRITE Build step message
+0 PRINT Legacy print message
+0 CLEAR
+0 PAUSE
+0 SAVE
+0 !HISTORY 2026-12-06 [QuickBrick] Initial fixture
+0 !HELP Custom help line preserved as comment
+0 abcü non-ASCII byte at index 4 regression check

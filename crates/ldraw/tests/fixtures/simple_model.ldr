@@ -1,0 +1,8 @@
+0 Simple Stacked Bricks
+0 Name: simple_model.ldr
+0 Author: QuickBrick Test Suite
+0 // Two 2x4 bricks stacked vertically (-Y is up)
+1 4 0 0 0 1 0 0 0 1 0 0 0 1 3001.dat
+0 STEP
+1 1 0 -24 0 0 0 1 0 1 0 -1 0 0 3001.dat
+0 STEP
