@@ -124,42 +124,62 @@ fn parse_ori(raw: &str) -> Option<Mat3A> {
     }
 }
 
-/// Expand an LDCad `[grid=xMode xCnt zMode zCnt xStep zStep]` specification into local offsets.
-fn expand_grid_offsets(params: &std::collections::HashMap<String, &str>) -> Vec<Vec3> {
-    let Some(raw) = params.get("grid") else {
+/// Expand an LDCad `[grid=...]` value into offsets in the meta's local X/Z plane.
+///
+/// Per LDCad's snap meta documentation (melkert.net/LDCad/tech/meta, `grid` parameter of
+/// `SNAP_CYL` and `SNAP_INCL`): the value is `Xcnt Zcnt Xstep Zstep`; each count may be
+/// preceded by a `C` to centre the grid on that axis around `pos`, and without `C` the axis
+/// "will add to the pos parameter" (it starts at `pos` and steps in the positive direction).
+/// Only X and Z are given because snap info is Y-axis oriented. No other modes are defined.
+/// The documented form separates the prefix (`C 4 C 8 20 20`); an attached `C4` is also accepted.
+/// A missing or malformed grid yields a single offset at the origin.
+pub(crate) fn expand_grid_offsets(raw: Option<&str>) -> Vec<Vec3> {
+    let Some(raw) = raw else {
         return vec![Vec3::ZERO];
     };
-    let tokens: Vec<&str> = raw.split_whitespace().collect();
-    if tokens.len() < 6 {
-        return vec![Vec3::ZERO];
-    }
-
-    let x_mode = tokens[0];
-    let x_cnt = tokens[1].parse::<usize>().unwrap_or(1).max(1);
-    let z_mode = tokens[2];
-    let z_cnt = tokens[3].parse::<usize>().unwrap_or(1).max(1);
-    let x_step = tokens[4].parse::<f32>().unwrap_or(20.0);
-    let z_step = tokens[5].parse::<f32>().unwrap_or(20.0);
-
-    let x_offsets = axis_offsets(x_mode, x_cnt, x_step);
-    let z_offsets = axis_offsets(z_mode, z_cnt, z_step);
-
-    let mut out = Vec::with_capacity(x_cnt * z_cnt);
-    for &z in &z_offsets {
-        for &x in &x_offsets {
-            out.push(Vec3::new(x, 0.0, z));
+    match parse_grid(raw) {
+        Some(((x_centre, x_cnt), (z_centre, z_cnt), x_step, z_step)) => {
+            let xs = axis_offsets(x_centre, x_cnt, x_step);
+            let zs = axis_offsets(z_centre, z_cnt, z_step);
+            let mut out = Vec::with_capacity(xs.len() * zs.len());
+            for &z in &zs {
+                for &x in &xs {
+                    out.push(Vec3::new(x, 0.0, z));
+                }
+            }
+            out
         }
+        None => vec![Vec3::ZERO],
     }
-    out
 }
 
-fn axis_offsets(mode: &str, count: usize, step: f32) -> Vec<f32> {
-    let start = if mode.eq_ignore_ascii_case("C") {
+type GridAxis = (bool, usize);
+
+fn parse_grid(raw: &str) -> Option<(GridAxis, GridAxis, f32, f32)> {
+    let mut tokens = raw.split_whitespace().peekable();
+    let mut axis = || -> Option<GridAxis> {
+        let tok = tokens.next()?;
+        let (centre, count_tok) = if tok.eq_ignore_ascii_case("C") {
+            (true, tokens.next()?)
+        } else if let Some(rest) = tok.strip_prefix(['C', 'c']) {
+            (true, rest)
+        } else {
+            (false, tok)
+        };
+        let count = count_tok.parse::<usize>().ok()?;
+        (count >= 1).then_some((centre, count))
+    };
+    let x = axis()?;
+    let z = axis()?;
+    let x_step = tokens.next()?.parse::<f32>().ok()?;
+    let z_step = tokens.next()?.parse::<f32>().ok()?;
+    Some((x, z, x_step, z_step))
+}
+
+fn axis_offsets(centre: bool, count: usize, step: f32) -> Vec<f32> {
+    let start = if centre {
         -((count as f32 - 1.0) * 0.5) * step
-    } else if mode.eq_ignore_ascii_case("E") {
-        -((count as f32 - 1.0) * step)
     } else {
-        // "B" or default: begin at 0 and step positively.
         0.0
     };
     (0..count).map(|i| start + (i as f32) * step).collect()
@@ -201,7 +221,7 @@ fn emit_snap_cyl(params: &std::collections::HashMap<String, &str>, out: &mut Vec
     let (kind, radius, length) = classify_cyl(gender, params.get("secs").copied());
     let id = params.get("id").map(|s| (*s).to_owned());
 
-    for offset in expand_grid_offsets(params) {
+    for offset in expand_grid_offsets(params.get("grid").copied()) {
         let pos = base_pos + ori.mul_vec3(offset);
         out.push(Connector {
             kind: kind.clone(),
@@ -228,17 +248,16 @@ fn emit_snap_clp(params: &std::collections::HashMap<String, &str>, out: &mut Vec
     };
     let id = params.get("id").map(|s| (*s).to_owned());
 
-    for offset in expand_grid_offsets(params) {
-        out.push(Connector {
-            kind: kind.clone(),
-            gender,
-            position: base_pos + ori.mul_vec3(offset),
-            orientation: ori,
-            radius,
-            length,
-            id: id.clone(),
-        });
-    }
+    // The documentation defines `grid` only for SNAP_CYL and SNAP_INCL, so clips place once.
+    out.push(Connector {
+        kind,
+        gender,
+        position: base_pos,
+        orientation: ori,
+        radius,
+        length,
+        id,
+    });
 }
 
 fn emit_snap_generic(directive: &str, params: &std::collections::HashMap<String, &str>, out: &mut Vec<Connector>) {
@@ -247,15 +266,68 @@ fn emit_snap_generic(directive: &str, params: &std::collections::HashMap<String,
     let ori = params.get("ori").and_then(|s| parse_ori(s)).unwrap_or(Mat3A::IDENTITY);
     let id = params.get("id").map(|s| (*s).to_owned());
 
-    for offset in expand_grid_offsets(params) {
-        out.push(Connector {
-            kind: ConnectorKind::Generic(directive.to_owned()),
-            gender,
-            position: base_pos + ori.mul_vec3(offset),
-            orientation: ori,
-            radius: 0.0,
-            length: 0.0,
-            id: id.clone(),
-        });
+    // No `grid` parameter is documented for SNAP_FGR / SNAP_GEN: one placement.
+    out.push(Connector {
+        kind: ConnectorKind::Generic(directive.to_owned()),
+        gender,
+        position: base_pos,
+        orientation: ori,
+        radius: 0.0,
+        length: 0.0,
+        id,
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn positions(text: &str) -> Vec<(f32, f32, f32)> {
+        parse_shadow_connectivity(PartId::from("t.dat"), text)
+            .map(|c| {
+                c.connectors
+                    .iter()
+                    .map(|k| (k.position.x, k.position.y, k.position.z))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn plain_grid_steps_from_pos() {
+        let got = positions("0 !LDCAD SNAP_CYL [gender=M] [secs=R 6 4] [pos=5 0 7] [grid=2 2 20 20]\n");
+        assert_eq!(
+            got,
+            vec![(5.0, 0.0, 7.0), (25.0, 0.0, 7.0), (5.0, 0.0, 27.0), (25.0, 0.0, 27.0)]
+        );
+    }
+
+    #[test]
+    fn centred_grid_per_axis() {
+        // X centred (3 → -20, 0, 20), Z not centred (2 → 0, 10).
+        let got = positions("0 !LDCAD SNAP_CYL [gender=M] [secs=R 6 4] [grid=C 3 2 20 10]\n");
+        assert_eq!(
+            got,
+            vec![
+                (-20.0, 0.0, 0.0),
+                (0.0, 0.0, 0.0),
+                (20.0, 0.0, 0.0),
+                (-20.0, 0.0, 10.0),
+                (0.0, 0.0, 10.0),
+                (20.0, 0.0, 10.0),
+            ]
+        );
+        // Attached prefix is accepted too.
+        assert_eq!(positions("0 !LDCAD SNAP_CYL [grid=C2 C2 20 20]\n").len(), 4);
+    }
+
+    #[test]
+    fn grid_follows_ori_and_rejects_undocumented_modes() {
+        // ori rotates local +X onto -Z.
+        let got = positions("0 !LDCAD SNAP_CYL [ori=0 0 1 0 1 0 -1 0 0] [grid=2 1 20 20]\n");
+        assert_eq!(got.len(), 2);
+        assert!((got[1].2 + 20.0).abs() < 1e-5 && got[1].0.abs() < 1e-5);
+        // `B`/`E` are not documented modes: the grid is malformed and places once.
+        assert_eq!(positions("0 !LDCAD SNAP_CYL [grid=B 2 E 2 20 20]\n").len(), 1);
     }
 }
