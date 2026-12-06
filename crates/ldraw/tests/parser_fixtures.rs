@@ -264,3 +264,13 @@ fn lowercase_file_comment_is_not_mpd_framing() {
     assert_eq!(file.lines.len(), 3);
     assert!(matches!(&file.lines[1], Line::Meta(Meta::Comment(c)) if c == "file made by hand"));
 }
+
+#[test]
+fn mpd_error_reports_outer_name_absolute_line_and_block() {
+    let src = "0 FILE a.ldr\n0 x\n0 FILE b.ldr\n3 16 0 0 0 1 1 1 bad 0 0\n";
+    let err = parse_str(src, Some("m.mpd")).unwrap_err();
+    assert_eq!(err.file.as_deref(), Some("m.mpd"));
+    assert_eq!(err.line, 4);
+    assert_eq!(err.block.as_deref(), Some("b.ldr"));
+    assert!(err.to_string().starts_with("m.mpd:4 (in block b.ldr): "));
+}

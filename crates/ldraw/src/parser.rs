@@ -61,9 +61,11 @@ pub fn parse_str(input: &str, file: Option<&str>) -> Result<Document, ParseError
             continue;
         }
 
-        let active_file = if is_mpd { current_name.as_deref().or(file) } else { file };
+        let block = if is_mpd { current_name.as_deref() } else { None };
 
-        if let Some(parsed) = parse_line(trimmed).map_err(|kind| ParseError::new(active_file, line_no, kind))? {
+        if let Some(parsed) =
+            parse_line(trimmed).map_err(|kind| ParseError::new(file, line_no, kind).with_block(block))?
+        {
             current_lines.push(parsed);
         }
     }
