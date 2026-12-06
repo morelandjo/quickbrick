@@ -252,12 +252,32 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 
 /// Instanced mesh renderer supporting opaque `(mesh, colour)` batching and back-to-front
 /// sorted transparent rendering.
+///
+/// The instance buffer and depth texture are kept between frames: the buffer grows by doubling
+/// when a frame needs more instances than it holds, and the depth texture is recreated only when
+/// the target size changes.
 pub struct InstancedRenderer {
     opaque_pipeline: wgpu::RenderPipeline,
     transparent_pipeline: wgpu::RenderPipeline,
     camera_buffer: wgpu::Buffer,
     camera_bind_group: wgpu::BindGroup,
+    instance_buffer: Option<wgpu::Buffer>,
+    /// Capacity of `instance_buffer` in instances.
+    instance_capacity: u64,
+    depth: Option<DepthTarget>,
+    /// Number of GPU buffers and textures created by [`InstancedRenderer::render`] so far.
+    frame_allocations: u64,
 }
+
+struct DepthTarget {
+    // Kept alive for the view.
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    size: (u32, u32),
+}
+
+/// Smallest instance buffer allocated, in instances.
+const MIN_INSTANCE_CAPACITY: u64 = 64;
 
 impl InstancedRenderer {
     pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -356,14 +376,83 @@ impl InstancedRenderer {
             transparent_pipeline,
             camera_buffer,
             camera_bind_group,
+            instance_buffer: None,
+            instance_capacity: 0,
+            depth: None,
+            frame_allocations: 0,
         }
     }
 
-    /// Render `instances` referencing `meshes` into `color_view` with a fresh depth buffer,
-    /// returning per-frame draw call and instance counts.
+    /// Capacity of the persistent instance buffer, in instances (`0` before the first draw).
+    pub fn instance_capacity(&self) -> u64 {
+        self.instance_capacity
+    }
+
+    /// Size of the persistent depth texture, if one has been created.
+    pub fn depth_size(&self) -> Option<(u32, u32)> {
+        self.depth.as_ref().map(|d| d.size)
+    }
+
+    /// Number of GPU buffers and textures [`InstancedRenderer::render`] has created so far.
+    pub fn frame_allocations(&self) -> u64 {
+        self.frame_allocations
+    }
+
+    /// Make sure the instance buffer holds at least `needed` instances, doubling its capacity
+    /// until it does.
+    fn ensure_instance_capacity(&mut self, device: &wgpu::Device, needed: u64) {
+        if self.instance_buffer.is_some() && needed <= self.instance_capacity {
+            return;
+        }
+        let mut capacity = self.instance_capacity.max(MIN_INSTANCE_CAPACITY);
+        while capacity < needed {
+            capacity = capacity.saturating_mul(2);
+        }
+        let stride = std::mem::size_of::<InstanceGpu>() as u64;
+        self.instance_buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("quickbrick-instance-buffer"),
+            size: capacity.saturating_mul(stride),
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        }));
+        self.instance_capacity = capacity;
+        self.frame_allocations += 1;
+    }
+
+    /// Make sure the depth texture matches a `width` x `height` target, recreating it only on a
+    /// size change.
+    fn ensure_depth(&mut self, device: &wgpu::Device, width: u32, height: u32) {
+        let size = (width.max(1), height.max(1));
+        if self.depth.as_ref().is_none_or(|d| d.size != size) {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("quickbrick-depth"),
+                size: wgpu::Extent3d {
+                    width: size.0,
+                    height: size.1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: Self::DEPTH_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            self.frame_allocations += 1;
+            self.depth = Some(DepthTarget {
+                _texture: texture,
+                view,
+                size,
+            });
+        }
+    }
+
+    /// Render `instances` referencing `meshes` into `color_view`, returning per-frame draw call
+    /// and instance counts. Reuses the renderer's instance buffer and depth texture.
     #[allow(clippy::too_many_arguments)]
     pub fn render(
-        &self,
+        &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         color_view: &wgpu::TextureView,
@@ -436,30 +525,21 @@ impl InstancedRenderer {
             }
         }
 
-        let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("quickbrick-depth"),
-            size: wgpu::Extent3d {
-                width: width.max(1),
-                height: height.max(1),
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: Self::DEPTH_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-        });
-        let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
-
+        if !gpu_instances.is_empty() {
+            self.ensure_instance_capacity(device, gpu_instances.len() as u64);
+            if let Some(buffer) = &self.instance_buffer {
+                queue.write_buffer(buffer, 0, bytemuck::cast_slice(&gpu_instances));
+            }
+        }
+        self.ensure_depth(device, width, height);
+        let Some(depth) = &self.depth else {
+            return RenderStats::default();
+        };
+        let depth_view = &depth.view;
         let instance_buffer = if gpu_instances.is_empty() {
             None
         } else {
-            Some(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("quickbrick-instance-buffer"),
-                contents: bytemuck::cast_slice(&gpu_instances),
-                usage: wgpu::BufferUsages::VERTEX,
-            }))
+            self.instance_buffer.as_ref()
         };
 
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -480,7 +560,7 @@ impl InstancedRenderer {
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &depth_view,
+                    view: depth_view,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
                         store: wgpu::StoreOp::Store,
@@ -492,9 +572,10 @@ impl InstancedRenderer {
                 multiview_mask: None,
             });
 
-            if let Some(inst_buf) = &instance_buffer {
+            if let Some(inst_buf) = instance_buffer {
+                let used = gpu_instances.len() as u64 * std::mem::size_of::<InstanceGpu>() as u64;
                 pass.set_bind_group(0, &self.camera_bind_group, &[]);
-                pass.set_vertex_buffer(1, inst_buf.slice(..));
+                pass.set_vertex_buffer(1, inst_buf.slice(..used));
 
                 if !opaque_draws.is_empty() {
                     pass.set_pipeline(&self.opaque_pipeline);

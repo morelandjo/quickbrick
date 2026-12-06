@@ -184,7 +184,7 @@ fn instanced_ten_part_model_with_transparency_snapshot() {
     };
 
     let target = OffscreenTarget::new(&ctx.device, 160, 120);
-    let renderer = InstancedRenderer::new(&ctx.device, target.format);
+    let mut renderer = InstancedRenderer::new(&ctx.device, target.format);
 
     // One shared 2x2 brick box mesh (40 x 24 x 40 LDU).
     let brick_mesh = GpuMesh::from_box(
@@ -284,4 +284,81 @@ fn instanced_ten_part_model_with_transparency_snapshot() {
         blended_pixels > 50,
         "expected alpha-blended transparent-over-opaque pixels, got {blended_pixels} px"
     );
+}
+
+#[test]
+fn renderer_reuses_instance_buffer_and_depth_texture_between_frames() {
+    let ctx = match HeadlessContext::new() {
+        Ok(ctx) => ctx,
+        Err(err) => {
+            if cfg!(target_os = "linux") && std::env::var_os("CI").is_some() {
+                panic!("headless wgpu context failed in Linux CI: {err}");
+            }
+            eprintln!("skipping renderer reuse test (no adapter locally): {err}");
+            return;
+        }
+    };
+
+    let small = OffscreenTarget::new(&ctx.device, 32, 32);
+    let large = OffscreenTarget::new(&ctx.device, 48, 32);
+    let mut renderer = InstancedRenderer::new(&ctx.device, small.format);
+    let meshes = [GpuMesh::from_box(
+        &ctx.device,
+        "box",
+        Vec3::new(-10.0, -10.0, -10.0),
+        Vec3::new(10.0, 10.0, 10.0),
+    )];
+    let make = |n: usize| -> Vec<RenderInstance> {
+        (0..n)
+            .map(|i| RenderInstance {
+                mesh_id: 0,
+                color_id: ColorId(4),
+                rgba: [0.8, 0.1, 0.1, 1.0],
+                transform: Affine3A::from_translation(Vec3::new(i as f32, 0.0, 0.0)),
+            })
+            .collect()
+    };
+    let camera = Camera::default();
+    let clear = wgpu::Color::BLACK;
+    let frame = |r: &mut InstancedRenderer, target: &OffscreenTarget, w: u32, h: u32, n: usize| {
+        let stats = r.render(
+            &ctx.device,
+            &ctx.queue,
+            target.view(),
+            w,
+            h,
+            clear,
+            &camera,
+            &meshes,
+            &make(n),
+        );
+        assert_eq!(stats.instances as usize, n);
+    };
+
+    // First frame: one instance buffer (minimum 64) and one depth texture.
+    frame(&mut renderer, &small, 32, 32, 10);
+    assert_eq!(renderer.instance_capacity(), 64);
+    assert_eq!(renderer.depth_size(), Some((32, 32)));
+    assert_eq!(renderer.frame_allocations(), 2);
+
+    // Same size and fewer or equal instances: nothing is allocated.
+    for n in [10, 64, 1] {
+        frame(&mut renderer, &small, 32, 32, n);
+    }
+    assert_eq!(renderer.frame_allocations(), 2);
+
+    // More instances than capacity: the buffer doubles until it fits (64 -> 128 -> 256).
+    frame(&mut renderer, &small, 32, 32, 200);
+    assert_eq!(renderer.instance_capacity(), 256);
+    assert_eq!(renderer.frame_allocations(), 3);
+
+    // A size change recreates only the depth texture.
+    frame(&mut renderer, &large, 48, 32, 200);
+    assert_eq!(renderer.depth_size(), Some((48, 32)));
+    assert_eq!(renderer.instance_capacity(), 256);
+    assert_eq!(renderer.frame_allocations(), 4);
+
+    // An empty frame still clears and allocates nothing.
+    frame(&mut renderer, &large, 48, 32, 0);
+    assert_eq!(renderer.frame_allocations(), 4);
 }
