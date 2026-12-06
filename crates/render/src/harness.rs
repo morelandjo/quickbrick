@@ -23,6 +23,10 @@ pub enum RenderError {
         actual_w: u32,
         actual_h: u32,
     },
+    #[error("RGBA buffer length mismatch: expected {expected} bytes, got {actual} bytes")]
+    LengthMismatch { expected: usize, actual: usize },
+    #[error("RGBA buffer length {0} is not a whole number of 4-byte pixels")]
+    PartialPixel(usize),
 }
 
 /// A headless `wgpu` device + queue suitable for offscreen rendering and CI snapshot tests.
@@ -215,9 +219,22 @@ pub struct SnapshotDiff {
     pub max_channel_diff: u8,
 }
 
-/// Compare two RGBA8 buffers of identical length, counting pixels where any channel differs by
-/// more than `tolerance`.
-pub fn compare_rgba(expected: &[u8], actual: &[u8], tolerance: u8) -> SnapshotDiff {
+/// Compare two RGBA8 buffers, counting pixels where any channel differs by more than
+/// `tolerance`.
+///
+/// Returns [`RenderError::LengthMismatch`] when the buffers differ in length (different image
+/// sizes must never pass as "no differences"), and [`RenderError::PartialPixel`] when the length
+/// is not a multiple of 4.
+pub fn compare_rgba(expected: &[u8], actual: &[u8], tolerance: u8) -> Result<SnapshotDiff, RenderError> {
+    if expected.len() != actual.len() {
+        return Err(RenderError::LengthMismatch {
+            expected: expected.len(),
+            actual: actual.len(),
+        });
+    }
+    if !expected.len().is_multiple_of(4) {
+        return Err(RenderError::PartialPixel(expected.len()));
+    }
     let mut differing_pixels = 0usize;
     let mut max_channel_diff = 0u8;
     for (ep, ap) in expected.as_chunks::<4>().0.iter().zip(actual.as_chunks::<4>().0.iter()) {
@@ -235,10 +252,10 @@ pub fn compare_rgba(expected: &[u8], actual: &[u8], tolerance: u8) -> SnapshotDi
             differing_pixels += 1;
         }
     }
-    SnapshotDiff {
+    Ok(SnapshotDiff {
         differing_pixels,
         max_channel_diff,
-    }
+    })
 }
 
 const TEST_TRIANGLE_WGSL: &str = r"
@@ -333,4 +350,49 @@ pub fn render_smoke_triangle_png(ctx: &HeadlessContext, width: u32, height: u32)
 
     let rgba = target.read_rgba(ctx)?;
     encode_png(width, height, &rgba)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compare_rgba_rejects_length_mismatch() {
+        let a = [0u8; 16];
+        let b = [0u8; 8];
+        assert!(matches!(
+            compare_rgba(&a, &b, 0),
+            Err(RenderError::LengthMismatch {
+                expected: 16,
+                actual: 8
+            })
+        ));
+        assert!(matches!(
+            compare_rgba(&b, &a, 0),
+            Err(RenderError::LengthMismatch {
+                expected: 8,
+                actual: 16
+            })
+        ));
+    }
+
+    #[test]
+    fn compare_rgba_rejects_partial_pixels() {
+        let a = [0u8; 6];
+        assert!(matches!(compare_rgba(&a, &a, 0), Err(RenderError::PartialPixel(6))));
+    }
+
+    #[test]
+    fn compare_rgba_counts_differences_for_equal_lengths() {
+        let a = [10u8, 20, 30, 255, 40, 50, 60, 255];
+        let mut b = a;
+        b[5] = 59;
+        assert_eq!(
+            compare_rgba(&a, &b, 2).ok(),
+            Some(SnapshotDiff {
+                differing_pixels: 1,
+                max_channel_diff: 9,
+            })
+        );
+    }
 }

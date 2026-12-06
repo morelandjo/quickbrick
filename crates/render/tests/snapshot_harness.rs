@@ -16,11 +16,11 @@ fn png_round_trip_and_diff_helper() {
 
     let mut slightly_off = rgba.clone();
     slightly_off[0] = 12; // diff = 2
-    let diff = compare_rgba(&rgba, &slightly_off, 2);
+    let diff = compare_rgba(&rgba, &slightly_off, 2).unwrap();
     assert_eq!(diff.differing_pixels, 0);
     assert_eq!(diff.max_channel_diff, 2);
 
-    let strict = compare_rgba(&rgba, &slightly_off, 1);
+    let strict = compare_rgba(&rgba, &slightly_off, 1).unwrap();
     assert_eq!(strict.differing_pixels, 1);
 }
 
