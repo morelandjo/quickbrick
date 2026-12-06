@@ -9,11 +9,11 @@ milestone lands.
 
 | Question | Answer |
 |---|---|
-| Where are we? | M0 landing. M1 is next to start. Pre-alpha, nothing user-facing. |
+| Where are we? | M0 done. M1 is next. Pre-alpha, nothing user-facing. Build order and issues: [mvp-plan.md](mvp-plan.md). |
 | Features | None shipped. The workspace, CI, docs and policies exist. |
 | Tests | Scaffold only. No corpus yet; the LDraw test corpus is the first thing needed (M1). |
 | Gates | `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test --workspace`, `cargo xtask layers`, `cargo deny`. |
-| Next decision | Native `.qbk` format shape and the part-ID mapping source (see [research/tech-stack.md](research/tech-stack.md)). Both need an RFC before M3. |
+| Next decision | Settled for the MVP in [mvp-plan.md](mvp-plan.md): LDraw `.mpd` is the native format (D1) and part IDs use LDraw numbering only. The part-ID mapping source is open until after the MVP. |
 
 ## Dependencies between milestones
 
@@ -59,7 +59,7 @@ gizmos). M5 only needs core commands, so the CLI half can start after M1.
   - Camera: orbit, pan, zoom, preset views, orthographic toggle ("Camera").
   - LDraw edge lines (type 2) and conditional lines (type 5); stud LOD.
   - Ground grid and baseplate toggle.
-  - GPU ID-buffer picking, with CPU raycast fallback.
+  - CPU raycast picking (decision D7 in [mvp-plan.md](mvp-plan.md)).
 - **Exit criteria:**
   - Loads a 5,000-part MPD and orbits at 60 fps on an Intel iGPU (target, unmeasured).
   - Runs on Vulkan, Metal and D3D12 adapters from at least three vendors, with GL as a fallback (checked by testers).
