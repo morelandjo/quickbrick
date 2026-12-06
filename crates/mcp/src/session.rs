@@ -476,7 +476,7 @@ impl ModelSession {
         {
             fs::create_dir_all(parent).map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
         }
-        fs::write(&target, text).map_err(|e| format!("failed to write {}: {e}", target.display()))?;
+        write_atomically(&target, text.as_bytes()).map_err(|e| format!("failed to write {}: {e}", target.display()))?;
         self.file_path = Some(target.clone());
         self.may_replace_file = true;
         Ok(target)
@@ -536,6 +536,27 @@ impl ModelSession {
             out.extend(world_connectors(p.id, &conn, p.transform));
         }
         out
+    }
+
+    /// Pairs of placement ids `(a, b)` with `a < b` whose collision bodies overlap, using the same
+    /// geometry and tolerance as the collision checks on add, move and rotate.
+    pub fn colliding_pairs(&mut self) -> Vec<(u64, u64)> {
+        let placements: Vec<Placement> = self.model.placements().to_vec();
+        let world = self.collision_world(None);
+        let mut pairs = Vec::new();
+        for p in placements {
+            let (_, bounds) = self.connectivity_and_bounds(p.part.as_str());
+            let obb = Obb::from_local_bounds(bounds.0, bounds.1, p.transform, DEFAULT_INWARD_TOLERANCE);
+            for hit in world.query_colliding(&obb, Some(p.id)) {
+                let (a, b) = (p.id.raw(), hit.raw());
+                if a < b {
+                    pairs.push((a, b));
+                }
+            }
+        }
+        pairs.sort_unstable();
+        pairs.dedup();
+        pairs
     }
 
     fn collision_world(&mut self, ignore: Option<PlacementId>) -> CollisionWorld {
@@ -649,4 +670,33 @@ fn summarize_placement(p: &Placement) -> PlacementSummary {
         position: [pos.x, pos.y, pos.z],
         transform: transform_to_ldraw(p.transform),
     }
+}
+
+/// Distinguishes temporary save files written by this process.
+static SAVE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Write `bytes` to `target` by writing a temporary file in the same directory and renaming it
+/// over `target`, so a reader (such as the app's file watcher) sees either the old or the new
+/// file, never a half-written one.
+fn write_atomically(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let dir = match target.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let name = target.file_name().and_then(|n| n.to_str()).unwrap_or("model");
+    let n = SAVE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!(".{name}.{}.{n}.tmp", std::process::id()));
+
+    let result = fs::File::create(&tmp).and_then(|mut file| {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, target)
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
 }

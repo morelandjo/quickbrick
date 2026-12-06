@@ -72,14 +72,19 @@ pub fn build_ground_grid_vertices(config: &GroundConfig, center_x: f32, center_z
     let line_count = ((2 * half + 1) * 2) as usize;
     let mut verts = Vec::with_capacity(line_count * 2);
 
+    // Stud index of the snapped centre, so major lines fall on world multiples of `major` studs
+    // whatever the model's position.
+    let cx_studs = (cx / step).round() as i32;
+    let cz_studs = (cz / step).round() as i32;
+    let is_major = |stud: i32| stud.rem_euclid(major) == 0;
+
     for i in -half..=half {
         let offset = (i as f32) * step;
-        let is_major = i % major == 0;
 
         // Line parallel to Z (constant X = cx + offset)
         let col_z = if (cx + offset).abs() < 0.01 {
             axis_z_color
-        } else if is_major {
+        } else if is_major(cx_studs + i) {
             major_color
         } else {
             minor_color
@@ -96,7 +101,7 @@ pub fn build_ground_grid_vertices(config: &GroundConfig, center_x: f32, center_z
         // Line parallel to X (constant Z = cz + offset)
         let col_x = if (cz + offset).abs() < 0.01 {
             axis_x_color
-        } else if is_major {
+        } else if is_major(cz_studs + i) {
             major_color
         } else {
             minor_color
@@ -165,6 +170,20 @@ mod tests {
                 .iter()
                 .all(|v| (v.position[0] % 20.0).abs() < 1e-4 && (v.position[2] % 20.0).abs() < 1e-4)
         );
+
+        // Major lines sit on world multiples of `major_every` studs (40 LDU here), not on lines
+        // counted from the snapped model centre (20, -20).
+        let major_color = [0.55, 0.58, 0.65, 0.70];
+        for v in verts.chunks(2) {
+            let (a, b) = (v[0].position, v[1].position);
+            // Lines parallel to Z have constant X; lines parallel to X have constant Z.
+            let coord = if a[0] == b[0] { a[0] } else { a[2] };
+            if coord.abs() < 0.01 {
+                continue; // axis line
+            }
+            let on_major = (coord / 40.0).fract().abs() < 1e-4;
+            assert_eq!(v[0].color == major_color, on_major, "line at {coord}");
+        }
 
         // Hidden mode emits 0 vertices.
         cfg.mode = GroundMode::Hidden;

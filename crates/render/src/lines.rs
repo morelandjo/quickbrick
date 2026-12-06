@@ -113,19 +113,29 @@ impl ConditionalLineVertex {
     };
 }
 
+/// Smallest clip-space `w` treated as in front of the camera by the conditional line test.
+const MIN_CLIP_W: f32 = 1e-6;
+
 /// CPU reference implementation of the LDraw type-5 conditional line silhouette test:
 /// returns `true` iff projected control points `c1` and `c2` fall on the same side of
 /// the projected edge `(v1, v2)`.
+///
+/// Points are projected by dividing by the signed clip-space `w`, exactly like the shader. If any
+/// of the four points is at or behind the camera plane (`w <= 0`) the projected sides are
+/// meaningless, so the line is treated as not visible.
 pub fn is_conditional_line_visible(view_proj: Mat4, v1: Vec3, v2: Vec3, c1: Vec3, c2: Vec3) -> bool {
-    let p1 = view_proj.project_point3(v1);
-    let p2 = view_proj.project_point3(v2);
-    let q1 = view_proj.project_point3(c1);
-    let q2 = view_proj.project_point3(c2);
+    let project = |p: Vec3| {
+        let clip = view_proj * p.extend(1.0);
+        (clip.w > MIN_CLIP_W).then(|| (clip.x / clip.w, clip.y / clip.w))
+    };
+    let (Some(p1), Some(p2), Some(q1), Some(q2)) = (project(v1), project(v2), project(c1), project(c2)) else {
+        return false;
+    };
 
-    let ex = p2.x - p1.x;
-    let ey = p2.y - p1.y;
-    let d1 = ex * (q1.y - p1.y) - ey * (q1.x - p1.x);
-    let d2 = ex * (q2.y - p1.y) - ey * (q2.x - p1.x);
+    let ex = p2.0 - p1.0;
+    let ey = p2.1 - p1.1;
+    let d1 = ex * (q1.1 - p1.1) - ey * (q1.0 - p1.0);
+    let d2 = ex * (q2.1 - p1.1) - ey * (q2.0 - p1.0);
     d1 * d2 > 0.0
 }
 
@@ -191,17 +201,23 @@ struct VertexOut {
     @location(0) color: vec4<f32>,
 };
 
-fn proj2(p: vec3<f32>) -> vec2<f32> {
-    let c = camera.view_proj * vec4<f32>(p, 1.0);
-    return c.xy / max(abs(c.w), 1e-6);
-}
+// Must match MIN_CLIP_W and is_conditional_line_visible on the CPU.
+const MIN_CLIP_W: f32 = 1e-6;
 
 @vertex
 fn vs_main(v: VertexIn) -> VertexOut {
-    let p1 = proj2(v.v1);
-    let p2 = proj2(v.v2);
-    let q1 = proj2(v.c1);
-    let q2 = proj2(v.c2);
+    let a = camera.view_proj * vec4<f32>(v.v1, 1.0);
+    let b = camera.view_proj * vec4<f32>(v.v2, 1.0);
+    let c = camera.view_proj * vec4<f32>(v.c1, 1.0);
+    let d = camera.view_proj * vec4<f32>(v.c2, 1.0);
+    // A point at or behind the camera plane has no meaningful projected side: hide the line.
+    let in_front = min(min(a.w, b.w), min(c.w, d.w)) > MIN_CLIP_W;
+    // Divide by the signed w, like the CPU reference. Guard the divisor so a hidden line
+    // never divides by zero.
+    let p1 = a.xy / max(a.w, MIN_CLIP_W);
+    let p2 = b.xy / max(b.w, MIN_CLIP_W);
+    let q1 = c.xy / max(c.w, MIN_CLIP_W);
+    let q2 = d.xy / max(d.w, MIN_CLIP_W);
 
     let e = p2 - p1;
     let d1 = e.x * (q1.y - p1.y) - e.y * (q1.x - p1.x);
@@ -209,7 +225,7 @@ fn vs_main(v: VertexIn) -> VertexOut {
 
     var out: VertexOut;
     out.color = v.color;
-    if (d1 * d2 > 0.0) {
+    if (in_front && d1 * d2 > 0.0) {
         out.clip_pos = camera.view_proj * vec4<f32>(v.pos, 1.0);
     } else {
         // Cull non-silhouette conditional line outside the [0, 1] clip depth range.
@@ -570,6 +586,29 @@ mod tests {
             v2,
             Vec3::new(-10.0, 0.0, 0.0),
             Vec3::new(10.0, 0.0, 0.0),
+        ));
+    }
+
+    #[test]
+    fn conditional_line_with_a_point_behind_the_camera_is_hidden() {
+        let mut cam = Camera::default();
+        cam.set_preset(CameraPreset::Front);
+        cam.distance = 200.0;
+        let vp = cam.view_proj(1.0);
+        // The Front eye is at z = -200; z = -300 is behind it.
+        let v1 = Vec3::new(0.0, -20.0, 0.0);
+        let v2 = Vec3::new(0.0, 20.0, 0.0);
+        let front = Vec3::new(10.0, 0.0, 0.0);
+        let behind = Vec3::new(10.0, 0.0, -300.0);
+        assert!(is_conditional_line_visible(vp, v1, v2, front, front + Vec3::Y));
+        // Dividing by |w| would mirror `behind` back to the +X side and call this visible.
+        assert!(!is_conditional_line_visible(vp, v1, v2, front, behind));
+        assert!(!is_conditional_line_visible(
+            vp,
+            v1,
+            Vec3::new(0.0, 20.0, -300.0),
+            front,
+            front
         ));
     }
 }

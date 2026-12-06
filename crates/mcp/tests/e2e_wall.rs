@@ -1,7 +1,7 @@
 //! End-to-end MCP protocol test: build a small wall with JSON-RPC tool calls only (issue #37).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use quickbrick_core::{ColorId, Vec3};
+use quickbrick_core::{ColorId, Mat3A, Vec3};
 use quickbrick_ldraw::open_model_bytes;
 use quickbrick_mcp::{ModelSession, QuickBrickMcpServer};
 use rmcp::ServiceExt;
@@ -180,13 +180,30 @@ async fn builds_small_snapped_wall_via_mcp_tool_calls_only() {
     // 8. Independently parse the saved `.mpd` and verify exact wall geometry.
     let bytes = fs::read(&out_path).unwrap();
     let model = open_model_bytes(&bytes, Some("wall.mpd")).unwrap();
-    assert_eq!(model.len(), 3);
-    assert_eq!(model.placements()[0].color, ColorId(4));
-    assert_eq!(model.placements()[1].color, ColorId(4));
-    assert_eq!(model.placements()[2].color, ColorId(1));
+    let expected = [
+        (ColorId(4), Vec3::new(-40.0, 0.0, 0.0)),
+        (ColorId(4), Vec3::new(40.0, 0.0, 0.0)),
+        (ColorId(1), Vec3::new(0.0, -24.0, 0.0)),
+    ];
+    assert_eq!(model.len(), expected.len());
+    for (i, (placement, (color, position))) in model.placements().iter().zip(expected).enumerate() {
+        assert_eq!(placement.part.as_str(), "3001.dat", "brick {i}");
+        assert_eq!(placement.color, color, "brick {i}");
+        assert_eq!(Vec3::from(placement.transform.translation), position, "brick {i}");
+        assert!(
+            placement.transform.matrix3.abs_diff_eq(Mat3A::IDENTITY, 1e-6),
+            "brick {i} should be unrotated"
+        );
+    }
+
+    // 9. Reopen the saved wall in a fresh session: no two bricks may collide.
+    let mut check = ModelSession::new(None);
+    check.open_model(&out_path).unwrap();
+    assert_eq!(check.model().len(), 3);
     assert_eq!(
-        Vec3::from(model.placements()[2].transform.translation),
-        Vec3::new(0.0, -24.0, 0.0)
+        check.colliding_pairs(),
+        Vec::<(u64, u64)>::new(),
+        "saved wall has colliding bricks"
     );
 
     let _ = fs::remove_file(&out_path);
