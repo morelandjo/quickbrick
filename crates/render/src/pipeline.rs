@@ -2,6 +2,7 @@
 
 use crate::RenderStats;
 use crate::camera::Camera;
+use crate::lines::{ConditionalLineVertex, EdgeVertex, LineRenderer};
 use bytemuck::{Pod, Zeroable};
 use quickbrick_core::{Affine3A, ColorId, Mat4, Vec3};
 use std::collections::BTreeMap;
@@ -267,6 +268,7 @@ pub struct InstancedRenderer {
     depth: Option<DepthTarget>,
     /// Number of GPU buffers and textures created by [`InstancedRenderer::render`] so far.
     frame_allocations: u64,
+    sample_count: u32,
 }
 
 struct DepthTarget {
@@ -283,6 +285,11 @@ impl InstancedRenderer {
     pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
     pub fn new(device: &wgpu::Device, color_format: wgpu::TextureFormat) -> Self {
+        Self::new_with_msaa(device, color_format, 1)
+    }
+
+    pub fn new_with_msaa(device: &wgpu::Device, color_format: wgpu::TextureFormat, sample_count: u32) -> Self {
+        let sample_count = sample_count.max(1);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("quickbrick-instanced-mesh-shader"),
             source: wgpu::ShaderSource::Wgsl(INSTANCED_MESH_WGSL.into()),
@@ -358,7 +365,10 @@ impl InstancedRenderer {
                     stencil: wgpu::StencilState::default(),
                     bias: wgpu::DepthBiasState::default(),
                 }),
-                multisample: wgpu::MultisampleState::default(),
+                multisample: wgpu::MultisampleState {
+                    count: sample_count,
+                    ..wgpu::MultisampleState::default()
+                },
                 multiview_mask: None,
                 cache: None,
             })
@@ -380,7 +390,12 @@ impl InstancedRenderer {
             instance_capacity: 0,
             depth: None,
             frame_allocations: 0,
+            sample_count,
         }
+    }
+
+    pub const fn sample_count(&self) -> u32 {
+        self.sample_count
     }
 
     /// Capacity of the persistent instance buffer, in instances (`0` before the first draw).
@@ -432,7 +447,7 @@ impl InstancedRenderer {
                     depth_or_array_layers: 1,
                 },
                 mip_level_count: 1,
-                sample_count: 1,
+                sample_count: self.sample_count,
                 dimension: wgpu::TextureDimension::D2,
                 format: Self::DEPTH_FORMAT,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -462,6 +477,42 @@ impl InstancedRenderer {
         camera: &Camera,
         meshes: &[GpuMesh],
         instances: &[RenderInstance],
+    ) -> RenderStats {
+        self.render_scene(
+            device,
+            queue,
+            color_view,
+            None,
+            width,
+            height,
+            clear_color,
+            camera,
+            meshes,
+            instances,
+            None,
+            &[],
+            &[],
+        )
+    }
+
+    /// Render instanced meshes plus optional edge lines and conditional lines in a single render
+    /// pass (supporting optional MSAA when `msaa_view` is `Some` and `color_view` is the resolve target).
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_scene(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        color_view: &wgpu::TextureView,
+        msaa_view: Option<&wgpu::TextureView>,
+        width: u32,
+        height: u32,
+        clear_color: wgpu::Color,
+        camera: &Camera,
+        meshes: &[GpuMesh],
+        instances: &[RenderInstance],
+        line_renderer: Option<&LineRenderer>,
+        edges: &[EdgeVertex],
+        conds: &[ConditionalLineVertex],
     ) -> RenderStats {
         let aspect = (width as f32) / (height.max(1) as f32);
         // Key light above, to the right of and in front of (-Z) the model, so the faces the Front
@@ -542,6 +593,29 @@ impl InstancedRenderer {
             self.instance_buffer.as_ref()
         };
 
+        if let Some(lr) = line_renderer {
+            lr.update_camera(queue, camera, aspect);
+        }
+        let edge_buf = (!edges.is_empty()).then(|| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("quickbrick-scene-edges"),
+                contents: bytemuck::cast_slice(edges),
+                usage: wgpu::BufferUsages::VERTEX,
+            })
+        });
+        let cond_buf = (!conds.is_empty()).then(|| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("quickbrick-scene-conds"),
+                contents: bytemuck::cast_slice(conds),
+                usage: wgpu::BufferUsages::VERTEX,
+            })
+        });
+
+        let (attach_view, resolve_target) = match msaa_view {
+            Some(msaa) if self.sample_count > 1 => (msaa, Some(color_view)),
+            _ => (color_view, None),
+        };
+
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("quickbrick-instanced-encoder"),
         });
@@ -551,9 +625,9 @@ impl InstancedRenderer {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("quickbrick-instanced-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: color_view,
+                    view: attach_view,
                     depth_slice: None,
-                    resolve_target: None,
+                    resolve_target,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(clear_color),
                         store: wgpu::StoreOp::Store,
@@ -596,6 +670,14 @@ impl InstancedRenderer {
                         draw_calls += 1;
                     }
                 }
+            }
+
+            if let Some(lr) = line_renderer {
+                lr.draw(
+                    &mut pass,
+                    edge_buf.as_ref().map(|b| (b, edges.len() as u32)),
+                    cond_buf.as_ref().map(|b| (b, conds.len() as u32)),
+                );
             }
         }
 

@@ -1,43 +1,365 @@
-//! QuickBrick desktop app (layer 3). A thin egui shell; the model lives in `quickbrick-core`.
+//! QuickBrick desktop app (layer 3).
+//!
+//! Renders LDraw models through an `egui_wgpu` paint callback (#16) with ground grid/baseplate
+//! toggle (#17) and live file-watch reload for MCP edits (#36, D9).
+
+mod viewport;
+mod watcher;
 
 use eframe::egui;
+use eframe::egui_wgpu;
+use quickbrick_core::{ColorId, ColorTable, Model, Vec3};
+use quickbrick_ldraw::{PartIndex, flatten_part, locate_library, open_model_bytes};
+use quickbrick_render::{
+    Camera, CameraPreset, ConditionalLineVertex, EdgeVertex, GroundConfig, GroundMode, MeshVertex, RenderInstance,
+};
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+use viewport::{SceneData, ViewportCallback, ViewportResources};
+use watcher::FileWatcher;
 
-struct QuickBrickApp;
+struct QuickBrickApp {
+    model: Model,
+    library: Option<PartIndex>,
+    colors: ColorTable,
+    camera: Camera,
+    ground: GroundConfig,
+    scene: Arc<SceneData>,
+    scene_version: u64,
+    watcher: Option<FileWatcher>,
+    open_path_input: String,
+    status_message: String,
+}
+
+impl QuickBrickApp {
+    fn new(cc: &eframe::CreationContext<'_>, initial_file: Option<PathBuf>) -> Self {
+        if let Some(render_state) = &cc.wgpu_render_state {
+            let resources = ViewportResources::new(&render_state.device, render_state.target_format);
+            render_state.renderer.write().callback_resources.insert(resources);
+        }
+
+        let library = locate_library(None).and_then(|src| PartIndex::build(src).ok());
+        let colors = library
+            .as_ref()
+            .and_then(|idx| idx.load_color_table().ok())
+            .unwrap_or_default();
+
+        let mut app = Self {
+            model: Model::new(),
+            library,
+            colors,
+            camera: Camera::default(),
+            ground: GroundConfig::default(),
+            scene: Arc::new(SceneData::default()),
+            scene_version: 0,
+            watcher: None,
+            open_path_input: String::new(),
+            status_message: "Ready (pass an .mpd/.ldr path or open one from File)".to_owned(),
+        };
+
+        if let Some(path) = initial_file {
+            app.open_path_input = path.display().to_string();
+            app.open_file(&path);
+        }
+
+        app
+    }
+
+    fn open_file(&mut self, path: &Path) {
+        match fs::read(path) {
+            Ok(bytes) => {
+                self.load_model_bytes(&bytes, path);
+                self.watcher = Some(FileWatcher::new(path.to_path_buf(), Duration::from_millis(200)));
+            }
+            Err(err) => {
+                self.status_message = format!("Failed to read {}: {err}", path.display());
+            }
+        }
+    }
+
+    fn load_model_bytes(&mut self, bytes: &[u8], path: &Path) {
+        let name = path.file_name().and_then(|s| s.to_str());
+        match open_model_bytes(bytes, name) {
+            Ok(model) => {
+                self.model = model;
+                let bounds = self.rebuild_scene();
+                self.ground.follow_model_bounds(bounds);
+                if let Some((min, max)) = bounds {
+                    self.camera.fit_to_bounds(min, max, 16.0 / 10.0);
+                }
+                self.status_message = format!("Loaded {} ({} placement(s))", path.display(), self.model.len());
+            }
+            Err(err) => {
+                self.status_message = format!("Parse error in {}: {err}", path.display());
+            }
+        }
+    }
+
+    fn rebuild_scene(&mut self) -> Option<(Vec3, Vec3)> {
+        self.scene_version = self.scene_version.wrapping_add(1);
+        let mut part_to_mesh: HashMap<String, usize> = HashMap::new();
+        let mut mesh_vertices: Vec<Vec<MeshVertex>> = Vec::new();
+        let mut instances: Vec<RenderInstance> = Vec::with_capacity(self.model.len());
+        let mut edges: Vec<EdgeVertex> = Vec::new();
+        let mut conds: Vec<ConditionalLineVertex> = Vec::new();
+        let mut model_bounds: Option<(Vec3, Vec3)> = None;
+
+        for placement in self.model.placements() {
+            let key = placement.part.as_str().to_ascii_lowercase();
+            let flattened = self
+                .library
+                .as_ref()
+                .and_then(|idx| flatten_part(&key, ColorId::MAIN, idx).ok());
+
+            let mesh_id = if let Some(&id) = part_to_mesh.get(&key) {
+                id
+            } else {
+                let id = mesh_vertices.len();
+                let verts: Vec<MeshVertex> = match &flattened {
+                    Some(mesh) => mesh
+                        .triangles
+                        .iter()
+                        .flat_map(|t| {
+                            let n = t.normal.to_array();
+                            t.vertices.map(|v| MeshVertex {
+                                position: v.to_array(),
+                                normal: n,
+                            })
+                        })
+                        .collect(),
+                    None => Vec::new(),
+                };
+                mesh_vertices.push(verts);
+                part_to_mesh.insert(key.clone(), id);
+                id
+            };
+
+            let (rgba, edge_rgba) = resolve_rgba(&self.colors, placement.color);
+            instances.push(RenderInstance {
+                mesh_id,
+                color_id: placement.color,
+                rgba,
+                transform: placement.transform,
+            });
+
+            if let Some(mesh) = &flattened {
+                for e in &mesh.edges {
+                    let v1 = placement.transform.transform_point3(e.v1);
+                    let v2 = placement.transform.transform_point3(e.v2);
+                    edges.push(EdgeVertex {
+                        position: v1.to_array(),
+                        color: edge_rgba,
+                    });
+                    edges.push(EdgeVertex {
+                        position: v2.to_array(),
+                        color: edge_rgba,
+                    });
+                }
+                for c in &mesh.optional_lines {
+                    let pair = ConditionalLineVertex::pair(
+                        placement.transform.transform_point3(c.v1),
+                        placement.transform.transform_point3(c.v2),
+                        placement.transform.transform_point3(c.c1),
+                        placement.transform.transform_point3(c.c2),
+                        edge_rgba,
+                    );
+                    conds.extend_from_slice(&pair);
+                }
+                if let Some((bmin, bmax)) = mesh.bounds {
+                    let wmin = placement.transform.transform_point3(bmin);
+                    let wmax = placement.transform.transform_point3(bmax);
+                    let lo = wmin.min(wmax);
+                    let hi = wmin.max(wmax);
+                    model_bounds = Some(match model_bounds {
+                        Some((cur_min, cur_max)) => (cur_min.min(lo), cur_max.max(hi)),
+                        None => (lo, hi),
+                    });
+                }
+            } else {
+                let pos = Vec3::from(placement.transform.translation);
+                let lo = pos + Vec3::new(-40.0, 0.0, -20.0);
+                let hi = pos + Vec3::new(40.0, 24.0, 20.0);
+                model_bounds = Some(match model_bounds {
+                    Some((cur_min, cur_max)) => (cur_min.min(lo), cur_max.max(hi)),
+                    None => (lo, hi),
+                });
+            }
+        }
+
+        let center_xz = match model_bounds {
+            Some((min, max)) => ((min.x + max.x) * 0.5, (min.z + max.z) * 0.5),
+            None => (0.0, 0.0),
+        };
+
+        self.scene = Arc::new(SceneData {
+            version: self.scene_version,
+            mesh_vertices,
+            instances,
+            edges,
+            conds,
+            model_center_xz: center_xz,
+        });
+
+        model_bounds
+    }
+}
+
+fn resolve_rgba(table: &ColorTable, color: ColorId) -> ([f32; 4], [f32; 4]) {
+    if let Some(resolved) = table.resolve(color, ColorId(4)) {
+        let [r, g, b] = resolved.rgb;
+        let [er, eg, eb] = resolved.edge_rgb;
+        (
+            [
+                f32::from(r) / 255.0,
+                f32::from(g) / 255.0,
+                f32::from(b) / 255.0,
+                f32::from(resolved.alpha) / 255.0,
+            ],
+            [f32::from(er) / 255.0, f32::from(eg) / 255.0, f32::from(eb) / 255.0, 1.0],
+        )
+    } else {
+        // Basic fallback palette when LDConfig.ldr is not loaded.
+        let rgb = match color.0 {
+            0 => [0.11, 0.16, 0.20],
+            1 => [0.00, 0.33, 0.75],
+            2 => [0.14, 0.47, 0.25],
+            4 => [0.79, 0.10, 0.04],
+            14 => [0.95, 0.80, 0.05],
+            15 => [0.95, 0.95, 0.95],
+            _ => [0.65, 0.68, 0.72],
+        };
+        ([rgb[0], rgb[1], rgb[2], 1.0], [0.12, 0.12, 0.12, 1.0])
+    }
+}
 
 impl eframe::App for QuickBrickApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // Poll the open file for live MCP edits (D9, #36).
+        if let Some(watcher) = &mut self.watcher {
+            ui.ctx().request_repaint_after(Duration::from_millis(200));
+            if let Some(bytes) = watcher.poll_changed() {
+                let path = watcher.path().to_path_buf();
+                self.load_model_bytes(&bytes, &path);
+            }
+        }
+
         egui::Panel::top("menu_bar").show(ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button("File", |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Path:");
+                        ui.text_edit_singleline(&mut self.open_path_input);
+                        if ui.button("Open").clicked() {
+                            let p = PathBuf::from(self.open_path_input.trim());
+                            self.open_file(&p);
+                        }
+                    });
                     if ui.button("Quit").clicked() {
                         ui.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                 });
+                ui.menu_button("View", |ui| {
+                    for (label, preset) in [
+                        ("Isometric", CameraPreset::Isometric),
+                        ("Front", CameraPreset::Front),
+                        ("Back", CameraPreset::Back),
+                        ("Left", CameraPreset::Left),
+                        ("Right", CameraPreset::Right),
+                        ("Top", CameraPreset::Top),
+                        ("Bottom", CameraPreset::Bottom),
+                    ] {
+                        if ui.button(label).clicked() {
+                            self.camera.set_preset(preset);
+                        }
+                    }
+                    ui.separator();
+                    if ui.button("Toggle Orthographic").clicked() {
+                        self.camera.toggle_orthographic();
+                    }
+                    ui.separator();
+                    ui.label("Ground:");
+                    ui.radio_value(&mut self.ground.mode, GroundMode::Grid, "Stud Grid");
+                    ui.radio_value(&mut self.ground.mode, GroundMode::Baseplate, "Baseplate");
+                    ui.radio_value(&mut self.ground.mode, GroundMode::Hidden, "Hidden");
+                });
+                ui.separator();
+                ui.label(&self.status_message);
             });
         });
+
         egui::Panel::left("parts").show(ui, |ui| {
-            ui.heading("Parts");
-            ui.label("Part browser goes here.");
-        });
-        egui::Panel::right("properties").show(ui, |ui| {
-            ui.heading("Properties");
-            ui.label("Selection properties go here.");
-        });
-        egui::CentralPanel::default().show(ui, |ui| {
-            ui.centered_and_justified(|ui| {
-                ui.label("Viewport (coming soon)");
+            ui.heading("Model");
+            ui.label(format!("Placements: {}", self.model.len()));
+            ui.label(if self.library.is_some() {
+                "LDraw library: loaded"
+            } else {
+                "LDraw library: not found (box fallback)"
             });
+        });
+
+        egui::Panel::right("properties").show(ui, |ui| {
+            ui.heading("Camera");
+            ui.label(format!("Distance: {:.0} LDU", self.camera.distance));
+            ui.label("Left-drag: orbit");
+            ui.label("Right-drag: pan");
+            ui.label("Scroll: zoom");
+        });
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            let avail = ui.available_size();
+            let (rect, response) = ui.allocate_exact_size(avail, egui::Sense::click_and_drag());
+
+            if response.dragged_by(egui::PointerButton::Primary) {
+                let d = response.drag_delta();
+                self.camera.orbit(-d.x * 0.008, d.y * 0.008);
+            }
+            if response.dragged_by(egui::PointerButton::Secondary) || response.dragged_by(egui::PointerButton::Middle) {
+                let d = response.drag_delta();
+                let scale = self.camera.distance * 0.002;
+                self.camera.pan(-d.x * scale, d.y * scale);
+            }
+            if response.hovered() {
+                let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+                if scroll.abs() > 0.1 {
+                    let factor = (1.0 - scroll * 0.002).clamp(0.5, 2.0);
+                    self.camera.zoom(factor);
+                }
+            }
+
+            let ppp = ui.ctx().pixels_per_point();
+            let width = ((rect.width() * ppp).round() as u32).max(1);
+            let height = ((rect.height() * ppp).round() as u32).max(1);
+
+            let cb = egui_wgpu::Callback::new_paint_callback(
+                rect,
+                ViewportCallback {
+                    camera: self.camera,
+                    ground: self.ground,
+                    scene: Arc::clone(&self.scene),
+                    width,
+                    height,
+                },
+            );
+            ui.painter().add(cb);
         });
     }
 }
 
 fn main() -> anyhow::Result<()> {
+    let initial_file = std::env::args().nth(1).map(PathBuf::from);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("QuickBrick")
             .with_inner_size([1280.0, 800.0]),
         ..Default::default()
     };
-    eframe::run_native("QuickBrick", options, Box::new(|_cc| Ok(Box::new(QuickBrickApp))))
-        .map_err(|e| anyhow::anyhow!("failed to run QuickBrick: {e}"))
+    eframe::run_native(
+        "QuickBrick",
+        options,
+        Box::new(move |cc| Ok(Box::new(QuickBrickApp::new(cc, initial_file)))),
+    )
+    .map_err(|e| anyhow::anyhow!("failed to run QuickBrick: {e}"))
 }

@@ -9,6 +9,8 @@ publish = false
 
 [dependencies]
 quickbrick-core.workspace = true
+quickbrick-ldraw.workspace = true
+quickbrick-render.workspace = true
 anyhow.workspace = true
 eframe = { workspace = true, features = ["wgpu", "wayland", "x11", "default_fonts", "clipboard", "links"] }
 

@@ -21,8 +21,8 @@
 
 use quickbrick_core::{Affine3A, ColorId, Vec3};
 use quickbrick_render::{
-    Camera, CameraPreset, GpuMesh, HeadlessContext, InstancedRenderer, OffscreenTarget, RenderInstance, compare_rgba,
-    decode_png, encode_png, render_smoke_triangle_png,
+    Camera, CameraPreset, ConditionalLineVertex, EdgeVertex, GpuMesh, HeadlessContext, InstancedRenderer, LineRenderer,
+    OffscreenTarget, RenderInstance, compare_rgba, decode_png, encode_png, render_smoke_triangle_png,
 };
 
 /// Per-channel difference a pixel may have before it counts as differing.
@@ -361,4 +361,129 @@ fn renderer_reuses_instance_buffer_and_depth_texture_between_frames() {
     // An empty frame still clears and allocates nothing.
     frame(&mut renderer, &large, 48, 32, 0);
     assert_eq!(renderer.frame_allocations(), 4);
+}
+
+#[test]
+fn edge_and_conditional_lines_snapshot() {
+    let ctx = match HeadlessContext::new() {
+        Ok(ctx) => ctx,
+        Err(err) => {
+            if cfg!(target_os = "linux") && std::env::var_os("CI").is_some() {
+                panic!("headless wgpu context failed in Linux CI: {err}");
+            }
+            eprintln!("skipping edge/cond snapshot (no adapter locally): {err}");
+            return;
+        }
+    };
+
+    let target = OffscreenTarget::new(&ctx.device, 128, 128);
+    let mut renderer = InstancedRenderer::new(&ctx.device, target.format);
+    let line_renderer = LineRenderer::new(&ctx.device, target.format, 1);
+
+    let box_mesh = GpuMesh::from_box(
+        &ctx.device,
+        "box",
+        Vec3::new(-20.0, -20.0, -20.0),
+        Vec3::new(20.0, 20.0, 20.0),
+    );
+    let instances = [RenderInstance {
+        mesh_id: 0,
+        color_id: ColorId(14),
+        rgba: [0.95, 0.90, 0.15, 1.0],
+        transform: Affine3A::IDENTITY,
+    }];
+
+    // Type-2 black outline across the front (-Z) face of the box.
+    let black = [0.02, 0.02, 0.02, 1.0];
+    let edges = [
+        EdgeVertex {
+            position: [-20.0, -20.0, -20.0],
+            color: black,
+        },
+        EdgeVertex {
+            position: [20.0, -20.0, -20.0],
+            color: black,
+        },
+        EdgeVertex {
+            position: [20.0, -20.0, -20.0],
+            color: black,
+        },
+        EdgeVertex {
+            position: [20.0, 20.0, -20.0],
+            color: black,
+        },
+    ];
+
+    // Two type-5 conditional lines on the front plane (z = -20, which the Front preset faces):
+    // 1. Green silhouette line (both control points to the left, x < -10) -> MUST be drawn.
+    // 2. Magenta interior line (control points on opposite sides of x = 0) -> MUST be culled.
+    let mut conds = Vec::new();
+    conds.extend_from_slice(&ConditionalLineVertex::pair(
+        Vec3::new(-10.0, -18.0, -20.0),
+        Vec3::new(-10.0, 18.0, -20.0),
+        Vec3::new(-18.0, 0.0, -20.0),
+        Vec3::new(-15.0, 5.0, -20.0),
+        [0.05, 0.95, 0.10, 1.0],
+    ));
+    conds.extend_from_slice(&ConditionalLineVertex::pair(
+        Vec3::new(0.0, -18.0, -20.0),
+        Vec3::new(0.0, 18.0, -20.0),
+        Vec3::new(-10.0, 0.0, -20.0),
+        Vec3::new(10.0, 0.0, -20.0),
+        [0.95, 0.05, 0.95, 1.0],
+    ));
+
+    let mut camera = Camera::default();
+    camera.set_preset(CameraPreset::Front);
+    camera.fit_to_bounds(Vec3::splat(-20.0), Vec3::splat(20.0), 1.0);
+
+    renderer.render_scene(
+        &ctx.device,
+        &ctx.queue,
+        target.view(),
+        None,
+        128,
+        128,
+        wgpu::Color {
+            r: 0.25,
+            g: 0.28,
+            b: 0.35,
+            a: 1.0,
+        },
+        &camera,
+        &[box_mesh],
+        &instances,
+        Some(&line_renderer),
+        &edges,
+        &conds,
+    );
+
+    let rgba = target.read_rgba(&ctx).unwrap();
+    let mut black_edge_pixels = 0usize;
+    let mut green_silhouette_pixels = 0usize;
+    let mut magenta_interior_pixels = 0usize;
+    for px in rgba.as_chunks::<4>().0 {
+        if px[0] < 20 && px[1] < 20 && px[2] < 20 {
+            black_edge_pixels += 1;
+        }
+        if px[1] > 180 && px[0] < 60 && px[2] < 60 {
+            green_silhouette_pixels += 1;
+        }
+        if px[0] > 180 && px[2] > 180 && px[1] < 60 {
+            magenta_interior_pixels += 1;
+        }
+    }
+
+    assert!(
+        black_edge_pixels > 20,
+        "expected black type-2 edges, got {black_edge_pixels}"
+    );
+    assert!(
+        green_silhouette_pixels > 10,
+        "expected green type-5 silhouette line, got {green_silhouette_pixels}"
+    );
+    assert_eq!(
+        magenta_interior_pixels, 0,
+        "interior type-5 conditional line should have been culled"
+    );
 }

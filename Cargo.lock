@@ -2399,6 +2399,8 @@ dependencies = [
  "anyhow",
  "eframe",
  "quickbrick-core",
+ "quickbrick-ldraw",
+ "quickbrick-render",
 ]
 
 [[package]]

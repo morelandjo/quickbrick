@@ -1,0 +1,173 @@
+//! Ground grid and baseplate toggle following the model and the 20 LDU stud grid (issue #17).
+
+use crate::lines::EdgeVertex;
+use crate::pipeline::{GpuMesh, RenderInstance};
+use quickbrick_core::{Affine3A, ColorId, LDU_PER_STUD, Vec3};
+
+/// Ground plane display mode in the 3D viewport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GroundMode {
+    Hidden,
+    #[default]
+    Grid,
+    Baseplate,
+}
+
+/// Configuration for the ground grid / baseplate plane.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GroundConfig {
+    pub mode: GroundMode,
+    /// Half-extent of the grid/baseplate in studs (default 16 -> 32x32 stud footprint).
+    pub half_studs: i32,
+    /// Major grid line interval in studs (default 4).
+    pub major_every: i32,
+    /// Vertical Y coordinate in LDU (follows the bottom of the model; default `24.0`).
+    pub y_level: f32,
+}
+
+impl Default for GroundConfig {
+    fn default() -> Self {
+        Self {
+            mode: GroundMode::Grid,
+            half_studs: 16,
+            major_every: 4,
+            y_level: 24.0,
+        }
+    }
+}
+
+impl GroundConfig {
+    /// Update `y_level` to sit flush under a model's axis-aligned bounding box `(min, max)`.
+    pub fn follow_model_bounds(&mut self, bounds: Option<(Vec3, Vec3)>) {
+        if let Some((_, max)) = bounds {
+            self.y_level = max.y;
+        }
+    }
+}
+
+/// Snap an `(x, z)` center point to the 20 LDU stud grid.
+pub fn snap_center_to_stud_grid(center_x: f32, center_z: f32) -> (f32, f32) {
+    let step = LDU_PER_STUD as f32;
+    ((center_x / step).round() * step, (center_z / step).round() * step)
+}
+
+/// Generate [`EdgeVertex`] pairs for a stud-aligned ground grid following `(center_x, center_z)`.
+pub fn build_ground_grid_vertices(config: &GroundConfig, center_x: f32, center_z: f32) -> Vec<EdgeVertex> {
+    if config.mode != GroundMode::Grid {
+        return Vec::new();
+    }
+
+    let (cx, cz) = snap_center_to_stud_grid(center_x, center_z);
+    let step = LDU_PER_STUD as f32;
+    let half = config.half_studs.max(1);
+    let major = config.major_every.max(1);
+    let extent = (half as f32) * step;
+    let y = config.y_level;
+
+    let minor_color = [0.35, 0.38, 0.42, 0.45];
+    let major_color = [0.55, 0.58, 0.65, 0.70];
+    let axis_x_color = [0.75, 0.25, 0.25, 0.85];
+    let axis_z_color = [0.25, 0.45, 0.85, 0.85];
+
+    let line_count = ((2 * half + 1) * 2) as usize;
+    let mut verts = Vec::with_capacity(line_count * 2);
+
+    for i in -half..=half {
+        let offset = (i as f32) * step;
+        let is_major = i % major == 0;
+
+        // Line parallel to Z (constant X = cx + offset)
+        let col_z = if (cx + offset).abs() < 0.01 {
+            axis_z_color
+        } else if is_major {
+            major_color
+        } else {
+            minor_color
+        };
+        verts.push(EdgeVertex {
+            position: [cx + offset, y, cz - extent],
+            color: col_z,
+        });
+        verts.push(EdgeVertex {
+            position: [cx + offset, y, cz + extent],
+            color: col_z,
+        });
+
+        // Line parallel to X (constant Z = cz + offset)
+        let col_x = if (cz + offset).abs() < 0.01 {
+            axis_x_color
+        } else if is_major {
+            major_color
+        } else {
+            minor_color
+        };
+        verts.push(EdgeVertex {
+            position: [cx - extent, y, cz + offset],
+            color: col_x,
+        });
+        verts.push(EdgeVertex {
+            position: [cx + extent, y, cz + offset],
+            color: col_x,
+        });
+    }
+
+    verts
+}
+
+/// Build a thin baseplate slab mesh + render instance positioned under `config.y_level`.
+pub fn build_baseplate(
+    device: &wgpu::Device,
+    config: &GroundConfig,
+    center_x: f32,
+    center_z: f32,
+    mesh_id: usize,
+) -> (GpuMesh, RenderInstance) {
+    let (cx, cz) = snap_center_to_stud_grid(center_x, center_z);
+    let extent = (config.half_studs.max(1) as f32) * (LDU_PER_STUD as f32);
+    let mesh = GpuMesh::from_box(
+        device,
+        "quickbrick-baseplate",
+        Vec3::new(-extent, 0.0, -extent),
+        Vec3::new(extent, 4.0, extent),
+    );
+    let instance = RenderInstance {
+        mesh_id,
+        color_id: ColorId(2), // Classic Green baseplate
+        rgba: [0.14, 0.47, 0.25, 1.0],
+        transform: Affine3A::from_translation(Vec3::new(cx, config.y_level, cz)),
+    };
+    (mesh, instance)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ground_grid_follows_model_bounds_and_stud_grid() {
+        let mut cfg = GroundConfig {
+            mode: GroundMode::Grid,
+            half_studs: 4,
+            major_every: 2,
+            y_level: 0.0,
+        };
+        cfg.follow_model_bounds(Some((Vec3::new(-40.0, -24.0, -20.0), Vec3::new(40.0, 24.0, 20.0))));
+        assert_eq!(cfg.y_level, 24.0);
+
+        // Center (13, -27) snaps to (20, -20) on the 20 LDU stud grid.
+        let verts = build_ground_grid_vertices(&cfg, 13.0, -27.0);
+        // 9 lines along X + 9 lines along Z = 18 lines = 36 vertices.
+        assert_eq!(verts.len(), 36);
+        assert!(verts.iter().all(|v| v.position[1] == 24.0));
+        // All X and Z coordinates must be exact multiples of 20 LDU.
+        assert!(
+            verts
+                .iter()
+                .all(|v| (v.position[0] % 20.0).abs() < 1e-4 && (v.position[2] % 20.0).abs() < 1e-4)
+        );
+
+        // Hidden mode emits 0 vertices.
+        cfg.mode = GroundMode::Hidden;
+        assert!(build_ground_grid_vertices(&cfg, 0.0, 0.0).is_empty());
+    }
+}

@@ -3,14 +3,18 @@
 //! Layer 2. Depends only on `quickbrick-core` (and `wgpu` / `png` / `pollster` / `bytemuck`).
 
 pub mod camera;
+pub mod ground;
 pub mod harness;
+pub mod lines;
 pub mod pipeline;
 
 pub use camera::{Camera, CameraPreset, Projection};
+pub use ground::{GroundConfig, GroundMode, build_baseplate, build_ground_grid_vertices, snap_center_to_stud_grid};
 pub use harness::{
     HeadlessContext, OffscreenTarget, RenderError, SnapshotDiff, compare_rgba, decode_png, encode_png,
     render_smoke_triangle_png,
 };
+pub use lines::{ConditionalLineVertex, EdgeVertex, LineRenderer, is_conditional_line_visible};
 pub use pipeline::{GpuMesh, InstancedRenderer, MeshVertex, RenderInstance};
 
 /// Per-frame counters, used by tests and a future debug overlay.

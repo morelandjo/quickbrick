@@ -1,0 +1,501 @@
+//! LDraw edge lines (type 2) and conditional silhouette lines (type 5) renderer (issue #14).
+
+use crate::camera::Camera;
+use crate::pipeline::InstancedRenderer;
+use bytemuck::{Pod, Zeroable};
+use quickbrick_core::{Mat4, Vec3};
+use wgpu::util::DeviceExt;
+
+/// One endpoint of an LDraw type-2 edge line (or ground grid line).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct EdgeVertex {
+    pub position: [f32; 3],
+    pub color: [f32; 4],
+}
+
+impl EdgeVertex {
+    const LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<Self>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &[
+            wgpu::VertexAttribute {
+                offset: 0,
+                shader_location: 0,
+                format: wgpu::VertexFormat::Float32x3,
+            },
+            wgpu::VertexAttribute {
+                offset: 12,
+                shader_location: 1,
+                format: wgpu::VertexFormat::Float32x4,
+            },
+        ],
+    };
+}
+
+/// One endpoint of an LDraw type-5 conditional (silhouette) line.
+///
+/// Both endpoints carry `v1`, `v2`, `c1`, and `c2` so the vertex shader can evaluate the
+/// 2D screen-space silhouette test identically at both ends.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct ConditionalLineVertex {
+    pub pos: [f32; 3],
+    pub v1: [f32; 3],
+    pub v2: [f32; 3],
+    pub c1: [f32; 3],
+    pub c2: [f32; 3],
+    pub color: [f32; 4],
+}
+
+impl ConditionalLineVertex {
+    /// Emit the 2 vertices for a single LDraw type-5 conditional line.
+    pub fn pair(v1: Vec3, v2: Vec3, c1: Vec3, c2: Vec3, color: [f32; 4]) -> [Self; 2] {
+        let a = v1.to_array();
+        let b = v2.to_array();
+        let p = c1.to_array();
+        let q = c2.to_array();
+        [
+            Self {
+                pos: a,
+                v1: a,
+                v2: b,
+                c1: p,
+                c2: q,
+                color,
+            },
+            Self {
+                pos: b,
+                v1: a,
+                v2: b,
+                c1: p,
+                c2: q,
+                color,
+            },
+        ]
+    }
+
+    const LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<Self>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &[
+            wgpu::VertexAttribute {
+                offset: 0,
+                shader_location: 0,
+                format: wgpu::VertexFormat::Float32x3,
+            },
+            wgpu::VertexAttribute {
+                offset: 12,
+                shader_location: 1,
+                format: wgpu::VertexFormat::Float32x3,
+            },
+            wgpu::VertexAttribute {
+                offset: 24,
+                shader_location: 2,
+                format: wgpu::VertexFormat::Float32x3,
+            },
+            wgpu::VertexAttribute {
+                offset: 36,
+                shader_location: 3,
+                format: wgpu::VertexFormat::Float32x3,
+            },
+            wgpu::VertexAttribute {
+                offset: 48,
+                shader_location: 4,
+                format: wgpu::VertexFormat::Float32x3,
+            },
+            wgpu::VertexAttribute {
+                offset: 60,
+                shader_location: 5,
+                format: wgpu::VertexFormat::Float32x4,
+            },
+        ],
+    };
+}
+
+/// CPU reference implementation of the LDraw type-5 conditional line silhouette test:
+/// returns `true` iff projected control points `c1` and `c2` fall on the same side of
+/// the projected edge `(v1, v2)`.
+pub fn is_conditional_line_visible(view_proj: Mat4, v1: Vec3, v2: Vec3, c1: Vec3, c2: Vec3) -> bool {
+    let p1 = view_proj.project_point3(v1);
+    let p2 = view_proj.project_point3(v2);
+    let q1 = view_proj.project_point3(c1);
+    let q2 = view_proj.project_point3(c2);
+
+    let ex = p2.x - p1.x;
+    let ey = p2.y - p1.y;
+    let d1 = ex * (q1.y - p1.y) - ey * (q1.x - p1.x);
+    let d2 = ex * (q2.y - p1.y) - ey * (q2.x - p1.x);
+    d1 * d2 > 0.0
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct LineCameraUniform {
+    view_proj: [[f32; 4]; 4],
+}
+
+const EDGE_LINE_WGSL: &str = r"
+struct CameraUniform {
+    view_proj: mat4x4<f32>,
+};
+
+@group(0) @binding(0)
+var<uniform> camera: CameraUniform;
+
+struct VertexIn {
+    @location(0) position: vec3<f32>,
+    @location(1) color: vec4<f32>,
+};
+
+struct VertexOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) color: vec4<f32>,
+};
+
+@vertex
+fn vs_main(v: VertexIn) -> VertexOut {
+    var clip = camera.view_proj * vec4<f32>(v.position, 1.0);
+    // Slight depth bias toward the camera to avoid z-fighting against coplanar brick faces.
+    clip.z = max(clip.z - 0.0002 * clip.w, 0.0);
+    var out: VertexOut;
+    out.clip_pos = clip;
+    out.color = v.color;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+    return in.color;
+}
+";
+
+const CONDITIONAL_LINE_WGSL: &str = r"
+struct CameraUniform {
+    view_proj: mat4x4<f32>,
+};
+
+@group(0) @binding(0)
+var<uniform> camera: CameraUniform;
+
+struct VertexIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) v1: vec3<f32>,
+    @location(2) v2: vec3<f32>,
+    @location(3) c1: vec3<f32>,
+    @location(4) c2: vec3<f32>,
+    @location(5) color: vec4<f32>,
+};
+
+struct VertexOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) color: vec4<f32>,
+};
+
+fn proj2(p: vec3<f32>) -> vec2<f32> {
+    let c = camera.view_proj * vec4<f32>(p, 1.0);
+    return c.xy / max(abs(c.w), 1e-6);
+}
+
+@vertex
+fn vs_main(v: VertexIn) -> VertexOut {
+    let p1 = proj2(v.v1);
+    let p2 = proj2(v.v2);
+    let q1 = proj2(v.c1);
+    let q2 = proj2(v.c2);
+
+    let e = p2 - p1;
+    let d1 = e.x * (q1.y - p1.y) - e.y * (q1.x - p1.x);
+    let d2 = e.x * (q2.y - p1.y) - e.y * (q2.x - p1.x);
+
+    var out: VertexOut;
+    out.color = v.color;
+    if (d1 * d2 > 0.0) {
+        var clip = camera.view_proj * vec4<f32>(v.pos, 1.0);
+        clip.z = max(clip.z - 0.0002 * clip.w, 0.0);
+        out.clip_pos = clip;
+    } else {
+        // Cull non-silhouette conditional line outside the [0, 1] clip depth range.
+        out.clip_pos = vec4<f32>(0.0, 0.0, 2.0, 1.0);
+    }
+    return out;
+}
+
+@fragment
+fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+    return in.color;
+}
+";
+
+/// GPU renderer for type-2 edge lines, type-5 conditional lines, and ground grid lines.
+pub struct LineRenderer {
+    edge_pipeline: wgpu::RenderPipeline,
+    cond_pipeline: wgpu::RenderPipeline,
+    camera_buffer: wgpu::Buffer,
+    camera_bind_group: wgpu::BindGroup,
+}
+
+impl LineRenderer {
+    pub fn new(device: &wgpu::Device, color_format: wgpu::TextureFormat, sample_count: u32) -> Self {
+        let edge_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("quickbrick-edge-line-shader"),
+            source: wgpu::ShaderSource::Wgsl(EDGE_LINE_WGSL.into()),
+        });
+        let cond_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("quickbrick-cond-line-shader"),
+            source: wgpu::ShaderSource::Wgsl(CONDITIONAL_LINE_WGSL.into()),
+        });
+
+        let camera_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("quickbrick-line-camera-uniform"),
+            contents: bytemuck::bytes_of(&LineCameraUniform {
+                view_proj: Mat4::IDENTITY.to_cols_array_2d(),
+            }),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("quickbrick-line-bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+
+        let camera_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("quickbrick-line-bg"),
+            layout: &bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: camera_buffer.as_entire_binding(),
+            }],
+        });
+
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("quickbrick-line-layout"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+
+        let depth_stencil = Some(wgpu::DepthStencilState {
+            format: InstancedRenderer::DEPTH_FORMAT,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        });
+
+        let multisample = wgpu::MultisampleState {
+            count: sample_count.max(1),
+            ..wgpu::MultisampleState::default()
+        };
+
+        let edge_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("quickbrick-edge-line-pipeline"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &edge_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[Some(EdgeVertex::LAYOUT)],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &edge_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::LineList,
+                ..wgpu::PrimitiveState::default()
+            },
+            depth_stencil: depth_stencil.clone(),
+            multisample,
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let cond_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("quickbrick-cond-line-pipeline"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &cond_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[Some(ConditionalLineVertex::LAYOUT)],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &cond_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::LineList,
+                ..wgpu::PrimitiveState::default()
+            },
+            depth_stencil,
+            multisample,
+            multiview_mask: None,
+            cache: None,
+        });
+
+        Self {
+            edge_pipeline,
+            cond_pipeline,
+            camera_buffer,
+            camera_bind_group,
+        }
+    }
+
+    /// Update the line camera uniform for the current frame.
+    pub fn update_camera(&self, queue: &wgpu::Queue, camera: &Camera, aspect: f32) {
+        let uniform = LineCameraUniform {
+            view_proj: camera.view_proj(aspect).to_cols_array_2d(),
+        };
+        queue.write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&uniform));
+    }
+
+    /// Draw edge lines and conditional lines into an active render pass (that has a depth buffer).
+    pub fn draw<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        edge_buf: Option<(&'a wgpu::Buffer, u32)>,
+        cond_buf: Option<(&'a wgpu::Buffer, u32)>,
+    ) {
+        pass.set_bind_group(0, &self.camera_bind_group, &[]);
+        if let Some((buf, count)) = edge_buf
+            && count > 0
+        {
+            pass.set_pipeline(&self.edge_pipeline);
+            pass.set_vertex_buffer(0, buf.slice(..));
+            pass.draw(0..count, 0..1);
+        }
+        if let Some((buf, count)) = cond_buf
+            && count > 0
+        {
+            pass.set_pipeline(&self.cond_pipeline);
+            pass.set_vertex_buffer(0, buf.slice(..));
+            pass.draw(0..count, 0..1);
+        }
+    }
+
+    /// Convenience helper to render edge and conditional lines into a fresh pass over an existing
+    /// colour + depth target (preserving existing colour and depth contents).
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_overlay(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        color_view: &wgpu::TextureView,
+        depth_view: &wgpu::TextureView,
+        camera: &Camera,
+        aspect: f32,
+        edges: &[EdgeVertex],
+        conds: &[ConditionalLineVertex],
+    ) {
+        if edges.is_empty() && conds.is_empty() {
+            return;
+        }
+        self.update_camera(queue, camera, aspect);
+
+        let edge_buf = (!edges.is_empty()).then(|| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("quickbrick-edge-buf"),
+                contents: bytemuck::cast_slice(edges),
+                usage: wgpu::BufferUsages::VERTEX,
+            })
+        });
+        let cond_buf = (!conds.is_empty()).then(|| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("quickbrick-cond-buf"),
+                contents: bytemuck::cast_slice(conds),
+                usage: wgpu::BufferUsages::VERTEX,
+            })
+        });
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("quickbrick-lines-encoder"),
+        });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("quickbrick-lines-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: color_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                occlusion_query_set: None,
+                timestamp_writes: None,
+                multiview_mask: None,
+            });
+            self.draw(
+                &mut pass,
+                edge_buf.as_ref().map(|b| (b, edges.len() as u32)),
+                cond_buf.as_ref().map(|b| (b, conds.len() as u32)),
+            );
+        }
+        queue.submit(Some(encoder.finish()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::camera::CameraPreset;
+
+    #[test]
+    fn conditional_line_visibility_distinguishes_silhouette_from_interior() {
+        let mut cam = Camera::default();
+        cam.set_preset(CameraPreset::Front);
+        cam.distance = 200.0;
+        let vp = cam.view_proj(1.0);
+
+        let v1 = Vec3::new(0.0, -20.0, 0.0);
+        let v2 = Vec3::new(0.0, 20.0, 0.0);
+
+        // Both control points to the right (+X) -> silhouette -> visible!
+        assert!(is_conditional_line_visible(
+            vp,
+            v1,
+            v2,
+            Vec3::new(10.0, 0.0, 0.0),
+            Vec3::new(20.0, 5.0, 0.0),
+        ));
+
+        // Control points on opposite sides (-X and +X) -> interior -> hidden!
+        assert!(!is_conditional_line_visible(
+            vp,
+            v1,
+            v2,
+            Vec3::new(-10.0, 0.0, 0.0),
+            Vec3::new(10.0, 0.0, 0.0),
+        ));
+    }
+}
