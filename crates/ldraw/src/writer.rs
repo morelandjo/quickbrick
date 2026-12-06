@@ -157,6 +157,14 @@ fn write_colour_meta(c: &ColourMeta, out: &mut impl Write) -> fmt::Result {
     if let Some(lum) = c.luminance {
         write!(out, " LUMINANCE {lum}")?;
     }
+    // Unknown tokens go before the finish: `MATERIAL` swallows the rest of the line.
+    for (key, value) in &c.extra {
+        if value.is_empty() {
+            write!(out, " {key}")?;
+        } else {
+            write!(out, " {key} {value}")?;
+        }
+    }
     if let Some(finish) = &c.finish {
         match finish {
             ColourFinish::Chrome => write!(out, " CHROME")?,

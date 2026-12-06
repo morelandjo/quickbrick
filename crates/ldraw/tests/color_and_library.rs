@@ -27,21 +27,21 @@ fn loads_ldconfig_fixture_and_resolves_colors() {
     let table = parse_ldconfig_str(&src).unwrap();
     assert_eq!(table.len(), 13);
 
-    // Colour 16 inherits parent (Red = 4)
+    // Colour 16 inherits parent (Test_Berry = 4)
     let red_main = table.resolve(ColorId::MAIN, ColorId(4)).unwrap();
-    assert_eq!(red_main.rgb, [0xC9, 0x1A, 0x09]);
-    assert_eq!(red_main.edge_rgb, [0x33, 0x33, 0x33]);
+    assert_eq!(red_main.rgb, [0x8A, 0x1F, 0x4B]);
+    assert_eq!(red_main.edge_rgb, [0x2B, 0x2B, 0x3C]);
     assert_eq!(red_main.alpha, 255);
 
     // Colour 24 resolves to parent's edge colour
     let black_edge = table.resolve(ColorId::EDGE, ColorId(0)).unwrap();
-    assert_eq!(black_edge.rgb, [0x80, 0x80, 0x80]);
+    assert_eq!(black_edge.rgb, [0xA0, 0xA0, 0xA0]);
 
-    // Trans_Clear (47) has alpha 128
+    // Test_Glass (47) has alpha 100
     let trans = table.resolve(ColorId(47), ColorId(4)).unwrap();
-    assert_eq!(trans.alpha, 128);
+    assert_eq!(trans.alpha, 100);
 
-    // Chrome_Gold (334) has Chrome finish
+    // Test_Mirror (334) has Chrome finish
     let chrome = table.resolve(ColorId(334), ColorId(4)).unwrap();
     assert_eq!(chrome.finish, ColorFinish::Chrome);
 }
@@ -143,7 +143,7 @@ fn indexes_folder_and_zip_libraries_identically() {
         assert_eq!(colors.len(), 13);
         assert_eq!(
             colors.resolve(ColorId::MAIN, ColorId(4)).unwrap().rgb,
-            [0xC9, 0x1A, 0x09]
+            [0x8A, 0x1F, 0x4B]
         );
     }
 

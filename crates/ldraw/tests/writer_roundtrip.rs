@@ -35,3 +35,13 @@ fn round_trips_all_valid_fixtures() {
         );
     }
 }
+
+#[test]
+fn round_trips_unknown_colour_tokens() {
+    let src = "0 !COLOUR Test_Future CODE 900 VALUE #123456 EDGE #654321 ALPHA 200 SHIMMER 3 MATERIAL SPECKLE VALUE #111111 FRACTION 0.1 MINSIZE 1 MAXSIZE 2\n";
+    let first = parse_str(src, Some("future.ldr")).unwrap();
+    let written = write_document(&first);
+    assert!(written.contains("SHIMMER 3"), "{written}");
+    let second = parse_str(&written, Some("future.ldr")).unwrap();
+    assert_eq!(first, second);
+}
