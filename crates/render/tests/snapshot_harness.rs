@@ -22,7 +22,7 @@
 use quickbrick_core::{Affine3A, ColorId, Vec3};
 use quickbrick_render::{
     Camera, CameraPreset, ConditionalLineVertex, EdgeVertex, GpuMesh, HeadlessContext, InstancedRenderer, LineRenderer,
-    OffscreenTarget, RenderInstance, compare_rgba, decode_png, encode_png, render_smoke_triangle_png,
+    OffscreenTarget, Projection, RenderInstance, compare_rgba, decode_png, encode_png, render_smoke_triangle_png,
 };
 
 /// Per-channel difference a pixel may have before it counts as differing.
@@ -485,5 +485,143 @@ fn edge_and_conditional_lines_snapshot() {
     assert_eq!(
         magenta_interior_pixels, 0,
         "interior type-5 conditional line should have been culled"
+    );
+}
+
+/// Edge vertices for the segment `a`-`b` in `color`.
+fn segment(a: [f32; 3], b: [f32; 3], color: [f32; 4]) -> [EdgeVertex; 2] {
+    [EdgeVertex { position: a, color }, EdgeVertex { position: b, color }]
+}
+
+#[test]
+fn hidden_back_edges_stay_hidden_when_viewed_from_far_away() {
+    let ctx = match HeadlessContext::new() {
+        Ok(ctx) => ctx,
+        Err(err) => {
+            if cfg!(target_os = "linux") && std::env::var_os("CI").is_some() {
+                panic!("headless wgpu context failed in Linux CI: {err}");
+            }
+            eprintln!("skipping far back-edge snapshot (no adapter locally): {err}");
+            return;
+        }
+    };
+
+    let target = OffscreenTarget::new(&ctx.device, 128, 128);
+    let mut renderer = InstancedRenderer::new(&ctx.device, target.format);
+    let line_renderer = LineRenderer::new(&ctx.device, target.format, 1);
+
+    let box_mesh = GpuMesh::from_box(
+        &ctx.device,
+        "box",
+        Vec3::new(-20.0, -20.0, -20.0),
+        Vec3::new(20.0, 20.0, 20.0),
+    );
+    let instances = [RenderInstance {
+        mesh_id: 0,
+        color_id: ColorId(14),
+        rgba: [0.95, 0.90, 0.15, 1.0],
+        transform: Affine3A::IDENTITY,
+    }];
+
+    // The Isometric eye is in front (-Z), right (+X) and above (-Y), so the corner
+    // (-20, +20, +20) is hidden and so are the three edges that meet there (magenta). The other
+    // nine edges are at least partly visible (black).
+    let black = [0.02, 0.02, 0.02, 1.0];
+    let magenta = [0.95, 0.05, 0.95, 1.0];
+    let corner = |x: f32, y: f32, z: f32| [x * 20.0, y * 20.0, z * 20.0];
+    let hidden = corner(-1.0, 1.0, 1.0);
+    let mut edges = Vec::new();
+    for (sx, sy, sz) in [(1.0, 1.0, 1.0), (-1.0, -1.0, 1.0), (-1.0, 1.0, -1.0)] {
+        edges.extend_from_slice(&segment(hidden, corner(sx, sy, sz), magenta));
+    }
+    let corners: Vec<[f32; 3]> = (0..8)
+        .map(|i| {
+            let s = |bit: u32| if i & bit == 0 { -1.0 } else { 1.0 };
+            corner(s(1), s(2), s(4))
+        })
+        .collect();
+    for (i, a) in corners.iter().enumerate() {
+        for b in &corners[i + 1..] {
+            let differing = (0..3).filter(|&k| a[k] != b[k]).count();
+            if differing == 1 && *a != hidden && *b != hidden {
+                edges.extend_from_slice(&segment(*a, *b, black));
+            }
+        }
+    }
+    assert_eq!(edges.len(), 24);
+
+    // Frame the box from 4000 LDU away with a narrow field of view. The depth-to-near-plane
+    // ratio is what matters for line depth bias, and it is the same as zooming far out of a
+    // normally framed model without the near plane following.
+    let mut camera = Camera::default();
+    camera.set_preset(CameraPreset::Isometric);
+    camera.fit_to_bounds(Vec3::splat(-20.0), Vec3::splat(20.0), 1.0);
+    camera.distance = 4000.0;
+    camera.far = 20_000.0;
+    camera.projection = Projection::Perspective {
+        fov_y_radians: (2.0 * (45.0_f32 / 4000.0).atan()).max(1e-3),
+    };
+
+    renderer.render_scene(
+        &ctx.device,
+        &ctx.queue,
+        target.view(),
+        None,
+        128,
+        128,
+        wgpu::Color {
+            r: 0.25,
+            g: 0.28,
+            b: 0.35,
+            a: 1.0,
+        },
+        &camera,
+        &[box_mesh],
+        &instances,
+        Some(&line_renderer),
+        &edges,
+        &[],
+    );
+
+    let rgba = target.read_rgba(&ctx).unwrap();
+    // Where a hidden edge meets the silhouette it is within a pixel or two of the visible faces
+    // in depth and on screen, so any depth bias lets it through there. Ignore those spots.
+    let view_proj = camera.view_proj(1.0);
+    let emerge: Vec<(f32, f32)> = [corner(1.0, 1.0, 1.0), corner(-1.0, -1.0, 1.0), corner(-1.0, 1.0, -1.0)]
+        .iter()
+        .map(|&p| {
+            let ndc = view_proj.project_point3(Vec3::from_array(p));
+            ((ndc.x + 1.0) * 64.0, (1.0 - ndc.y) * 64.0)
+        })
+        .collect();
+    let near_emerge = |x: f32, y: f32| {
+        emerge
+            .iter()
+            .any(|&(ex, ey)| (x - ex).powi(2) + (y - ey).powi(2) <= 4.0_f32.powi(2))
+    };
+
+    let mut black_pixels = 0usize;
+    let mut magenta_pixels = 0usize;
+    let mut yellow_pixels = 0usize;
+    for (i, px) in rgba.as_chunks::<4>().0.iter().enumerate() {
+        let (x, y) = ((i % 128) as f32 + 0.5, (i / 128) as f32 + 0.5);
+        if px[0] < 20 && px[1] < 20 && px[2] < 20 {
+            black_pixels += 1;
+        }
+        if px[0] > 180 && px[2] > 180 && px[1] < 60 && !near_emerge(x, y) {
+            magenta_pixels += 1;
+        }
+        if px[0] > 100 && px[1] > 100 && px[2] < 60 {
+            yellow_pixels += 1;
+        }
+    }
+    assert!(
+        yellow_pixels > 128 * 128 / 4,
+        "the box should fill much of the frame, got {yellow_pixels} yellow pixels"
+    );
+    assert!(black_pixels > 100, "expected visible black edges, got {black_pixels}");
+    assert_eq!(
+        magenta_pixels, 0,
+        "hidden back edges showed through the box from far away"
     );
 }

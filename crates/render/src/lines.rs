@@ -155,11 +155,10 @@ struct VertexOut {
 
 @vertex
 fn vs_main(v: VertexIn) -> VertexOut {
-    var clip = camera.view_proj * vec4<f32>(v.position, 1.0);
-    // Slight depth bias toward the camera to avoid z-fighting against coplanar brick faces.
-    clip.z = max(clip.z - 0.0002 * clip.w, 0.0);
+    // No depth offset here: the opaque mesh pipeline pushes faces back with a slope-scaled depth
+    // bias (see InstancedRenderer::FACE_DEPTH_BIAS), so lines on a face win the depth test.
     var out: VertexOut;
-    out.clip_pos = clip;
+    out.clip_pos = camera.view_proj * vec4<f32>(v.position, 1.0);
     out.color = v.color;
     return out;
 }
@@ -211,9 +210,7 @@ fn vs_main(v: VertexIn) -> VertexOut {
     var out: VertexOut;
     out.color = v.color;
     if (d1 * d2 > 0.0) {
-        var clip = camera.view_proj * vec4<f32>(v.pos, 1.0);
-        clip.z = max(clip.z - 0.0002 * clip.w, 0.0);
-        out.clip_pos = clip;
+        out.clip_pos = camera.view_proj * vec4<f32>(v.pos, 1.0);
     } else {
         // Cull non-silhouette conditional line outside the [0, 1] clip depth range.
         out.clip_pos = vec4<f32>(0.0, 0.0, 2.0, 1.0);

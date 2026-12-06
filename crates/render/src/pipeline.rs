@@ -284,6 +284,22 @@ const MIN_INSTANCE_CAPACITY: u64 = 64;
 impl InstancedRenderer {
     pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
+    /// Depth bias that pushes mesh faces back so the edge and conditional lines lying on them
+    /// win the depth test (classic polygon offset for hidden-line drawing).
+    ///
+    /// Both terms are relative to the face's own depth: the constant term is in units of the depth
+    /// format's precision at the face's depth, and the slope term scales with how fast the face's
+    /// depth changes per pixel. So the offset tracks depth precision at any camera distance and
+    /// near plane, and grows for faces seen at grazing angles, where lines would otherwise fight
+    /// the face. A fixed offset in clip space grows as `depth^2 / near` in view space instead, and
+    /// from far away it exceeds a brick's depth so hidden back edges show through. WebGPU allows
+    /// depth bias only on triangle pipelines, which is why it sits on the faces, not the lines.
+    pub const FACE_DEPTH_BIAS: wgpu::DepthBiasState = wgpu::DepthBiasState {
+        constant: 4,
+        slope_scale: 1.5,
+        clamp: 0.0,
+    };
+
     pub fn new(device: &wgpu::Device, color_format: wgpu::TextureFormat) -> Self {
         Self::new_with_msaa(device, color_format, 1)
     }
@@ -333,7 +349,7 @@ impl InstancedRenderer {
             immediate_size: 0,
         });
 
-        let make_pipeline = |label: &str, blend: wgpu::BlendState, depth_write: bool| {
+        let make_pipeline = |label: &str, blend: wgpu::BlendState, depth_write: bool, bias: wgpu::DepthBiasState| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&pipeline_layout),
@@ -363,7 +379,7 @@ impl InstancedRenderer {
                     depth_write_enabled: Some(depth_write),
                     depth_compare: Some(wgpu::CompareFunction::Less),
                     stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
+                    bias,
                 }),
                 multisample: wgpu::MultisampleState {
                     count: sample_count,
@@ -374,11 +390,19 @@ impl InstancedRenderer {
             })
         };
 
-        let opaque_pipeline = make_pipeline("quickbrick-opaque-pipeline", wgpu::BlendState::REPLACE, true);
+        let opaque_pipeline = make_pipeline(
+            "quickbrick-opaque-pipeline",
+            wgpu::BlendState::REPLACE,
+            true,
+            Self::FACE_DEPTH_BIAS,
+        );
+        // Same bias as the opaque faces, so a transparent face coplanar with an opaque one keeps
+        // losing the depth test exactly as it would without bias.
         let transparent_pipeline = make_pipeline(
             "quickbrick-transparent-pipeline",
             wgpu::BlendState::ALPHA_BLENDING,
             false,
+            Self::FACE_DEPTH_BIAS,
         );
 
         Self {
