@@ -171,3 +171,25 @@ Read:
 Blocked:
 
 - https://rebrickable.com/help/guide-to-stud-io/ returned HTTP 402 on two attempts. Open it manually if needed.
+
+## Install baseline (file names and sizes only)
+
+Observed 2026-12-05 from the Stud.io 2.0 installers and the file listing of an installed copy.
+Only file names and sizes were looked at: no code was opened, decompiled or disassembled, and no
+data was copied (see [CLEAN_ROOM.md](../../CLEAN_ROOM.md)).
+
+| Item | Observation |
+|---|---|
+| Installer size | Windows `.exe` 445,694,264 bytes; macOS `.pkg` 603,885,361 bytes |
+| Engine | Unity, Mono scripting runtime (from bundled `UnityEngine.*` / `mscorlib` assembly names) |
+| Bundled third-party libraries (by name) | Newtonsoft.Json, LiteDB (embedded database), Ionic.Zip, SharpPDF (PDF output), Parabox.Stl (STL), LxfmlReader (LDD `.lxfml`), Serilog, UniTask, Zenject, DOTween, TextMeshPro |
+| Telemetry components (by name) | Snowplow tracker, Unity Analytics, Unity Cloud Diagnostics, crash and performance reporting modules |
+| Updater | Separate Unity-based patcher app |
+
+What this means for QuickBrick:
+
+- **Footprint target:** a single native binary plus a downloaded parts cache, measured against the
+  installer sizes above. Our scaffold's release binary is 11,886,048 bytes (measured 2026-12-05,
+  placeholder window only).
+- **No telemetry by default.** Any future crash reporting is opt-in.
+- **Inventory additions:** STL export (P2) and UI localization (P2) were not in the tables above.
