@@ -1,0 +1,429 @@
+//! LDraw library locator and in-place part index for `complete.zip` or an unpacked folder (issue #6).
+
+use crate::color::parse_ldconfig_bytes;
+use crate::error::ParseError;
+use quickbrick_core::{ColorTable, PartId};
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use thiserror::Error;
+
+/// Errors when locating, indexing, or reading from an LDraw parts library.
+#[derive(Debug, Error)]
+pub enum LibraryError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("ZIP archive error: {0}")]
+    Zip(#[from] zip::result::ZipError),
+    #[error("LDraw parse error: {0}")]
+    Parse(#[from] ParseError),
+    #[error("library entry not found: {0}")]
+    NotFound(String),
+    #[error("not a valid LDraw library zip or folder: {}", .0.display())]
+    InvalidSource(PathBuf),
+}
+
+/// Where the LDraw parts library lives on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LibrarySource {
+    /// An official `complete.zip` archive, read in place without extracting.
+    Zip(PathBuf),
+    /// An unpacked LDraw directory (containing `parts/`, `p/`, and `LDConfig.ldr`).
+    Folder(PathBuf),
+}
+
+impl LibrarySource {
+    /// Classify a path as a [`LibrarySource::Zip`] or [`LibrarySource::Folder`].
+    pub fn from_path(path: &Path) -> Result<Self, LibraryError> {
+        if path.is_file() {
+            let is_zip = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+            if is_zip {
+                return Ok(Self::Zip(path.to_path_buf()));
+            }
+        } else if path.is_dir() {
+            let has_parts = path.join("parts").is_dir() || path.join("PARTS").is_dir();
+            if has_parts {
+                return Ok(Self::Folder(path.to_path_buf()));
+            }
+        }
+        Err(LibraryError::InvalidSource(path.to_path_buf()))
+    }
+
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Zip(p) | Self::Folder(p) => p,
+        }
+    }
+}
+
+/// Locate an LDraw library from an explicit path, environment variables, or standard OS locations.
+pub fn locate_library(explicit: Option<&Path>) -> Option<LibrarySource> {
+    if let Some(p) = explicit {
+        return LibrarySource::from_path(p).ok();
+    }
+
+    for var in ["QUICKBRICK_LDRAW_ZIP", "QUICKBRICK_LDRAW_DIR", "LDRAWDIR"] {
+        if let Ok(val) = std::env::var(var)
+            && let Ok(src) = LibrarySource::from_path(Path::new(&val))
+        {
+            return Some(src);
+        }
+    }
+
+    let mut candidates: Vec<PathBuf> = vec![PathBuf::from("ldraw/complete.zip"), PathBuf::from("ldraw")];
+
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        let home = PathBuf::from(home);
+        candidates.push(home.join("ldraw/complete.zip"));
+        candidates.push(home.join("ldraw"));
+        candidates.push(home.join("LDraw"));
+        #[cfg(target_os = "macos")]
+        candidates.push(home.join("Library/LDraw"));
+    }
+
+    #[cfg(unix)]
+    {
+        candidates.push(PathBuf::from("/usr/share/ldraw"));
+        candidates.push(PathBuf::from("/usr/local/share/ldraw"));
+    }
+    #[cfg(windows)]
+    {
+        candidates.push(PathBuf::from(r"C:\LDraw"));
+    }
+
+    candidates.into_iter().find_map(|p| LibrarySource::from_path(&p).ok())
+}
+
+/// Classification of a `.dat` file in an LDraw library.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PartKind {
+    Part,
+    Subpart,
+    Primitive,
+    HiResPrimitive,
+    LowResPrimitive,
+    Other,
+}
+
+/// Metadata extracted from a single LDraw library part/subpart/primitive header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartEntry {
+    /// Canonical lowercase LDraw identifier (e.g. `3001.dat`, `s/3001s01.dat`, `stud.dat`).
+    pub id: PartId,
+    /// First-line human description (e.g. `Brick  2 x  4`).
+    pub description: String,
+    /// Explicit `!CATEGORY`, or inferred from the first word of `description` for standard parts.
+    pub category: Option<String>,
+    /// Combined keywords from all `!KEYWORDS` header lines.
+    pub keywords: Vec<String>,
+    pub kind: PartKind,
+    /// Exact entry path inside the ZIP archive or relative path inside the library folder.
+    pub archive_path: String,
+}
+
+/// In-memory metadata index over an LDraw library (ZIP or folder), built in place.
+#[derive(Debug, Clone)]
+pub struct PartIndex {
+    source: LibrarySource,
+    entries: Vec<PartEntry>,
+    by_id: HashMap<String, usize>,
+    ldconfig_path: Option<String>,
+    /// Opened ZIP kept for the index lifetime so reads skip re-parsing the central directory.
+    zip_archive: Option<Arc<Mutex<zip::ZipArchive<File>>>>,
+}
+
+impl PartIndex {
+    /// Build a [`PartIndex`] in place from a [`LibrarySource::Zip`] or [`LibrarySource::Folder`].
+    pub fn build(source: LibrarySource) -> Result<Self, LibraryError> {
+        let mut entries = Vec::new();
+        let mut ldconfig_path = None;
+        let mut zip_archive = None;
+
+        match &source {
+            LibrarySource::Zip(zip_path) => {
+                let file = File::open(zip_path)?;
+                let mut archive = zip::ZipArchive::new(file)?;
+                for i in 0..archive.len() {
+                    let entry = archive.by_index(i)?;
+                    if entry.is_dir() {
+                        continue;
+                    }
+                    let raw_name = entry.name()?.into_owned();
+                    let norm = raw_name.replace('\\', "/");
+                    let stripped = strip_ldraw_root(&norm);
+
+                    if stripped.eq_ignore_ascii_case("ldconfig.ldr") {
+                        ldconfig_path = Some(raw_name);
+                        continue;
+                    }
+
+                    let Some((kind, canonical_id)) = classify_library_path(stripped) else {
+                        continue;
+                    };
+
+                    let header = parse_part_header(BufReader::new(entry), kind);
+                    entries.push(PartEntry {
+                        id: PartId::new(canonical_id),
+                        description: header.description,
+                        category: header.category,
+                        keywords: header.keywords,
+                        kind,
+                        archive_path: raw_name,
+                    });
+                }
+                zip_archive = Some(Arc::new(Mutex::new(archive)));
+            }
+            LibrarySource::Folder(root) => {
+                walk_folder(root, root, &mut entries, &mut ldconfig_path)?;
+            }
+        }
+
+        let mut by_id = HashMap::with_capacity(entries.len());
+        for (idx, entry) in entries.iter().enumerate() {
+            by_id.insert(entry.id.as_str().to_owned(), idx);
+        }
+
+        Ok(Self {
+            source,
+            entries,
+            by_id,
+            ldconfig_path,
+            zip_archive,
+        })
+    }
+
+    pub fn source(&self) -> &LibrarySource {
+        &self.source
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// All indexed entries (parts, subparts, and primitives).
+    pub fn entries(&self) -> &[PartEntry] {
+        &self.entries
+    }
+
+    /// Iterate only over top-level user-placeable parts (`PartKind::Part`).
+    pub fn parts(&self) -> impl Iterator<Item = &PartEntry> {
+        self.entries.iter().filter(|e| e.kind == PartKind::Part)
+    }
+
+    /// Look up an entry by LDraw identifier (case-insensitive, `\` and `/` normalised).
+    pub fn get(&self, id: &str) -> Option<&PartEntry> {
+        let key = normalise_part_id(id);
+        self.by_id.get(&key).map(|&idx| &self.entries[idx])
+    }
+
+    /// Read the raw bytes of an indexed part/subpart/primitive from the backing ZIP or folder.
+    pub fn read_entry_bytes(&self, id: &str) -> Result<Vec<u8>, LibraryError> {
+        let entry = self.get(id).ok_or_else(|| LibraryError::NotFound(id.to_owned()))?;
+        self.read_archive_path(&entry.archive_path)
+    }
+
+    /// Read the raw bytes of `LDConfig.ldr` from the backing library.
+    pub fn read_ldconfig_bytes(&self) -> Result<Vec<u8>, LibraryError> {
+        let path = self
+            .ldconfig_path
+            .as_deref()
+            .ok_or_else(|| LibraryError::NotFound("LDConfig.ldr".to_owned()))?;
+        self.read_archive_path(path)
+    }
+
+    /// Load and parse `LDConfig.ldr` from the library into a [`ColorTable`].
+    pub fn load_color_table(&self) -> Result<ColorTable, LibraryError> {
+        let bytes = self.read_ldconfig_bytes()?;
+        Ok(parse_ldconfig_bytes(&bytes)?)
+    }
+
+    fn read_archive_path(&self, archive_path: &str) -> Result<Vec<u8>, LibraryError> {
+        match &self.source {
+            LibrarySource::Zip(zip_path) => {
+                let Some(shared) = &self.zip_archive else {
+                    return Err(LibraryError::InvalidSource(zip_path.clone()));
+                };
+                let mut archive = shared.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut entry = archive.by_name(archive_path)?;
+                let mut buf = Vec::new();
+                entry.read_to_end(&mut buf)?;
+                Ok(buf)
+            }
+            LibrarySource::Folder(root) => Ok(fs::read(root.join(archive_path))?),
+        }
+    }
+}
+
+fn walk_folder(
+    root: &Path,
+    dir: &Path,
+    entries: &mut Vec<PartEntry>,
+    ldconfig_path: &mut Option<String>,
+) -> Result<(), LibraryError> {
+    for item in fs::read_dir(dir)? {
+        let item = item?;
+        let path = item.path();
+        if path.is_dir() {
+            walk_folder(root, &path, entries, ldconfig_path)?;
+            continue;
+        }
+        let Ok(rel) = path.strip_prefix(root) else {
+            continue;
+        };
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if rel_str.eq_ignore_ascii_case("ldconfig.ldr") {
+            *ldconfig_path = Some(rel_str);
+            continue;
+        }
+        let Some((kind, canonical_id)) = classify_library_path(&rel_str) else {
+            continue;
+        };
+        let file = File::open(&path)?;
+        let header = parse_part_header(BufReader::new(file), kind);
+        entries.push(PartEntry {
+            id: PartId::new(canonical_id),
+            description: header.description,
+            category: header.category,
+            keywords: header.keywords,
+            kind,
+            archive_path: rel_str,
+        });
+    }
+    Ok(())
+}
+
+fn strip_ldraw_root(path: &str) -> &str {
+    let trimmed = path.trim_start_matches('/');
+    if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("ldraw/") {
+        &trimmed[6..]
+    } else {
+        trimmed
+    }
+}
+
+fn normalise_part_id(id: &str) -> String {
+    id.trim().replace('\\', "/").to_ascii_lowercase()
+}
+
+fn classify_library_path(rel: &str) -> Option<(PartKind, String)> {
+    let lower = rel.to_ascii_lowercase();
+    if !lower.ends_with(".dat") {
+        return None;
+    }
+    if let Some(rest) = lower.strip_prefix("parts/s/") {
+        return Some((PartKind::Subpart, format!("s/{rest}")));
+    }
+    if let Some(rest) = lower.strip_prefix("parts/") {
+        return Some((PartKind::Part, rest.to_owned()));
+    }
+    if let Some(rest) = lower.strip_prefix("p/48/") {
+        return Some((PartKind::HiResPrimitive, format!("48/{rest}")));
+    }
+    if let Some(rest) = lower.strip_prefix("p/8/") {
+        return Some((PartKind::LowResPrimitive, format!("8/{rest}")));
+    }
+    if let Some(rest) = lower.strip_prefix("p/") {
+        return Some((PartKind::Primitive, rest.to_owned()));
+    }
+    None
+}
+
+struct PartHeader {
+    description: String,
+    category: Option<String>,
+    keywords: Vec<String>,
+}
+
+/// Fast header-only scanner: stops at the first geometry/reference line (type 1-5) or end of file.
+/// `0 BFC` lines precede `!CATEGORY`/`!KEYWORDS` in spec order, so they are scanned past.
+fn parse_part_header<R: BufRead>(mut reader: R, kind: PartKind) -> PartHeader {
+    let mut description = String::new();
+    let mut category: Option<String> = None;
+    let mut keywords: Vec<String> = Vec::new();
+    let mut buf = Vec::new();
+    let mut saw_first_line = false;
+
+    loop {
+        buf.clear();
+        let Ok(n) = reader.read_until(b'\n', &mut buf) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        let raw = String::from_utf8_lossy(&buf);
+        let line = raw.trim_start_matches('\u{FEFF}').trim();
+        if line.is_empty() {
+            continue;
+        }
+
+        let Some(after_zero) = line.strip_prefix('0') else {
+            // Reached geometry or subfile reference lines; header is complete.
+            break;
+        };
+        if !after_zero.is_empty() && !after_zero.starts_with(char::is_whitespace) {
+            break;
+        }
+        let rest = after_zero.trim();
+
+        if !saw_first_line {
+            saw_first_line = true;
+            description = rest.to_owned();
+            continue;
+        }
+
+        if let Some(cat) = strip_meta_kw(rest, "!CATEGORY") {
+            if !cat.is_empty() {
+                category = Some(cat.to_owned());
+            }
+        } else if let Some(kw_str) = strip_meta_kw(rest, "!KEYWORDS") {
+            for kw in kw_str.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                keywords.push(kw.to_owned());
+            }
+        }
+    }
+
+    // Per the LDraw Header Spec, if `!CATEGORY` is omitted on a standard part,
+    // the first word of the description is the category (unless prefixed with `~` or `_`).
+    if category.is_none()
+        && kind == PartKind::Part
+        && !description.is_empty()
+        && !description.starts_with('~')
+        && !description.starts_with('_')
+        && let Some(first_word) = description.split_whitespace().next()
+    {
+        category = Some(first_word.to_owned());
+    }
+
+    PartHeader {
+        description,
+        category,
+        keywords,
+    }
+}
+
+fn strip_meta_kw<'a>(input: &'a str, kw: &str) -> Option<&'a str> {
+    if input.len() < kw.len() || !input.is_char_boundary(kw.len()) {
+        return None;
+    }
+    let (head, tail) = input.split_at(kw.len());
+    if !head.eq_ignore_ascii_case(kw) {
+        return None;
+    }
+    if tail.is_empty() {
+        Some("")
+    } else if tail.starts_with(char::is_whitespace) {
+        Some(tail.trim())
+    } else {
+        None
+    }
+}
