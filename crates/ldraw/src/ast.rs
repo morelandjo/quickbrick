@@ -175,4 +175,6 @@ pub struct ColourMeta {
     pub alpha: Option<u8>,
     pub luminance: Option<u8>,
     pub finish: Option<ColourFinish>,
+    /// Unrecognised `KEY [VALUE]` tokens, preserved in order (value is empty for a bare key).
+    pub extra: Vec<(String, String)>,
 }

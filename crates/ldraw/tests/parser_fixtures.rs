@@ -274,3 +274,37 @@ fn mpd_error_reports_outer_name_absolute_line_and_block() {
     assert_eq!(err.block.as_deref(), Some("b.ldr"));
     assert!(err.to_string().starts_with("m.mpd:4 (in block b.ldr): "));
 }
+
+#[test]
+fn non_bfc_statement_after_bfc_word_is_comment() {
+    let doc = parse_str("0 BFC is used here\n0 BFC CERTIFY CCW\n", None).unwrap();
+    let file = doc.main_file().unwrap();
+    assert!(matches!(&file.lines[0], Line::Meta(Meta::Comment(c)) if c == "BFC is used here"));
+    assert!(matches!(
+        &file.lines[1],
+        Line::Meta(Meta::Bfc(BfcCommand::Certify(Winding::Ccw)))
+    ));
+}
+
+#[test]
+fn colour_keeps_unknown_tokens_but_rejects_malformed_known_fields() {
+    let doc = parse_str(
+        "0 !COLOUR Test_X CODE 7 VALUE #010203 EDGE 0 SHINE 3 FLAGGED ALPHA 9\n",
+        None,
+    )
+    .unwrap();
+    let Line::Meta(Meta::Colour(c)) = &doc.main_file().unwrap().lines[0] else {
+        panic!("expected colour meta");
+    };
+    assert_eq!(c.alpha, Some(9));
+    assert_eq!(
+        c.extra,
+        vec![
+            ("SHINE".to_owned(), "3".to_owned()),
+            ("FLAGGED".to_owned(), String::new())
+        ]
+    );
+
+    let err = parse_str("0 !COLOUR Bad CODE 7 VALUE nothex EDGE 0\n", None).unwrap_err();
+    assert!(matches!(err.kind, ParseErrorKind::BadColourMeta(_)));
+}

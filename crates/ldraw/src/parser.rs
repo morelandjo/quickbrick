@@ -215,7 +215,8 @@ fn parse_meta(rest: &str) -> Result<Meta, ParseErrorKind> {
         return Ok(Meta::Keywords(keywords));
     }
     if let Some(val) = strip_keyword(rest, "BFC") {
-        return parse_bfc(val).map(Meta::Bfc);
+        // Text after `BFC` that is not a valid BFC statement is an ordinary comment.
+        return Ok(parse_bfc(val).map_or_else(|_| Meta::Comment(rest.to_owned()), Meta::Bfc));
     }
     if let Some(val) = strip_keyword(rest, "!COLOUR") {
         return parse_colour_meta(val).map(Meta::Colour);
@@ -284,6 +285,7 @@ fn parse_colour_meta(val: &str) -> Result<ColourMeta, ParseErrorKind> {
     let mut alpha: Option<u8> = None;
     let mut luminance: Option<u8> = None;
     let mut finish: Option<ColourFinish> = None;
+    let mut extra: Vec<(String, String)> = Vec::new();
 
     let mut i = 1;
     while i < tokens.len() {
@@ -366,8 +368,14 @@ fn parse_colour_meta(val: &str) -> Result<ColourMeta, ParseErrorKind> {
                 finish = Some(ColourFinish::Material(rest));
                 break;
             }
-            other => {
-                return Err(ParseErrorKind::BadColourMeta(format!("unexpected token {other:?}")));
+            _ => {
+                // Unknown key: keep it (with its value, when the next token is not itself a known keyword).
+                let value = tokens
+                    .get(i + 1)
+                    .filter(|t| !is_colour_keyword(&t.to_ascii_uppercase()))
+                    .copied();
+                extra.push((tokens[i].to_owned(), value.unwrap_or_default().to_owned()));
+                i += if value.is_some() { 2 } else { 1 };
             }
         }
     }
@@ -380,7 +388,25 @@ fn parse_colour_meta(val: &str) -> Result<ColourMeta, ParseErrorKind> {
         alpha,
         luminance,
         finish,
+        extra,
     })
+}
+
+fn is_colour_keyword(upper: &str) -> bool {
+    matches!(
+        upper,
+        "CODE"
+            | "VALUE"
+            | "EDGE"
+            | "ALPHA"
+            | "LUMINANCE"
+            | "CHROME"
+            | "PEARLESCENT"
+            | "RUBBER"
+            | "MATTE_METALLIC"
+            | "METAL"
+            | "MATERIAL"
+    )
 }
 
 fn parse_hex_rgb(raw: &str) -> Option<[u8; 3]> {
