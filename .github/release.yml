@@ -1,0 +1,26 @@
+changelog:
+  categories:
+    - title: Core
+      labels: ["area:core"]
+    - title: LDraw
+      labels: ["area:ldraw"]
+    - title: Connectivity
+      labels: ["area:connect"]
+    - title: Rendering
+      labels: ["area:render"]
+    - title: UI
+      labels: ["area:ui"]
+    - title: MCP
+      labels: ["area:mcp"]
+    - title: CLI
+      labels: ["area:cli"]
+    - title: Docs
+      labels: ["area:docs"]
+    - title: Infrastructure
+      labels: ["area:infra"]
+    - title: Bug fixes
+      labels: ["bug"]
+    - title: Enhancements
+      labels: ["enhancement"]
+    - title: Other changes
+      labels: ["*"]

@@ -1,0 +1,8 @@
+/target/
+**/*.rs.bk
+*.pdb
+.idea/
+.vscode/
+.DS_Store
+# LDraw parts library is downloaded by the user, never bundled
+/ldraw/

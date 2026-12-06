@@ -1,0 +1,12 @@
+[book]
+title = "QuickBrick Guide"
+authors = ["QuickBrick contributors"]
+language = "en"
+src = "src"
+
+[output.html]
+git-repository-url = "https://github.com/morelandjo/quickbrick"
+edit-url-template = "https://github.com/morelandjo/quickbrick/edit/main/docs/book/src/{path}"
+
+[output.html.search]
+enable = true

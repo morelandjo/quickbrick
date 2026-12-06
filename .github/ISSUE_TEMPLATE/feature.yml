@@ -1,0 +1,21 @@
+name: Feature request
+description: Suggest a new feature or improvement
+labels: ["enhancement", "needs-triage"]
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: What are you trying to do?
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: How do you imagine it working?
+    validations:
+      required: true
+  - type: textarea
+    id: studio
+    attributes:
+      label: Is this a Stud.io feature?
+      description: If so, link to the public Stud.io help article that describes it. Never link to or quote decompiled code (see CLEAN_ROOM.md).

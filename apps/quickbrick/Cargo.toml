@@ -1,0 +1,16 @@
+[package]
+name = "quickbrick"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+quickbrick-core.workspace = true
+anyhow.workspace = true
+eframe = { workspace = true, features = ["wgpu", "wayland", "x11", "default_fonts", "clipboard", "links"] }
+
+[lints]
+workspace = true

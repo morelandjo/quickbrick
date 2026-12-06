@@ -1,0 +1,6 @@
+# One toolchain for local development and CI, so "works on my machine" and CI agree.
+# The minimum supported Rust version (MSRV) is a separate setting: `rust-version` in Cargo.toml.
+[toolchain]
+channel = "1.99.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

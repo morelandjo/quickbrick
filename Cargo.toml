@@ -1,0 +1,42 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "apps/*", "xtask"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/morelandjo/quickbrick"
+
+[workspace.dependencies]
+# Internal crates
+quickbrick-core = { path = "crates/core" }       # document model (layer 0)
+quickbrick-ldraw = { path = "crates/ldraw" }     # LDraw file format (layer 1)
+quickbrick-connect = { path = "crates/connect" } # connectivity, snapping, collision (layer 1)
+quickbrick-render = { path = "crates/render" }   # wgpu renderer (layer 2)
+quickbrick-mcp = { path = "crates/mcp" }         # MCP tool layer (layer 2)
+
+# Shared external crates
+anyhow = "1"
+thiserror = "2"
+serde_json = "1"
+eframe = { version = "0.38", default-features = false }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.dist]
+inherits = "release"
