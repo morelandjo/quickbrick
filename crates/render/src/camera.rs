@@ -1,7 +1,8 @@
 //! Orbit/pan/zoom camera with preset views, orthographic toggle, and fit-to-model (issue #15).
 //!
-//! Coordinate convention matches LDraw (RFC 0001 / D2): right-handed, `+X` right, `-Y` up,
-//! `+Z` toward the front viewer.
+//! Coordinate convention matches LDraw (RFC 0001 / D2): right-handed with `+X` right, `+Y` down
+//! (so `-Y` is up) and `+Z` away from a viewer looking at the model's front. The front view
+//! therefore looks from `-Z` toward `+Z`, with `+X` on screen-right and `-Y` on screen-up.
 
 use quickbrick_core::{Mat4, Vec3};
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4};
@@ -34,7 +35,8 @@ pub enum CameraPreset {
 pub struct Camera {
     pub target: Vec3,
     pub distance: f32,
-    /// Horizontal angle in radians (`0` = `+Z` front, `+PI/2` = `+X` right).
+    /// Horizontal angle in radians of the eye around `target`: `0` = front (eye on the `-Z`
+    /// side), `+PI/2` = right (eye on the `+X` side), `PI` = back (eye on the `+Z` side).
     pub yaw: f32,
     /// Elevation angle in radians (`> 0` = above the target, i.e. `-Y` in LDraw).
     pub pitch: f32,
@@ -65,7 +67,7 @@ impl Camera {
     /// World-space camera eye position in LDU.
     pub fn eye(&self) -> Vec3 {
         let cos_p = self.pitch.cos();
-        let dir = Vec3::new(self.yaw.sin() * cos_p, -self.pitch.sin(), self.yaw.cos() * cos_p);
+        let dir = Vec3::new(self.yaw.sin() * cos_p, -self.pitch.sin(), -self.yaw.cos() * cos_p);
         self.target + dir * self.distance
     }
 
@@ -242,11 +244,12 @@ mod tests {
             ..Camera::default()
         };
 
+        // Front looks from -Z toward +Z; Back from +Z.
         cam.set_preset(CameraPreset::Front);
-        assert!((cam.eye() - Vec3::new(0.0, 0.0, 100.0)).length() < 1e-3);
+        assert!((cam.eye() - Vec3::new(0.0, 0.0, -100.0)).length() < 1e-3);
 
         cam.set_preset(CameraPreset::Back);
-        assert!((cam.eye() - Vec3::new(0.0, 0.0, -100.0)).length() < 1e-3);
+        assert!((cam.eye() - Vec3::new(0.0, 0.0, 100.0)).length() < 1e-3);
 
         cam.set_preset(CameraPreset::Right);
         assert!((cam.eye() - Vec3::new(100.0, 0.0, 0.0)).length() < 1e-3);
@@ -261,10 +264,78 @@ mod tests {
         cam.set_preset(CameraPreset::Bottom);
         assert!(cam.eye().y > 99.0);
 
-        // Isometric is front (+Z), right (+X), above (-Y).
+        // Isometric is front (-Z), right (+X), above (-Y).
         cam.set_preset(CameraPreset::Isometric);
         let iso = cam.eye();
-        assert!(iso.x > 0.0 && iso.y < 0.0 && iso.z > 0.0);
+        assert!(iso.x > 0.0 && iso.y < 0.0 && iso.z < 0.0);
+    }
+
+    /// Project a world point with `preset` in both projections and return the clip-space x, y.
+    fn project(preset: CameraPreset, p: Vec3) -> [(f32, f32); 2] {
+        let mut out = [(0.0, 0.0); 2];
+        for (i, ortho) in [false, true].into_iter().enumerate() {
+            let mut cam = Camera {
+                target: Vec3::ZERO,
+                distance: 200.0,
+                ..Camera::default()
+            };
+            if ortho {
+                cam.toggle_orthographic();
+            }
+            cam.set_preset(preset);
+            let clip = cam.view_proj(1.0).project_point3(p);
+            out[i] = (clip.x, clip.y);
+        }
+        out
+    }
+
+    #[test]
+    fn front_view_puts_plus_x_right_and_minus_y_up() {
+        for (x, _) in project(CameraPreset::Front, Vec3::new(40.0, 0.0, 0.0)) {
+            assert!(x > 0.0, "+X should be screen-right in Front, got clip.x = {x}");
+        }
+        for (_, y) in project(CameraPreset::Front, Vec3::new(0.0, -40.0, 0.0)) {
+            assert!(y > 0.0, "-Y should be screen-up in Front, got clip.y = {y}");
+        }
+    }
+
+    #[test]
+    fn back_view_mirrors_front_horizontally() {
+        for (x, _) in project(CameraPreset::Back, Vec3::new(40.0, 0.0, 0.0)) {
+            assert!(x < 0.0, "+X should be screen-left in Back, got clip.x = {x}");
+        }
+        for (_, y) in project(CameraPreset::Back, Vec3::new(0.0, -40.0, 0.0)) {
+            assert!(y > 0.0);
+        }
+    }
+
+    #[test]
+    fn right_view_puts_back_right_and_minus_y_up() {
+        // Standing on the +X side, the front (-Z) is on the left and the back (+Z) on the right.
+        for (x, _) in project(CameraPreset::Right, Vec3::new(0.0, 0.0, 40.0)) {
+            assert!(x > 0.0, "+Z should be screen-right in Right, got clip.x = {x}");
+        }
+        for (_, y) in project(CameraPreset::Right, Vec3::new(0.0, -40.0, 0.0)) {
+            assert!(y > 0.0, "-Y should be screen-up in Right, got clip.y = {y}");
+        }
+        for (x, _) in project(CameraPreset::Left, Vec3::new(0.0, 0.0, 40.0)) {
+            assert!(x < 0.0, "+Z should be screen-left in Left, got clip.x = {x}");
+        }
+    }
+
+    #[test]
+    fn top_view_puts_plus_x_right_and_back_up() {
+        // Looking down from -Y with the front at the bottom of the screen.
+        for (x, _) in project(CameraPreset::Top, Vec3::new(40.0, 0.0, 0.0)) {
+            assert!(x > 0.0, "+X should be screen-right in Top, got clip.x = {x}");
+        }
+        for (_, y) in project(CameraPreset::Top, Vec3::new(0.0, 0.0, 40.0)) {
+            assert!(y > 0.0, "+Z (back) should be screen-up in Top, got clip.y = {y}");
+        }
+        // Bottom keeps +X right and puts the front (-Z) at the top.
+        for (x, y) in project(CameraPreset::Bottom, Vec3::new(40.0, 0.0, -40.0)) {
+            assert!(x > 0.0 && y > 0.0, "Bottom: got ({x}, {y})");
+        }
     }
 
     #[test]

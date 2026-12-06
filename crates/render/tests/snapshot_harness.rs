@@ -94,7 +94,7 @@ fn instanced_ten_part_model_with_transparency_snapshot() {
     // Build a 10-part model:
     // - 4 opaque Red bricks (bottom row)
     // - 4 opaque Yellow bricks (top row)
-    // - 2 translucent Trans-Blue bricks placed in front (+Z) of the Red bricks
+    // - 2 translucent Trans-Blue bricks placed in front of the Red bricks (-Z, toward the Front camera)
     let red = [0.85, 0.12, 0.10, 1.0];
     let yellow = [0.95, 0.80, 0.10, 1.0];
     let trans_blue = [0.10, 0.45, 0.95, 0.5];
@@ -120,15 +120,15 @@ fn instanced_ten_part_model_with_transparency_snapshot() {
             mesh_id: 0,
             color_id: ColorId(41),
             rgba: trans_blue,
-            transform: Affine3A::from_translation(Vec3::new(x, 0.0, 40.0)),
+            transform: Affine3A::from_translation(Vec3::new(x, 0.0, -40.0)),
         });
     }
 
     let mut camera = Camera::default();
     camera.set_preset(CameraPreset::Front);
     camera.fit_to_bounds(
-        Vec3::new(-80.0, -24.0, -20.0),
-        Vec3::new(80.0, 24.0, 60.0),
+        Vec3::new(-80.0, -24.0, -60.0),
+        Vec3::new(80.0, 24.0, 20.0),
         160.0 / 120.0,
     );
 

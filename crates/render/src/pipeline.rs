@@ -127,7 +127,7 @@ impl GpuMesh {
                 ],
                 Vec3::Y,
             ),
-            // Front (+Z)
+            // Back (+Z; the front view looks from -Z)
             (
                 [
                     Vec3::new(min.x, min.y, max.z),
@@ -137,7 +137,7 @@ impl GpuMesh {
                 ],
                 Vec3::Z,
             ),
-            // Back (-Z)
+            // Front (-Z)
             (
                 [
                     Vec3::new(max.x, min.y, min.z),
@@ -272,7 +272,7 @@ impl InstancedRenderer {
             label: Some("quickbrick-camera-uniform"),
             contents: bytemuck::bytes_of(&CameraUniform {
                 view_proj: Mat4::IDENTITY.to_cols_array_2d(),
-                light_dir: [0.4, -0.8, 0.45, 0.0],
+                light_dir: [0.4, -0.8, -0.45, 0.0],
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
@@ -375,7 +375,9 @@ impl InstancedRenderer {
         instances: &[RenderInstance],
     ) -> RenderStats {
         let aspect = (width as f32) / (height.max(1) as f32);
-        let key_light = Vec3::new(0.45, -0.8, 0.5).normalize();
+        // Key light above, to the right of and in front of (-Z) the model, so the faces the Front
+        // and Isometric presets show are lit.
+        let key_light = Vec3::new(0.45, -0.8, -0.5).normalize();
         let uniform = CameraUniform {
             view_proj: camera.view_proj(aspect).to_cols_array_2d(),
             light_dir: [key_light.x, key_light.y, key_light.z, 0.0],

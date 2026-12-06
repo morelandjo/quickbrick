@@ -17,7 +17,8 @@ No decompiled or proprietary code was read or used, and no GPL code was copied. 
 
 ## Coordinate system and units
 
-- Right-handed coordinate system: `+X` right, `-Y` up, `+Z` toward the viewer.
+- Right-handed coordinate system: `+X` right, `+Y` down (`-Y` up), `+Z` away from a viewer looking
+  at the front, so the front view looks from `-Z` toward `+Z`.
 - 1 LDraw Unit (LDU) ≈ 0.4 mm.
 - 1 stud horizontally = 20 LDU; 1 plate vertically = 8 LDU; 1 brick = 24 LDU.
 
