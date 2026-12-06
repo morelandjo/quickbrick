@@ -80,26 +80,27 @@ impl Command {
                     index: Some(index),
                 })
             }
-            Self::Transform { id, from, to } => {
+            Self::Transform { id, to, .. } => {
                 let Some(p) = model.get_mut(*id) else {
                     return Err(CommandError::MissingPlacement(*id));
                 };
-                p.transform = *to;
+                // The inverse restores the value actually in the model, never the caller-supplied `from`.
+                let old = std::mem::replace(&mut p.transform, *to);
                 Ok(Self::Transform {
                     id: *id,
                     from: *to,
-                    to: *from,
+                    to: old,
                 })
             }
-            Self::Recolour { id, from, to } => {
+            Self::Recolour { id, to, .. } => {
                 let Some(p) = model.get_mut(*id) else {
                     return Err(CommandError::MissingPlacement(*id));
                 };
-                p.color = *to;
+                let old = std::mem::replace(&mut p.color, *to);
                 Ok(Self::Recolour {
                     id: *id,
                     from: *to,
-                    to: *from,
+                    to: old,
                 })
             }
             Self::Batch(commands) => {
@@ -382,5 +383,63 @@ mod tests {
             .unwrap();
         assert!(!stack.can_redo());
         assert_eq!(model.len(), 1);
+    }
+
+    fn one_placement(model: &mut Model, transform: Affine3A, color: ColorId) -> PlacementId {
+        let id = model.allocate_id();
+        assert!(model.insert_with_id(Placement {
+            id,
+            part: PartId::from("3001.dat"),
+            color,
+            transform,
+        }));
+        id
+    }
+
+    #[test]
+    fn transform_undo_uses_actual_model_value_not_stale_from() {
+        let mut model = Model::new();
+        let mut stack = CommandStack::new();
+        let t0 = Affine3A::from_translation(Vec3::new(20.0, 0.0, 0.0));
+        let stale = Affine3A::from_translation(Vec3::new(999.0, 0.0, 0.0));
+        let t1 = Affine3A::from_translation(Vec3::new(0.0, -24.0, 40.0));
+        let id = one_placement(&mut model, t0, ColorId(4));
+        stack
+            .execute(
+                &mut model,
+                Command::Transform {
+                    id,
+                    from: stale,
+                    to: t1,
+                },
+            )
+            .unwrap();
+        assert_eq!(model.get(id).unwrap().transform, t1);
+        assert!(stack.undo(&mut model).unwrap());
+        assert_eq!(model.get(id).unwrap().transform, t0);
+        assert!(stack.redo(&mut model).unwrap());
+        assert_eq!(model.get(id).unwrap().transform, t1);
+        assert!(stack.undo(&mut model).unwrap());
+        assert_eq!(model.get(id).unwrap().transform, t0);
+    }
+
+    #[test]
+    fn recolour_undo_uses_actual_model_value_not_stale_from() {
+        let mut model = Model::new();
+        let mut stack = CommandStack::new();
+        let id = one_placement(&mut model, Affine3A::IDENTITY, ColorId(4));
+        stack
+            .execute(
+                &mut model,
+                Command::Recolour {
+                    id,
+                    from: ColorId(15),
+                    to: ColorId(1),
+                },
+            )
+            .unwrap();
+        assert_eq!(model.get(id).unwrap().color, ColorId(1));
+        assert!(stack.undo(&mut model).unwrap());
+        assert_eq!(model.get(id).unwrap().color, ColorId(4));
     }
 }
