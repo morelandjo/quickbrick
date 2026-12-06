@@ -1,10 +1,10 @@
 //! Integration tests for model open/save (#10) and part flattening with BFC (#8).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use quickbrick_core::{Affine3A, ColorId, Vec3};
+use quickbrick_core::{Affine3A, ColorDef, ColorFinish, ColorId, ColorTable, EdgeColorSpec, Vec3};
 use quickbrick_ldraw::{
-    FlattenWarning, LibraryError, MemoryResolver, flatten_document, flatten_part, open_model_str, parse_str,
-    save_model_mpd,
+    FlattenWarning, LibraryError, MemoryResolver, flatten_document, flatten_part, line_color_for_placement,
+    open_model_str, parse_str, save_model_mpd,
 };
 use std::path::PathBuf;
 
@@ -256,4 +256,65 @@ fn flatten_collects_missing_subfile_as_warning() {
             referenced_from: Some("p.dat".to_owned()),
         }]
     );
+}
+
+fn colour(code: u32, rgb: [u8; 3], edge: [u8; 3]) -> ColorDef {
+    ColorDef {
+        code: ColorId(code),
+        name: format!("c{code}"),
+        rgb,
+        edge: EdgeColorSpec::Rgb(edge),
+        alpha: 255,
+        luminance: 0,
+        finish: ColorFinish::Solid,
+    }
+}
+
+#[test]
+fn edge_colour_24_resolves_against_the_sub_file_reference_colour() {
+    let mut table = ColorTable::new();
+    table.insert(colour(0, [0x1B, 0x2A, 0x34], [0x80, 0x80, 0x80]));
+    table.insert(colour(4, [0xC9, 0x1A, 0x09], [0x33, 0x33, 0x33]));
+
+    // The sub-file is referenced in colour 0, so its 24 lines are colour 0's edge and its 16
+    // lines are colour 0 itself.
+    let sub_src = "0 sub\n\
+        2 24 0 0 0 1 0 0\n\
+        5 24 0 0 0 0 1 0 1 1 0 -1 1 0\n\
+        2 16 0 0 0 0 0 1\n";
+    // The brick has a 24 edge of its own (the placement colour's edge) and an explicit
+    // colour-4 edge.
+    let brick_src = "0 brick\n\
+        2 24 0 0 0 2 0 0\n\
+        2 4 0 0 0 0 2 0\n\
+        1 0 0 0 0 1 0 0 0 1 0 0 0 1 sub.dat\n";
+    let mut resolver = MemoryResolver::new();
+    resolver.insert("sub.dat", parse_str(sub_src, Some("sub.dat")).unwrap());
+    resolver.insert("brick.dat", parse_str(brick_src, Some("brick.dat")).unwrap());
+
+    // Flatten in colour 16 (as the app and mesh cache do) and place the brick in colour 4.
+    let mesh = flatten_part("brick.dat", ColorId::MAIN, &resolver).unwrap();
+    let placement = ColorId(4);
+    let rgb = |color: ColorId, main: ColorId| {
+        let (c, parent) = line_color_for_placement(color, main, placement);
+        table.resolve(c, parent).unwrap().rgb
+    };
+
+    assert_eq!(mesh.edges.len(), 4);
+    // Brick's own 24 edge: colour 4's edge colour.
+    assert_eq!(mesh.edges[0].color, ColorId::EDGE);
+    assert_eq!(rgb(mesh.edges[0].color, mesh.edges[0].main_color), [0x33, 0x33, 0x33]);
+    // Explicit colour-4 edge keeps colour 4.
+    assert_eq!(mesh.edges[1].color, ColorId(4));
+    assert_eq!(rgb(mesh.edges[1].color, mesh.edges[1].main_color), [0xC9, 0x1A, 0x09]);
+    // Sub-file 24 edge: colour 0's edge colour, not colour 4's.
+    assert_eq!(mesh.edges[2].main_color, ColorId(0));
+    assert_eq!(rgb(mesh.edges[2].color, mesh.edges[2].main_color), [0x80, 0x80, 0x80]);
+    // Sub-file 16 edge: colour 0 itself.
+    assert_eq!(mesh.edges[3].color, ColorId(0));
+    assert_eq!(rgb(mesh.edges[3].color, mesh.edges[3].main_color), [0x1B, 0x2A, 0x34]);
+    // Sub-file 24 conditional line: colour 0's edge colour.
+    assert_eq!(mesh.optional_lines.len(), 1);
+    let opt = mesh.optional_lines[0];
+    assert_eq!(rgb(opt.color, opt.main_color), [0x80, 0x80, 0x80]);
 }

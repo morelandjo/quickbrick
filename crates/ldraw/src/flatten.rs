@@ -22,7 +22,13 @@ pub struct FlattenedTriangle {
 /// A flattened LDraw type-2 edge line segment.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FlattenedEdge {
+    /// Line colour with colour 16 already resolved against [`Self::main_color`]. Colour 24 is
+    /// kept and means the edge colour of [`Self::main_color`].
     pub color: ColorId,
+    /// Effective main colour of the file the line sits in: what colour 16 means there, and the
+    /// colour whose edge colour 24 stands for. [`ColorId::MAIN`] means the part's own (placement)
+    /// colour, which is only known when the part is placed; see [`line_color_for_placement`].
+    pub main_color: ColorId,
     pub v1: Vec3,
     pub v2: Vec3,
 }
@@ -30,7 +36,12 @@ pub struct FlattenedEdge {
 /// A flattened LDraw type-5 conditional (silhouette) line.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FlattenedOptionalLine {
+    /// Line colour, with the same meaning as [`FlattenedEdge::color`].
     pub color: ColorId,
+    /// Effective main colour of the file the line sits in: what colour 16 means there, and the
+    /// colour whose edge colour 24 stands for. [`ColorId::MAIN`] means the part's own (placement)
+    /// colour, which is only known when the part is placed; see [`line_color_for_placement`].
+    pub main_color: ColorId,
     pub v1: Vec3,
     pub v2: Vec3,
     pub c1: Vec3,
@@ -337,6 +348,7 @@ fn flatten_file<R: PartResolver>(
                 out.include_point(v2);
                 out.edges.push(FlattenedEdge {
                     color: resolve_line_color(seg.color, parent_color),
+                    main_color: parent_color,
                     v1,
                     v2,
                 });
@@ -371,6 +383,7 @@ fn flatten_file<R: PartResolver>(
                 out.include_point(v2);
                 out.optional_lines.push(FlattenedOptionalLine {
                     color: resolve_line_color(opt.color, parent_color),
+                    main_color: parent_color,
                     v1,
                     v2,
                     c1,
@@ -385,14 +398,27 @@ fn flatten_file<R: PartResolver>(
 
 /// Resolve colour 16 (main/inherited) to the parent's colour.
 ///
-/// Colour 24 (edge/complement) is deliberately left as-is: its value depends on the final
-/// resolved main colour's `EDGE` entry in LDConfig, which is the renderer's job (see
-/// `quickbrick_core::ColorTable::resolve`). Flattened edges and conditional lines therefore
-/// usually carry `ColorId(24)`. Known limitation: the renderer resolves it against the part's
-/// root colour, so a sub-file referenced with an explicit non-16 colour gets the root colour's
-/// edge rather than its own.
+/// Colour 24 (edge/complement) is left as-is: its value is the `EDGE` entry of the parent's main
+/// colour in LDConfig, which needs the colour table. Lines carry that main colour in
+/// `main_color`, so 24 is resolved later against the right colour, including inside a sub-file
+/// referenced with an explicit colour; see [`line_color_for_placement`].
 fn resolve_line_color(color: ColorId, parent_color: ColorId) -> ColorId {
     if color == ColorId::MAIN { parent_color } else { color }
+}
+
+/// Map a flattened line's `(color, main_color)` to the `(color, parent)` pair to pass to
+/// `quickbrick_core::ColorTable::resolve` for a part placed in `placement_color`.
+///
+/// Colour 16 means the placement colour. Colour 24 resolves to the edge colour of the line's
+/// main colour, which is the placement colour unless a sub-file was referenced in another colour.
+pub fn line_color_for_placement(color: ColorId, main_color: ColorId, placement_color: ColorId) -> (ColorId, ColorId) {
+    let main = if main_color == ColorId::MAIN {
+        placement_color
+    } else {
+        main_color
+    };
+    let color = if color == ColorId::MAIN { main } else { color };
+    (color, main)
 }
 
 fn emit_triangle(out: &mut FlattenedMesh, color: ColorId, p0: Vec3, p1: Vec3, p2: Vec3, flip: bool, bfc_culled: bool) {

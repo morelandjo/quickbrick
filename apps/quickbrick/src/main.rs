@@ -9,7 +9,7 @@ mod watcher;
 use eframe::egui;
 use eframe::egui_wgpu;
 use quickbrick_core::{ColorId, ColorTable, Model, Vec3};
-use quickbrick_ldraw::{PartIndex, flatten_part, locate_library, open_model_bytes};
+use quickbrick_ldraw::{PartIndex, flatten_part, line_color_for_placement, locate_library, open_model_bytes};
 use quickbrick_render::{
     Camera, CameraPreset, ConditionalLineVertex, EdgeVertex, GroundConfig, GroundMode, MeshVertex, RenderInstance,
 };
@@ -137,7 +137,7 @@ impl QuickBrickApp {
                 id
             };
 
-            let (rgba, edge_rgba) = resolve_rgba(&self.colors, placement.color);
+            let rgba = resolve_rgba(&self.colors, placement.color);
             instances.push(RenderInstance {
                 mesh_id,
                 color_id: placement.color,
@@ -147,15 +147,16 @@ impl QuickBrickApp {
 
             if let Some(mesh) = &flattened {
                 for e in &mesh.edges {
+                    let color = line_rgba(&self.colors, e.color, e.main_color, placement.color);
                     let v1 = placement.transform.transform_point3(e.v1);
                     let v2 = placement.transform.transform_point3(e.v2);
                     edges.push(EdgeVertex {
                         position: v1.to_array(),
-                        color: edge_rgba,
+                        color,
                     });
                     edges.push(EdgeVertex {
                         position: v2.to_array(),
-                        color: edge_rgba,
+                        color,
                     });
                 }
                 for c in &mesh.optional_lines {
@@ -164,7 +165,7 @@ impl QuickBrickApp {
                         placement.transform.transform_point3(c.v2),
                         placement.transform.transform_point3(c.c1),
                         placement.transform.transform_point3(c.c2),
-                        edge_rgba,
+                        line_rgba(&self.colors, c.color, c.main_color, placement.color),
                     );
                     conds.extend_from_slice(&pair);
                 }
@@ -207,19 +208,16 @@ impl QuickBrickApp {
     }
 }
 
-fn resolve_rgba(table: &ColorTable, color: ColorId) -> ([f32; 4], [f32; 4]) {
+/// Surface colour of a part placed in `color`.
+fn resolve_rgba(table: &ColorTable, color: ColorId) -> [f32; 4] {
     if let Some(resolved) = table.resolve(color, ColorId(4)) {
         let [r, g, b] = resolved.rgb;
-        let [er, eg, eb] = resolved.edge_rgb;
-        (
-            [
-                f32::from(r) / 255.0,
-                f32::from(g) / 255.0,
-                f32::from(b) / 255.0,
-                f32::from(resolved.alpha) / 255.0,
-            ],
-            [f32::from(er) / 255.0, f32::from(eg) / 255.0, f32::from(eb) / 255.0, 1.0],
-        )
+        [
+            f32::from(r) / 255.0,
+            f32::from(g) / 255.0,
+            f32::from(b) / 255.0,
+            f32::from(resolved.alpha) / 255.0,
+        ]
     } else {
         // Basic fallback palette when LDConfig.ldr is not loaded.
         let rgb = match color.0 {
@@ -231,7 +229,22 @@ fn resolve_rgba(table: &ColorTable, color: ColorId) -> ([f32; 4], [f32; 4]) {
             15 => [0.95, 0.95, 0.95],
             _ => [0.65, 0.68, 0.72],
         };
-        ([rgb[0], rgb[1], rgb[2], 1.0], [0.12, 0.12, 0.12, 1.0])
+        [rgb[0], rgb[1], rgb[2], 1.0]
+    }
+}
+
+/// Colour of a flattened edge or conditional line (`color`, `main_color`) in a part placed in
+/// `placement`: 16 is the placement colour, 24 the edge colour of the line's main colour.
+fn line_rgba(table: &ColorTable, color: ColorId, main_color: ColorId, placement: ColorId) -> [f32; 4] {
+    let (color, parent) = line_color_for_placement(color, main_color, placement);
+    if let Some(resolved) = table.resolve(color, parent) {
+        let [r, g, b] = resolved.rgb;
+        [f32::from(r) / 255.0, f32::from(g) / 255.0, f32::from(b) / 255.0, 1.0]
+    } else if color == ColorId::EDGE {
+        [0.12, 0.12, 0.12, 1.0]
+    } else {
+        let [r, g, b, _] = resolve_rgba(table, color);
+        [r, g, b, 1.0]
     }
 }
 
