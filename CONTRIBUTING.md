@@ -118,7 +118,7 @@ Ordered by impact. Issues are filed as milestones are broken down; until then th
 
 1. **LDraw parser and test corpus.** Parser, writer and a corpus of real models for round-trip tests (M1).
 2. **wgpu instanced renderer.** Instancing, edge lines, stud LOD, picking (M2).
-3. **Stud connectivity data.** A public, independently derived description of which parts connect where, needed for snapping (M3).
+3. **Connectivity data.** Reading LDCad Shadow Library snap metadata, inference for parts it does not cover, and golden tests for snapping (M3). Fixes to shadow data go upstream.
 4. **Testing on AMD, Intel and Apple GPUs and on Linux distros.** Run the app, report adapter, driver and what happened.
 5. **Documentation.** The mdBook guide, architecture notes, fixing wrong steps.
 

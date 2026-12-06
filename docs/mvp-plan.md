@@ -8,7 +8,7 @@ issue breakdown. All performance figures are **targets, unmeasured**.
 
 A person on Linux, macOS or Windows, on any GPU, can:
 
-1. Start QuickBrick, point it at an LDraw library or let it download one.
+1. Start QuickBrick and let it download the LDraw library (or point it at an existing one).
 2. Search for "brick 2 x 4", pick red, and place bricks that snap stud-to-tube.
 3. Move, rotate, clone, recolour, delete, undo and redo.
 4. Save an `.mpd` that opens unchanged in other LDraw tools (LeoCAD, LDView).
@@ -16,7 +16,7 @@ A person on Linux, macOS or Windows, on any GPU, can:
 And an AI agent, through `quickbrick-cli mcp`, can do the same edits on the same file. The open app
 reloads the file when it changes, so the user watches the agent build.
 
-Not in the MVP: Technic connections (pins, axles), hinges, editing inside submodels (files with
+Not in the MVP: Technic connection tools (pins, axles; their data loads with the shadow library), hinges, editing inside submodels (files with
 submodels open and render, but edit as a whole), steps, instructions, rendering beyond the viewport.
 
 ## Design decisions
@@ -27,10 +27,10 @@ submodels open and render, but edit as a whole), steps, instructions, rendering 
 | D2 | **Transforms are LDraw-native:** f32, LDU, -Y up, 3x4 matrix (`glam::Affine3A` inside core). The stud grid is a snapping helper, not the storage. | Rotations, hinges and imported files need free transforms; converting at the file boundary loses precision. | — |
 | D3 | **Every placement has a stable `PlacementId`** (monotonic u64, not saved to file). | Commands, undo, selection and MCP tools need to name a part across edits. | — |
 | D4 | **All edits are core `Command`s** with apply and inverse (add, remove, transform, recolour, batch). Undo is a command stack. | One path for the GUI, MCP and tests. A property test can replay random sequences and undo to the start. | — |
-| D5 | **Connectivity is inferred from LDraw primitives**: studs from `stud*.dat` references; tube receptors from the part's bottom footprint on the 20 LDU grid. A small hand-written override file fixes exceptions. System studs only in the MVP. | Clean-room (see [CLEAN_ROOM.md](../CLEAN_ROOM.md) rule 4) and covers bricks, plates, tiles and slopes, which is most of what people place. | Technic in M7 adds pin/axle connectors to the same model. |
+| D5 | **Connectivity comes from the [LDCad Shadow Library](https://github.com/RolandMelkert/LDCadShadowLibrary) first** (CC BY-SA 4.0 snap metadata for a large subset of official parts: studs, tubes, pins, axles, clips, hinges). Parts it does not cover fall back to **inference from LDraw primitives**: studs from `stud*.dat` references, tube receptors from the bottom footprint on the 20 LDU grid. A small override file of our own fixes exceptions. MVP exit criteria cover system studs only; Technic data loads but its tools come in M7. | Openly licensed, maintained, and far wider coverage than inference alone; clean-room (see [CLEAN_ROOM.md](../CLEAN_ROOM.md) rule 4). CC BY-SA applies to the data, not our MIT/Apache code: we download it rather than bundle it, attribute it, and share any changes to it under CC BY-SA. | Shadow-library coverage gaps show up in golden tests; contribute fixes upstream. |
 | D6 | **Collision is oriented-box overlap with a small inward tolerance** over a spatial hash. | Deterministic, fast, enough for system bricks. | Mesh-accurate collision (`parry3d`) when slopes and curved parts produce false hits. |
 | D7 | **Picking is a CPU raycast**: placement boxes first, then the triangles of the hit part. This replaces the GPU ID buffer in roadmap-detail M2. | Works headless, so it is testable in CI, and MCP can use it ("what's at this point"). | Profiling shows picking cost on very large models. |
-| D8 | **The library is read in place** from `complete.zip` or a folder; no unzip. First-run download uses `ureq` (blocking, rustls), resumable and checksummed. | Saves 137 MB of disk churn and keeps dependencies small. | — |
+| D8 | **Parts data is downloaded after install, never bundled.** First run fetches the official LDraw `complete.zip` and the LDCad Shadow Library, or uses an existing LDraw folder (LeoCAD, LDCad, LDView installs work; this also covers offline machines). Both are read in place, with no unzip. Downloads use `ureq` (blocking, rustls), resume after interruption and are checked. | A small installer, monthly part updates without a QuickBrick release, no per-part licence tracking for redistribution, and small dependencies. | — |
 | D9 | **Live agent edits use file watching in the MVP.** The in-app HTTP MCP server moves after the MVP. | Gets "watch the agent build" with no server, port or token in the GUI process. | Users want agents to see their unsaved selection or view. |
 | D10 | **Renderer tests run headless in CI** on Mesa's software Vulkan (lavapipe), comparing small PNG snapshots. | Catches rendering regressions without a GPU runner. | — |
 
@@ -61,7 +61,7 @@ Each issue is sized for one pull request. Issues in the same wave do not depend 
 | 4 | #9 mesh cache, #11 library benchmark, #12 render harness, #23 snap, #24 collision, #34 CLI |
 | 5 | #13 instanced pipeline, #15 camera, #35 MCP server, #29 snap golden tests |
 | 6 | #14 edge lines, #16 viewport in app, #17 ground, #36 file watch, #37 MCP end-to-end test |
-| 7 | #18 picking, #30 search index, #33 colour picker, #38 MCP docs |
+| 7 | First-run download of the LDraw library and the LDCad Shadow Library (resumable, verified) | ldraw | 6 | Interrupted download resumes; corrupt archive rejected; progress callback; existing-folder option; `quickbrick-cli library fetch` |
 | 8 | #25 placement UI, #26 selection, #31 palette panel, #32 thumbnails |
 | 9 | #27 gizmos, #28 clipboard and shortcuts, #19 performance pass, #20 GPU compatibility call |
 
@@ -104,7 +104,7 @@ Labels: `area:*` plus `priority:P2` unless noted. "Needs" lists blocking issues.
 | # | Title | Area | Needs | Done when |
 |---|---|---|---|---|
 | 21 | Command bus and undo/redo stack (D4) | core | 1 | Add, remove, transform, recolour, batch; property test undoes random sequences to the start |
-| 22 | Connectivity inference from LDraw primitives (D5) | connect | 8 | Studs and tube receptors found for bricks, plates, tiles and slopes on fixtures; override file format documented |
+| 22 | Connectivity: LDCad snap metadata, with geometry-inference fallback (D5) | connect, ldraw | 8 | Parses the public LDCad snap meta format from shadow files; inference fills parts without shadow data; studs and tube receptors correct on fixtures for bricks, plates, tiles and slopes; override file format documented |
 | 23 | Snap solver: best stud-to-tube alignment near a target, with grid-mode fallback | connect | 21, 22 | Deterministic results on golden cases; grid modes coarse, medium, medium-plate and fine |
 | 24 | Collision: oriented boxes with tolerance over a spatial hash (D6) | connect | 21 | Stacked bricks don't collide; overlapping ones do; golden tests |
 | 25 | Placement interaction: ghost part follows the cursor, click to place, rotate keys | ui | 16, 18, 23, 24 | A brick can be placed on another and snaps; colliding placements show and are refused |
@@ -136,7 +136,7 @@ Labels: `area:*` plus `priority:P2` unless noted. "Needs" lists blocking issues.
 
 | Risk | Mitigation |
 |---|---|
-| Tube-receptor inference (D5) is wrong for odd parts | Override file plus golden tests; parts without connectors still place on the grid |
+| Shadow-library coverage gaps, or inference (D5) wrong for odd parts | Override file plus golden tests; fixes contributed upstream; parts without connectors still place on the grid |
 | Software-Vulkan snapshots differ between Mesa versions | Pin the Mesa package in CI; compare with a small per-pixel tolerance |
 | egui-wgpu callback limits (MSAA, depth) | Spike in #16 first; fall back to rendering to a texture and showing it as an image |
 | 137 MB first-run download is slow for some users | Support an existing LDraw folder from day one (#6); show progress and resume (#7) |

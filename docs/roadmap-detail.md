@@ -80,7 +80,7 @@ gizmos). M5 only needs core commands, so the CLI half can start after M1.
   - Every edit goes through a core command and is undoable; a property test replays random command sequences and undoes them back to the initial state.
   - Snapping and collision are deterministic (same inputs, same result) and covered by golden tests.
   - Drag of a 100-part selection stays at 60 fps on an integrated GPU (target, unmeasured).
-- **Depends on:** M2. Needs the stud connectivity data (see [research/tech-stack.md](research/tech-stack.md)).
+- **Depends on:** M2. Connectivity comes from the LDCad Shadow Library with inference as fallback (decision D5 in [mvp-plan.md](mvp-plan.md)).
 
 ## M4 Parts palette and colours
 

@@ -27,7 +27,10 @@ Status as of 2026-12-05. Versions were read from crates.io / GitHub on that date
 - **Parts library.** The official `complete.zip` is about 137 MB and is released roughly monthly
   (library.ldraw.org). It is CC BY 4.0 (older parts CC BY 2.0; check each part's `!LICENSE` line).
   We **do not bundle it**: on first run QuickBrick downloads it, or the user points at an existing
-  LDraw folder. At most a small starter subset is embedded, with attribution.
+  LDraw folder. Nothing is embedded.
+- **Connection data.** The [LDCad Shadow Library](https://github.com/RolandMelkert/LDCadShadowLibrary)
+  (CC BY-SA 4.0) adds snap metadata to a large subset of official parts. It is downloaded alongside the
+  library, never bundled; geometry inference covers parts it lacks (decision D5 in [../mvp-plan.md](../mvp-plan.md)).
 - **Colours.** `LDConfig.ldr` supplies `!COLOUR` codes, names, values, edge colours, alpha and
   material. Codes 16 (main colour) and 24 (edge colour) are resolved per instance.
 - **Cache.** Each part is flattened once into a baked mesh and cached in the OS cache dir, keyed by

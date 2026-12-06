@@ -10,7 +10,7 @@ QuickBrick is licensed MIT OR Apache-2.0. To keep it that way, and to stay clear
 
 3. **Proprietary formats.** We interoperate with proprietary file formats only through specifications that are publicly documented, or that were independently worked out from sample files. Write the findings up in `docs/formats/` before implementing anything.
 
-4. **No proprietary data.** Never extract, copy, convert or consult data files bundled with proprietary tools: Stud.io's connectivity, collider, element and part-mapping data, its BrickLink-specific ("UnOfficial") parts, palettes, or renderer assets. Our connectivity data is inferred from LDraw primitives and written by hand. Parts come from the official LDraw library only.
+4. **No proprietary data.** Never extract, copy, convert or consult data files bundled with proprietary tools: Stud.io's connectivity, collider, element and part-mapping data, its BrickLink-specific ("UnOfficial") parts, palettes, or renderer assets. Our connectivity data comes from the openly licensed LDCad Shadow Library (CC BY-SA 4.0), inference from LDraw primitives, and our own hand-written overrides. Parts come from the official LDraw library only.
 
 5. **GPL code.** Code under the GPL (LeoCAD, for example) may be read for ideas, but never copied, translated or closely paraphrased. QuickBrick is MIT/Apache-2.0 and cannot take GPL code.
 

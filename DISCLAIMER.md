@@ -7,3 +7,5 @@ QuickBrick is an independent open-source project. It is not affiliated with, end
 - BrickLink and Stud.io are names of their respective owners and are used only to describe compatibility.
 
 Part geometry comes from the [LDraw parts library](https://www.ldraw.org/), which is licensed per part under CC BY 4.0 or CC BY 2.0. QuickBrick does not bundle the library. The user downloads it separately.
+
+Connection (snap) data comes from the [LDCad Shadow Library](https://github.com/RolandMelkert/LDCadShadowLibrary) by Roland Melkert and contributors, licensed CC BY-SA 4.0. It is also downloaded separately and not bundled.
