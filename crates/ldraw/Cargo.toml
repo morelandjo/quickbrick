@@ -13,4 +13,5 @@ workspace = true
 [dependencies]
 quickbrick-core.workspace = true
 thiserror.workspace = true
+ureq.workspace = true
 zip.workspace = true

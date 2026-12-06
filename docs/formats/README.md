@@ -7,6 +7,7 @@ documentation or findings worked out independently from sample files.
 | Format | Extension | Status | Source |
 |---|---|---|---|
 | LDraw | `.ldr`, `.mpd`, `.dat` | In progress (M1) — [ldraw.md](ldraw.md) | Official spec: <https://www.ldraw.org/article/218.html>. |
+| Connectivity overrides | text | Active (M3) — [connectivity-overrides.md](connectivity-overrides.md) | Original QuickBrick format for per-part connectivity overrides. |
 | QuickBrick native | `.qbk` | Planned, unspecified | Versioned JSON, designed in this repo; needs an RFC. |
 | LEGO Digital Designer | `.lxf`, `.lxfml` | Planned for M10 | Public community documentation only. An `.lxf` is a ZIP containing an LXFML file. |
 | Stud.io | `.io` | Not planned | No public spec known. Not planned until one exists. |
