@@ -74,3 +74,42 @@ fn caches_baked_meshes_lazily_in_parallel_and_invalidates_on_library_change() {
     let _ = fs::remove_dir_all(&root);
     let _ = fs::remove_dir_all(&cache_root);
 }
+
+#[test]
+fn corrupt_or_truncated_cache_files_are_rebuilt() {
+    let root = temp_dir("corrupt_lib");
+    let cache_root = temp_dir("corrupt_out");
+    fs::create_dir_all(root.join("parts")).unwrap();
+    fs::write(
+        root.join("parts/3002.dat"),
+        "0 Brick 2 x 3\n0 BFC CERTIFY CCW\n3 16 -30 24 -20 30 24 -20 30 24 20\n",
+    )
+    .unwrap();
+
+    let index = PartIndex::build(LibrarySource::Folder(root.clone())).unwrap();
+    let cache = BakedMeshCache::new(index, cache_root.clone()).unwrap();
+    let good = cache.get_or_bake("3002.dat").unwrap();
+    let qbm = cache.release_dir().join("3002.dat.qbm");
+    let valid = fs::read(&qbm).unwrap();
+
+    // Header (magic + version + fingerprint) and bounds flag + 2 x vec3 = 4 + 4 + 8 + 1 + 24.
+    let header_len = 4 + 4 + 8 + 1 + 24;
+
+    // Forged: valid header, triangle count 0xFFFFFFFF.
+    let mut forged = valid[..header_len].to_vec();
+    forged.extend_from_slice(&u32::MAX.to_le_bytes());
+    // Truncated: cut in the middle of the triangle records.
+    let truncated = valid[..valid.len() - 10].to_vec();
+
+    for bad in [forged, truncated] {
+        fs::write(&qbm, &bad).unwrap();
+        cache.clear_memory();
+        let rebuilt = cache.get_or_bake("3002.dat").unwrap();
+        assert_eq!(*rebuilt, *good);
+        // The rebuild rewrites a valid file over the corrupt one.
+        assert_eq!(fs::read(&qbm).unwrap(), valid);
+    }
+
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&cache_root);
+}

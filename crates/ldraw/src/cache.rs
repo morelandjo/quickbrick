@@ -11,7 +11,7 @@ use crate::library::{LibraryError, LibrarySource, PartIndex};
 use quickbrick_core::{Affine3A, ColorId, PartId, Vec3, transform_from_ldraw, transform_to_ldraw};
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -308,40 +308,52 @@ fn write_cached_mesh(path: &Path, fingerprint: u64, mesh: &FlattenedMesh) -> std
     Ok(())
 }
 
+/// Encoded size in bytes of one triangle record (color + 3 vertices + normal + culled flag).
+const TRI_RECORD: usize = 4 + 4 * 12 + 1;
+/// Encoded size in bytes of one edge record (color + 2 vertices).
+const EDGE_RECORD: usize = 4 + 2 * 12;
+/// Encoded size in bytes of one optional-line record (color + 4 vertices).
+const OPT_RECORD: usize = 4 + 4 * 12;
+/// Minimum encoded size in bytes of one subfile record (name length + empty name + 12 floats).
+const SUBFILE_MIN_RECORD: usize = 4 + 12 * 4;
+
+/// Read a `.qbm` file. Any I/O or decode problem (wrong magic, version or fingerprint,
+/// truncation, counts larger than the remaining bytes, trailing bytes, bad UTF-8) returns
+/// `None`, which callers treat as a cache miss and rebuild.
 fn read_cached_mesh(path: &Path, expected_fingerprint: u64) -> Option<FlattenedMesh> {
-    let file = File::open(path).ok()?;
-    let mut r = BufReader::new(file);
+    let bytes = fs::read(path).ok()?;
+    decode_cached_mesh(&bytes, expected_fingerprint)
+}
 
-    let mut magic = [0u8; 4];
-    r.read_exact(&mut magic).ok()?;
-    if &magic != CACHE_MAGIC {
+fn decode_cached_mesh(bytes: &[u8], expected_fingerprint: u64) -> Option<FlattenedMesh> {
+    let mut r = ByteCursor { buf: bytes };
+
+    if r.take(4)? != CACHE_MAGIC {
         return None;
     }
-    let version = read_u32(&mut r)?;
-    if version != CACHE_VERSION {
+    if r.u32()? != CACHE_VERSION {
         return None;
     }
-    let fp = read_u64(&mut r)?;
-    if fp != expected_fingerprint {
+    if r.u64()? != expected_fingerprint {
         return None;
     }
 
-    let has_bounds = read_u8(&mut r)?;
+    let has_bounds = r.u8()?;
     let bounds = if has_bounds != 0 {
-        Some((read_vec3(&mut r)?, read_vec3(&mut r)?))
+        Some((r.vec3()?, r.vec3()?))
     } else {
         None
     };
 
-    let tri_len = read_u32(&mut r)? as usize;
+    let tri_len = r.count(TRI_RECORD)?;
     let mut triangles = Vec::with_capacity(tri_len);
     for _ in 0..tri_len {
-        let color = ColorId(read_u32(&mut r)?);
-        let v0 = read_vec3(&mut r)?;
-        let v1 = read_vec3(&mut r)?;
-        let v2 = read_vec3(&mut r)?;
-        let normal = read_vec3(&mut r)?;
-        let bfc_culled = read_u8(&mut r)? != 0;
+        let color = ColorId(r.u32()?);
+        let v0 = r.vec3()?;
+        let v1 = r.vec3()?;
+        let v2 = r.vec3()?;
+        let normal = r.vec3()?;
+        let bfc_culled = r.u8()? != 0;
         triangles.push(FlattenedTriangle {
             color,
             vertices: [v0, v1, v2],
@@ -350,42 +362,44 @@ fn read_cached_mesh(path: &Path, expected_fingerprint: u64) -> Option<FlattenedM
         });
     }
 
-    let edge_len = read_u32(&mut r)? as usize;
+    let edge_len = r.count(EDGE_RECORD)?;
     let mut edges = Vec::with_capacity(edge_len);
     for _ in 0..edge_len {
-        let color = ColorId(read_u32(&mut r)?);
-        let v1 = read_vec3(&mut r)?;
-        let v2 = read_vec3(&mut r)?;
+        let color = ColorId(r.u32()?);
+        let v1 = r.vec3()?;
+        let v2 = r.vec3()?;
         edges.push(FlattenedEdge { color, v1, v2 });
     }
 
-    let opt_len = read_u32(&mut r)? as usize;
+    let opt_len = r.count(OPT_RECORD)?;
     let mut optional_lines = Vec::with_capacity(opt_len);
     for _ in 0..opt_len {
-        let color = ColorId(read_u32(&mut r)?);
-        let v1 = read_vec3(&mut r)?;
-        let v2 = read_vec3(&mut r)?;
-        let c1 = read_vec3(&mut r)?;
-        let c2 = read_vec3(&mut r)?;
+        let color = ColorId(r.u32()?);
+        let v1 = r.vec3()?;
+        let v2 = r.vec3()?;
+        let c1 = r.vec3()?;
+        let c2 = r.vec3()?;
         optional_lines.push(FlattenedOptionalLine { color, v1, v2, c1, c2 });
     }
 
-    let sub_len = read_u32(&mut r)? as usize;
+    let sub_len = r.count(SUBFILE_MIN_RECORD)?;
     let mut subfile_refs = Vec::with_capacity(sub_len);
     for _ in 0..sub_len {
-        let name_len = read_u32(&mut r)? as usize;
-        let mut name_bytes = vec![0u8; name_len];
-        r.read_exact(&mut name_bytes).ok()?;
-        let name = String::from_utf8(name_bytes).ok()?;
+        let name_len = r.count(1)?;
+        let name = std::str::from_utf8(r.take(name_len)?).ok()?.to_owned();
         let mut raw = [0.0f32; 12];
         for slot in &mut raw {
-            *slot = read_f32(&mut r)?;
+            *slot = r.f32()?;
         }
         let transform: Affine3A = transform_from_ldraw(raw);
         subfile_refs.push(SubfileVisit {
             part: PartId::new(name),
             transform,
         });
+    }
+
+    if !r.buf.is_empty() {
+        return None;
     }
 
     Some(FlattenedMesh {
@@ -399,36 +413,105 @@ fn read_cached_mesh(path: &Path, expected_fingerprint: u64) -> Option<FlattenedM
     })
 }
 
+/// Bounds-checked little-endian reader over an in-memory `.qbm` buffer.
+struct ByteCursor<'a> {
+    buf: &'a [u8],
+}
+
+impl<'a> ByteCursor<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        if n > self.buf.len() {
+            return None;
+        }
+        let (head, tail) = self.buf.split_at(n);
+        self.buf = tail;
+        Some(head)
+    }
+
+    fn array<const N: usize>(&mut self) -> Option<[u8; N]> {
+        self.take(N)?.try_into().ok()
+    }
+
+    fn u8(&mut self) -> Option<u8> {
+        Some(self.array::<1>()?[0])
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.array()?))
+    }
+
+    fn u64(&mut self) -> Option<u64> {
+        Some(u64::from_le_bytes(self.array()?))
+    }
+
+    fn f32(&mut self) -> Option<f32> {
+        Some(f32::from_le_bytes(self.array()?))
+    }
+
+    fn vec3(&mut self) -> Option<Vec3> {
+        Some(Vec3::new(self.f32()?, self.f32()?, self.f32()?))
+    }
+
+    /// Read a `u32` element count and reject it unless `count * record_size` bytes remain,
+    /// so a corrupt count can never drive an oversized allocation.
+    fn count(&mut self, record_size: usize) -> Option<usize> {
+        let n = usize::try_from(self.u32()?).ok()?;
+        let needed = n.checked_mul(record_size)?;
+        (needed <= self.buf.len()).then_some(n)
+    }
+}
+
 fn write_vec3(w: &mut impl Write, v: Vec3) -> std::io::Result<()> {
     w.write_all(&v.x.to_le_bytes())?;
     w.write_all(&v.y.to_le_bytes())?;
     w.write_all(&v.z.to_le_bytes())
 }
 
-fn read_u8(r: &mut impl Read) -> Option<u8> {
-    let mut b = [0u8; 1];
-    r.read_exact(&mut b).ok()?;
-    Some(b[0])
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn read_u32(r: &mut impl Read) -> Option<u32> {
-    let mut b = [0u8; 4];
-    r.read_exact(&mut b).ok()?;
-    Some(u32::from_le_bytes(b))
-}
+    fn header(fingerprint: u64) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(CACHE_MAGIC);
+        b.extend_from_slice(&CACHE_VERSION.to_le_bytes());
+        b.extend_from_slice(&fingerprint.to_le_bytes());
+        b.push(0); // no bounds
+        b
+    }
 
-fn read_u64(r: &mut impl Read) -> Option<u64> {
-    let mut b = [0u8; 8];
-    r.read_exact(&mut b).ok()?;
-    Some(u64::from_le_bytes(b))
-}
+    #[test]
+    fn huge_count_is_rejected_without_allocating() {
+        let mut b = header(7);
+        b.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(decode_cached_mesh(&b, 7).is_none());
+    }
 
-fn read_f32(r: &mut impl Read) -> Option<f32> {
-    let mut b = [0u8; 4];
-    r.read_exact(&mut b).ok()?;
-    Some(f32::from_le_bytes(b))
-}
+    #[test]
+    fn huge_subfile_name_length_is_rejected() {
+        let mut b = header(7);
+        for _ in 0..3 {
+            b.extend_from_slice(&0u32.to_le_bytes());
+        }
+        b.extend_from_slice(&1u32.to_le_bytes());
+        b.extend_from_slice(&u32::MAX.to_le_bytes());
+        b.extend_from_slice(&[0u8; 48]);
+        assert!(decode_cached_mesh(&b, 7).is_none());
+    }
 
-fn read_vec3(r: &mut impl Read) -> Option<Vec3> {
-    Some(Vec3::new(read_f32(r)?, read_f32(r)?, read_f32(r)?))
+    #[test]
+    fn empty_mesh_round_trips_and_trailing_bytes_are_rejected() {
+        let mut b = header(7);
+        for _ in 0..4 {
+            b.extend_from_slice(&0u32.to_le_bytes());
+        }
+        assert_eq!(decode_cached_mesh(&b, 7), Some(FlattenedMesh::default()));
+        b.push(0);
+        assert!(decode_cached_mesh(&b, 7).is_none());
+        // Truncated at every length: never panics, always a miss.
+        b.pop();
+        for len in 0..b.len() {
+            assert!(decode_cached_mesh(&b[..len], 7).is_none());
+        }
+    }
 }
