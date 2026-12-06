@@ -11,3 +11,4 @@ publish = false
 workspace = true
 
 [dependencies]
+glam.workspace = true

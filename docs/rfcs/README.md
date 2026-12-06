@@ -13,4 +13,8 @@ RFC. Small features and bug fixes do not need one.
 
 ## Index
 
-No RFCs yet. Likely first topics: the native `.qbk` format, the part-ID mapping source, the offline renderer.
+| RFC | Title | Status |
+|---|---|---|
+| [0001](0001-mvp-document-model.md) | MVP document model (D1–D4) | accepted |
+
+Likely next topics: the native `.qbk` format, the part-ID mapping source, the offline renderer.

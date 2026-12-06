@@ -1,0 +1,27 @@
+0 Synthetic Unit Box
+0 Name: synthetic_part.dat
+0 Author: QuickBrick Test Suite
+0 !LDRAW_ORG Unofficial_Part
+0 !LICENSE Redistributable under MIT OR Apache-2.0
+0 !CATEGORY Brick
+0 !KEYWORDS test, box, synthetic, unit cube
+0 BFC CERTIFY CCW
+
+0 // Top face split into two triangles and one quad on bottom
+3 16 -10 0 -10 10 0 -10 10 0 10
+3 16 -10 0 -10 10 0 10 -10 0 10
+4 16 -10 24 -10 -10 24 10 10 24 10 10 24 -10
+
+0 // Edges (type 2) and conditional line (type 5)
+2 24 -10 0 -10 10 0 -10
+2 24 10 0 -10 10 0 10
+5 24 10 0 10 10 24 10 -10 0 10 10 0 -10
+
+0 // Inverted sub-file reference and BFC state changes
+0 BFC INVERTNEXT
+1 16 0 0 0 1 0 0 0 1 0 0 0 1 s\synthetic_sub.dat
+0 BFC NOCLIP
+3 16 0 0 0 5 0 0 0 5 0
+0 BFC CLIP CW
+3 16 0 0 0 0 5 0 5 0 0
+0 BFC CCW
