@@ -10,7 +10,7 @@ pub mod overrides;
 pub mod shadow;
 pub mod snap;
 
-pub use collision::{CollisionWorld, DEFAULT_INWARD_TOLERANCE, Obb};
+pub use collision::{CollisionWorld, DEFAULT_INWARD_TOLERANCE, Obb, body_bounds};
 pub use connector::{ConnectivitySource, Connector, ConnectorKind, Gender, PartConnectivity};
 pub use infer::{infer_connectivity, is_stud_primitive};
 pub use inherit::{MemorySnapResolver, SnapResolver, collect_shadow_connectivity};

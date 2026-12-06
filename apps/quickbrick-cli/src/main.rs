@@ -2,8 +2,8 @@
 
 mod connectivity;
 
-use quickbrick_connect::{CollisionWorld, ConnectorKind, DEFAULT_INWARD_TOLERANCE, Obb};
-use quickbrick_core::ColorId;
+use quickbrick_connect::{CollisionWorld, ConnectorKind, DEFAULT_INWARD_TOLERANCE, Obb, body_bounds, resolve_connectivity};
+use quickbrick_core::{Affine3A, ColorId, PartId};
 use quickbrick_ldraw::{
     DownloadProgress, LibrarySource, PartIndex, default_mesh_cache_dir, download_ldraw_library,
     download_shadow_library, flatten_part, locate_library, locate_shadow_library, open_model_bytes, parse_bytes,
@@ -212,6 +212,15 @@ fn run_validate(args: &[String]) -> ExitCode {
                     if let Ok(mesh) = flatten_part(placement.part.as_str(), ColorId::MAIN, &index)
                         && let Some((min, max)) = mesh.bounds
                     {
+                        // Collide on the body box (studs cut off, D5 connectivity), not the mesh
+                        // bounds: studs sit inside the part above and must not count as overlap.
+                        let refs: Vec<(PartId, Affine3A)> = mesh
+                            .subfile_refs
+                            .iter()
+                            .map(|s| (s.part.clone(), s.transform))
+                            .collect();
+                        let conn = resolve_connectivity(placement.part.clone(), None, &refs, Some((min, max)), None);
+                        let (min, max) = body_bounds(min, max, &conn);
                         let obb = Obb::from_local_bounds(min, max, placement.transform, DEFAULT_INWARD_TOLERANCE);
                         let hits = world.query_colliding(&obb, Some(placement.id));
                         if !hits.is_empty() {

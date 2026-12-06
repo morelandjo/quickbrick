@@ -1,11 +1,63 @@
 //! Oriented bounding box (OBB) collision with inward tolerance over a spatial hash (issue #24, D6).
 
+use crate::connector::PartConnectivity;
 use quickbrick_core::{Affine3A, Mat3A, PlacementId, Vec3};
 use std::collections::{HashMap, HashSet};
 
 /// Default inward shrink (in LDU) applied to each half-extent so flush stacked or adjacent
 /// bricks never trigger false-positive collisions.
 pub const DEFAULT_INWARD_TOLERANCE: f32 = 0.25;
+
+/// Extra reach (in LDU) beyond a stud's own length when deciding whether it forms a bounding face.
+const STUD_FACE_SLACK: f32 = 0.5;
+
+/// Shrink a part-local mesh AABB `(min, max)` to its collision *body* box by cutting off the studs.
+///
+/// Studs are meant to sit inside the part above them, so a box that includes them makes every
+/// correctly stacked pair collide. For each male stud whose outward axis is aligned with a local
+/// axis, and whose tip reaches that face of the box (within the stud length plus a small slack),
+/// the face is moved back to the stud base plane. Only those faces move; every other face keeps
+/// the mesh bounds. Studs that do not reach a face (recessed studs, studs on a lower step) leave
+/// the box unchanged, so the result is never larger than the input.
+///
+/// In LDraw a stud primitive is drawn from its base at `y = 0` up to `y = -4`, so its outward
+/// direction is `-orientation.y_axis`.
+pub fn body_bounds(min: Vec3, max: Vec3, connectivity: &PartConnectivity) -> (Vec3, Vec3) {
+    let orig_lo = min.to_array();
+    let orig_hi = max.to_array();
+    // New face position per axis, if any stud reaches that face.
+    let mut new_lo: [Option<f32>; 3] = [None; 3];
+    let mut new_hi: [Option<f32>; 3] = [None; 3];
+
+    for stud in connectivity.studs() {
+        let dir = (-Vec3::from(stud.orientation.y_axis).normalize_or_zero()).to_array();
+        let base = stud.position.to_array();
+        let reach = stud.length.max(0.0) + STUD_FACE_SLACK;
+        for axis in 0..3 {
+            if dir[axis] <= -0.99 {
+                // Stud points towards the min face on this axis.
+                if (0.0..=reach).contains(&(base[axis] - orig_lo[axis])) {
+                    // Least shrink wins when studs on the same face sit at different heights.
+                    new_lo[axis] = Some(new_lo[axis].map_or(base[axis], |v| v.min(base[axis])));
+                }
+            } else if dir[axis] >= 0.99 && (0.0..=reach).contains(&(orig_hi[axis] - base[axis])) {
+                new_hi[axis] = Some(new_hi[axis].map_or(base[axis], |v| v.max(base[axis])));
+            }
+        }
+    }
+
+    let mut lo = orig_lo;
+    let mut hi = orig_hi;
+    for axis in 0..3 {
+        let l = new_lo[axis].unwrap_or(orig_lo[axis]);
+        let h = new_hi[axis].unwrap_or(orig_hi[axis]);
+        if l <= h {
+            lo[axis] = l;
+            hi[axis] = h;
+        }
+    }
+    (Vec3::from_array(lo), Vec3::from_array(hi))
+}
 
 /// Spatial hash cell size in LDU (2 studs).
 const CELL_SIZE: f32 = 40.0;
@@ -221,4 +273,65 @@ fn covered_cells(min: Vec3, max: Vec3) -> impl Iterator<Item = (i32, i32, i32)> 
     let z1 = cell_coord(max.z);
 
     (x0..=x1).flat_map(move |x| (y0..=y1).flat_map(move |y| (z0..=z1).map(move |z| (x, y, z))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::connector::{ConnectivitySource, Connector};
+    use quickbrick_core::PartId;
+
+    fn brick_2x4_with_top_studs() -> PartConnectivity {
+        let mut connectors = Vec::new();
+        for x in [-30.0, -10.0, 10.0, 30.0] {
+            for z in [-10.0, 10.0] {
+                connectors.push(Connector::stud(Vec3::new(x, 0.0, z), Mat3A::IDENTITY));
+                connectors.push(Connector::tube(Vec3::new(x, 24.0, z), Mat3A::IDENTITY));
+            }
+        }
+        PartConnectivity::new(PartId::from("3001.dat"), connectors, ConnectivitySource::Inferred)
+    }
+
+    #[test]
+    fn body_bounds_cuts_top_studs_only() {
+        let conn = brick_2x4_with_top_studs();
+        let (min, max) = body_bounds(Vec3::new(-40.0, -4.0, -20.0), Vec3::new(40.0, 24.0, 20.0), &conn);
+        assert_eq!(min, Vec3::new(-40.0, 0.0, -20.0));
+        assert_eq!(max, Vec3::new(40.0, 24.0, 20.0));
+    }
+
+    #[test]
+    fn body_bounds_without_studs_is_unchanged() {
+        let conn = PartConnectivity::new(PartId::from("tile.dat"), Vec::new(), ConnectivitySource::Inferred);
+        let (min, max) = body_bounds(Vec3::new(-40.0, 0.0, -10.0), Vec3::new(40.0, 8.0, 10.0), &conn);
+        assert_eq!(min, Vec3::new(-40.0, 0.0, -10.0));
+        assert_eq!(max, Vec3::new(40.0, 8.0, 10.0));
+    }
+
+    #[test]
+    fn body_bounds_ignores_recessed_studs() {
+        // Stud base 12 LDU below the top face: it does not form the face, so nothing moves.
+        let conn = PartConnectivity::new(
+            PartId::from("step.dat"),
+            vec![Connector::stud(Vec3::new(0.0, 0.0, 0.0), Mat3A::IDENTITY)],
+            ConnectivitySource::Inferred,
+        );
+        let (min, _) = body_bounds(Vec3::new(-20.0, -12.0, -20.0), Vec3::new(20.0, 24.0, 20.0), &conn);
+        assert_eq!(min.y, -12.0);
+    }
+
+    #[test]
+    fn stacked_body_boxes_do_not_collide_but_overlapping_ones_do() {
+        let conn = brick_2x4_with_top_studs();
+        let (min, max) = body_bounds(Vec3::new(-40.0, -4.0, -20.0), Vec3::new(40.0, 24.0, 20.0), &conn);
+        let lower = Obb::from_local_bounds(min, max, Affine3A::IDENTITY, DEFAULT_INWARD_TOLERANCE);
+        let upper = Obb::from_local_bounds(
+            min,
+            max,
+            Affine3A::from_translation(Vec3::new(0.0, -24.0, 0.0)),
+            DEFAULT_INWARD_TOLERANCE,
+        );
+        assert!(!lower.intersects(&upper));
+        assert!(lower.intersects(&lower));
+    }
 }
