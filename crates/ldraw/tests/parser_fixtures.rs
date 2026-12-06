@@ -146,16 +146,16 @@ fn parses_ldconfig_sample_colours() {
         .collect();
     assert_eq!(colours.len(), 13);
 
-    // Trans_Clear (code 47, alpha 128)
+    // Test_Glass (code 47, alpha 100)
     let trans = colours.iter().find(|c| c.code == ColorId(47)).unwrap();
-    assert_eq!(trans.name, "Trans_Clear");
-    assert_eq!(trans.value, [0xFC, 0xFC, 0xFC]);
-    assert_eq!(trans.edge, EdgeColour::Rgb([0xBD, 0xBD, 0xBD]));
-    assert_eq!(trans.alpha, Some(128));
+    assert_eq!(trans.name, "Test_Glass");
+    assert_eq!(trans.value, [0xEE, 0xF3, 0xF7]);
+    assert_eq!(trans.edge, EdgeColour::Rgb([0xC2, 0xC9, 0xD0]));
+    assert_eq!(trans.alpha, Some(100));
 
-    // Glow_In_Dark_Opaque (luminance 15)
+    // Test_Lume (luminance 12)
     let glow = colours.iter().find(|c| c.code == ColorId(21)).unwrap();
-    assert_eq!(glow.luminance, Some(15));
+    assert_eq!(glow.luminance, Some(12));
 
     // Finishes
     assert_eq!(
