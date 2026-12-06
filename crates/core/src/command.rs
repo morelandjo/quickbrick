@@ -156,21 +156,25 @@ impl CommandStack {
 
     /// Undo the most recent command. Returns `Ok(true)` if a command was undone, `Ok(false)` if empty.
     pub fn undo(&mut self, model: &mut Model) -> Result<bool, CommandError> {
-        let Some(entry) = self.undo_stack.pop() else {
+        let Some(entry) = self.undo_stack.last() else {
             return Ok(false);
         };
         entry.inverse.apply(model)?;
-        self.redo_stack.push(entry.command);
+        if let Some(entry) = self.undo_stack.pop() {
+            self.redo_stack.push(entry.command);
+        }
         Ok(true)
     }
 
     /// Redo the most recently undone command. Returns `Ok(true)` if a command was redone, `Ok(false)` if empty.
     pub fn redo(&mut self, model: &mut Model) -> Result<bool, CommandError> {
-        let Some(command) = self.redo_stack.pop() else {
+        let Some(command) = self.redo_stack.last() else {
             return Ok(false);
         };
         let inverse = command.apply(model)?;
-        self.undo_stack.push(UndoEntry { command, inverse });
+        if let Some(command) = self.redo_stack.pop() {
+            self.undo_stack.push(UndoEntry { command, inverse });
+        }
         Ok(true)
     }
 
@@ -441,5 +445,29 @@ mod tests {
         assert_eq!(model.get(id).unwrap().color, ColorId(1));
         assert!(stack.undo(&mut model).unwrap());
         assert_eq!(model.get(id).unwrap().color, ColorId(4));
+    }
+
+    #[test]
+    fn failed_undo_keeps_entry_on_stack() {
+        let mut model = Model::new();
+        let mut stack = CommandStack::new();
+        let id = one_placement(&mut model, Affine3A::IDENTITY, ColorId(4));
+        let to = Affine3A::from_translation(Vec3::new(20.0, 0.0, 0.0));
+        stack
+            .execute(
+                &mut model,
+                Command::Transform {
+                    id,
+                    from: Affine3A::IDENTITY,
+                    to,
+                },
+            )
+            .unwrap();
+        assert!(model.remove(id).is_some());
+
+        let err = stack.undo(&mut model).unwrap_err();
+        assert_eq!(err, CommandError::MissingPlacement(id));
+        assert_eq!(stack.undo_len(), 1);
+        assert_eq!(stack.redo_len(), 0);
     }
 }
