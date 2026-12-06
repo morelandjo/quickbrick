@@ -2179,6 +2179,7 @@ dependencies = [
 name = "quickbrick-cli"
 version = "0.0.1"
 dependencies = [
+ "quickbrick-connect",
  "quickbrick-core",
  "quickbrick-ldraw",
 ]
