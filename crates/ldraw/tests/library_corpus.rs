@@ -7,8 +7,8 @@
 //! ```
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use quickbrick_core::ColorId;
-use quickbrick_ldraw::{LibrarySource, PartIndex, PartKind, parse_bytes, parse_str, write_document};
+use quickbrick_core::{ColorId, Vec3};
+use quickbrick_ldraw::{LibrarySource, PartIndex, PartKind, flatten_part, parse_bytes, parse_str, write_document};
 use std::fs::File;
 use std::io::Read;
 use std::path::PathBuf;
@@ -126,4 +126,43 @@ fn round_trips_sample_of_complete_zip() {
         }
     }
     assert_eq!(checked, 500);
+}
+
+#[test]
+#[ignore = "requires local LDraw complete.zip (run `cargo xtask fetch-library`)"]
+fn flattens_3001_from_complete_zip() {
+    let zip_path = locate_complete_zip();
+    let source = LibrarySource::from_path(&zip_path).unwrap();
+    let index = PartIndex::build(source).unwrap();
+
+    let mesh = flatten_part("3001.dat", ColorId(4), &index).unwrap();
+    // Exact counts for 3001.dat (2x4 brick) from the official library, 3001.dat header
+    // `!LDRAW_ORG Part UPDATE 2026-11` (complete.zip with LDConfig `UPDATE 2026-11-09`).
+    // Derived by flattening 3001.dat with this crate (`flatten_part`, recursing through all
+    // sub-parts and primitives, quads split into two triangles) and printing the lengths of
+    // `triangles`, `edges` and `optional_lines`; two separate release runs gave identical
+    // numbers. If a library update changes 3001.dat or a primitive it uses, re-derive them.
+    assert_eq!(mesh.triangles.len(), 700, "triangles");
+    assert_eq!(mesh.edges.len(), 472, "edges");
+    assert_eq!(mesh.optional_lines.len(), 224, "conditional lines");
+    assert_eq!(mesh.subfile_refs.len(), 67, "sub-file references");
+    assert!(mesh.warnings.is_empty(), "warnings: {:?}", mesh.warnings);
+
+    let stud_refs = mesh
+        .subfile_refs
+        .iter()
+        .filter(|r| r.part.as_str() == "stud.dat")
+        .count();
+    assert_eq!(stud_refs, 8, "expected 8 top stud.dat refs on 3001.dat");
+    let tube_refs = mesh
+        .subfile_refs
+        .iter()
+        .filter(|r| r.part.as_str().starts_with("stud4"))
+        .count();
+    assert_eq!(tube_refs, 3, "expected 3 underside stud4* tube refs on 3001.dat");
+
+    // 2x4 brick is 80 LDU (X: -40..40) x 40 LDU (Z: -20..20), 24 LDU body + 4 LDU studs (Y: -4..24).
+    let (min, max) = mesh.bounds.unwrap();
+    assert!((min - Vec3::new(-40.0, -4.0, -20.0)).length() < 0.5, "min={min}");
+    assert!((max - Vec3::new(40.0, 24.0, 20.0)).length() < 0.5, "max={max}");
 }

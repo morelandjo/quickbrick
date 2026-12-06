@@ -1,17 +1,14 @@
 //! Repo automation: `cargo xtask layers`, `cargo xtask ci`, and `cargo xtask fetch-library`.
 
 use anyhow::{Context, Result, bail};
-use std::fs::{self, File};
-use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use quickbrick_ldraw::{DownloadProgress, LDRAW_COMPLETE_ZIP_URL, download_zip_resumable, use_existing_library};
+use std::path::PathBuf;
 use std::process::Command;
 
-/// Official LDraw parts library archive URL.
-const LDRAW_COMPLETE_ZIP_URL: &str = "https://library.ldraw.org/library/updates/complete.zip";
 /// Default local destination (inside the gitignored `/ldraw/` directory).
 const DEFAULT_LIBRARY_DEST: &str = "ldraw/complete.zip";
-/// ZIP local file header magic bytes (`PK\x03\x04`).
-const ZIP_MAGIC: &[u8; 4] = b"PK\x03\x04";
+/// Print a progress line every this many bytes.
+const PROGRESS_STEP_BYTES: u64 = 10 * 1024 * 1024;
 
 /// Layer of each workspace crate (low to high). Dependencies must go to a strictly lower layer.
 const LAYERS: &[(&str, u8)] = &[
@@ -124,62 +121,51 @@ fn parse_fetch_args(args: &[String]) -> Result<FetchOptions> {
     Ok(FetchOptions { dest, force })
 }
 
-fn has_zip_magic(path: &Path) -> Result<bool> {
-    let mut file = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
-    let mut header = [0u8; 4];
-    let n = file.read(&mut header)?;
-    Ok(n == 4 && &header == ZIP_MAGIC)
+fn mib(bytes: u64) -> f64 {
+    bytes as f64 / (1024.0 * 1024.0)
 }
 
+/// Fetch the LDraw library through the shared resumable, verified downloader in
+/// `quickbrick-ldraw` (timeouts, `.part` resume, full ZIP CRC verification).
 fn fetch_library(args: &[String]) -> Result<()> {
     let opts = parse_fetch_args(args)?;
     if opts.dest.exists() && !opts.force {
-        if has_zip_magic(&opts.dest)? {
-            println!(
-                "fetch-library: {} already exists (use --force to re-download)",
+        match use_existing_library(&opts.dest) {
+            Ok(_) => {
+                println!(
+                    "fetch-library: {} already exists (use --force to re-download)",
+                    opts.dest.display()
+                );
+                return Ok(());
+            }
+            Err(err) => eprintln!(
+                "fetch-library: existing {} is not a valid library zip ({err}); re-downloading",
                 opts.dest.display()
-            );
-            return Ok(());
+            ),
         }
-        eprintln!(
-            "fetch-library: existing {} is not a valid zip; re-downloading",
-            opts.dest.display()
-        );
     }
 
-    if let Some(parent) = opts.dest.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).with_context(|| format!("failed to create directory {}", parent.display()))?;
-    }
-
-    let part_path = opts.dest.with_extension("zip.part");
     println!(
         "fetch-library: downloading {LDRAW_COMPLETE_ZIP_URL} -> {}",
         opts.dest.display()
     );
-
-    let response = ureq::get(LDRAW_COMPLETE_ZIP_URL)
-        .call()
-        .with_context(|| format!("GET {LDRAW_COMPLETE_ZIP_URL} failed"))?;
-    let mut reader = response.into_body().into_reader();
-    let mut out = File::create(&part_path).with_context(|| format!("failed to create {}", part_path.display()))?;
-    let bytes = io::copy(&mut reader, &mut out).with_context(|| format!("failed to write {}", part_path.display()))?;
-    out.flush()?;
-    drop(out);
-
-    if bytes == 0 || !has_zip_magic(&part_path)? {
-        let _ = fs::remove_file(&part_path);
-        bail!("downloaded file is empty or not a valid ZIP archive");
-    }
-
-    fs::rename(&part_path, &opts.dest)
-        .with_context(|| format!("failed to move {} to {}", part_path.display(), opts.dest.display()))?;
+    let mut next_report = PROGRESS_STEP_BYTES;
+    let result = download_zip_resumable(LDRAW_COMPLETE_ZIP_URL, &opts.dest, |p: DownloadProgress| {
+        if p.downloaded_bytes >= next_report {
+            next_report = p.downloaded_bytes.saturating_add(PROGRESS_STEP_BYTES);
+            match p.total_bytes {
+                Some(total) => println!("fetch-library: {:.1} / {:.1} MiB", mib(p.downloaded_bytes), mib(total)),
+                None => println!("fetch-library: {:.1} MiB", mib(p.downloaded_bytes)),
+            }
+        }
+    })
+    .with_context(|| format!("downloading {LDRAW_COMPLETE_ZIP_URL} failed (rerun to resume)"))?;
 
     println!(
-        "fetch-library: saved {} ({:.1} MiB)",
-        opts.dest.display(),
-        bytes as f64 / (1024.0 * 1024.0)
+        "fetch-library: saved {} ({:.1} MiB{})",
+        result.path.display(),
+        mib(result.bytes),
+        if result.resumed { ", resumed" } else { "" }
     );
     Ok(())
 }

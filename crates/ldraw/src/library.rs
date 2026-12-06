@@ -1,4 +1,5 @@
-//! LDraw library locator and in-place part index for `complete.zip` or an unpacked folder (issue #6).
+//! LDraw library locator and in-place part index for `complete.zip` or an unpacked folder (issue #6),
+//! plus a locator for the LDCad Shadow Library, whose `parts/` and `p/` tree mirrors LDraw (D5).
 
 use crate::color::parse_ldconfig_bytes;
 use crate::error::ParseError;
@@ -21,6 +22,12 @@ pub enum LibraryError {
     Parse(#[from] ParseError),
     #[error("library entry not found: {0}")]
     NotFound(String),
+    /// A sub-file reference chain loops back on itself (for example `a.ldr` referencing `a.ldr`).
+    #[error("sub-file reference cycle: {}", .0.join(" -> "))]
+    ReferenceCycle(Vec<String>),
+    /// Sub-file nesting exceeded the flattening depth limit.
+    #[error("sub-file nesting deeper than {limit} levels at {name}")]
+    NestingTooDeep { name: String, limit: usize },
     #[error("not a valid LDraw library zip or folder: {}", .0.display())]
     InvalidSource(PathBuf),
 }
@@ -247,20 +254,162 @@ impl PartIndex {
     }
 
     fn read_archive_path(&self, archive_path: &str) -> Result<Vec<u8>, LibraryError> {
-        match &self.source {
-            LibrarySource::Zip(zip_path) => {
-                let Some(shared) = &self.zip_archive else {
-                    return Err(LibraryError::InvalidSource(zip_path.clone()));
-                };
-                let mut archive = shared.lock().unwrap_or_else(PoisonError::into_inner);
-                let mut entry = archive.by_name(archive_path)?;
-                let mut buf = Vec::new();
-                entry.read_to_end(&mut buf)?;
-                Ok(buf)
+        read_source_path(&self.source, self.zip_archive.as_ref(), archive_path)
+    }
+}
+
+fn read_source_path(
+    source: &LibrarySource,
+    zip_archive: Option<&Arc<Mutex<zip::ZipArchive<File>>>>,
+    archive_path: &str,
+) -> Result<Vec<u8>, LibraryError> {
+    match source {
+        LibrarySource::Zip(zip_path) => {
+            let Some(shared) = zip_archive else {
+                return Err(LibraryError::InvalidSource(zip_path.clone()));
+            };
+            let mut archive = shared.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut entry = archive.by_name(archive_path)?;
+            let mut buf = Vec::new();
+            entry.read_to_end(&mut buf)?;
+            Ok(buf)
+        }
+        LibrarySource::Folder(root) => Ok(fs::read(root.join(archive_path))?),
+    }
+}
+
+/// File name the library download writes the LDCad Shadow Library archive to, inside the
+/// download directory (see `download_shadow_library`).
+pub const SHADOW_ZIP_NAME: &str = "shadow.zip";
+
+/// Index over the LDCad Shadow Library (CC BY-SA 4.0), read in place from the downloaded GitHub
+/// archive (`shadow.zip`, entries under a `LDCadShadowLibrary-<branch>/` root) or an unpacked folder.
+///
+/// The library mirrors the LDraw tree (`parts/`, `parts/s/`, `p/`, `p/48/`), so entries are keyed
+/// by the same canonical ids as [`PartIndex`] (`3001.dat`, `s/3001s01.dat`, `stud.dat`).
+#[derive(Debug, Clone)]
+pub struct ShadowLibrary {
+    source: LibrarySource,
+    by_id: HashMap<String, String>,
+    zip_archive: Option<Arc<Mutex<zip::ZipArchive<File>>>>,
+}
+
+impl ShadowLibrary {
+    /// Open a shadow library zip, or a folder that contains `parts/` or `p/` directly or one
+    /// level down (an extracted GitHub archive).
+    pub fn open(path: &Path) -> Result<Self, LibraryError> {
+        let mut by_id = HashMap::new();
+        if path.is_file() {
+            let file = File::open(path)?;
+            let mut archive = zip::ZipArchive::new(file)?;
+            for i in 0..archive.len() {
+                let entry = archive.by_index(i)?;
+                if entry.is_dir() {
+                    continue;
+                }
+                let raw_name = entry.name()?.into_owned();
+                let norm = raw_name.replace('\\', "/");
+                if let Some((_, id)) = classify_library_path(strip_shadow_root(&norm)) {
+                    by_id.insert(id, raw_name);
+                }
             }
-            LibrarySource::Folder(root) => Ok(fs::read(root.join(archive_path))?),
+            return Ok(Self {
+                source: LibrarySource::Zip(path.to_path_buf()),
+                by_id,
+                zip_archive: Some(Arc::new(Mutex::new(archive))),
+            });
+        }
+        if path.is_dir() {
+            walk_shadow_folder(path, path, &mut by_id)?;
+            if !by_id.is_empty() {
+                return Ok(Self {
+                    source: LibrarySource::Folder(path.to_path_buf()),
+                    by_id,
+                    zip_archive: None,
+                });
+            }
+        }
+        Err(LibraryError::InvalidSource(path.to_path_buf()))
+    }
+
+    pub fn source(&self) -> &LibrarySource {
+        &self.source
+    }
+
+    /// Number of shadow files indexed.
+    pub fn len(&self) -> usize {
+        self.by_id.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.by_id.is_empty()
+    }
+
+    /// `true` if the library has a shadow file for this LDraw id.
+    pub fn contains(&self, id: &str) -> bool {
+        self.by_id.contains_key(&normalise_part_id(id))
+    }
+
+    /// Read the shadow file for an LDraw id (`stud.dat`, `s/3001s01.dat`); `Ok(None)` if there is none.
+    pub fn read_text(&self, id: &str) -> Result<Option<String>, LibraryError> {
+        let Some(path) = self.by_id.get(&normalise_part_id(id)) else {
+            return Ok(None);
+        };
+        let bytes = read_source_path(&self.source, self.zip_archive.as_ref(), path)?;
+        Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+    }
+}
+
+/// Locate the LDCad Shadow Library: an explicit path, then `$QUICKBRICK_SHADOW_LIB`, then
+/// `shadow.zip` in the default download directories (`./ldraw`, `~/ldraw`).
+pub fn locate_shadow_library(explicit: Option<&Path>) -> Option<ShadowLibrary> {
+    if let Some(p) = explicit {
+        return ShadowLibrary::open(p).ok();
+    }
+    if let Ok(val) = std::env::var("QUICKBRICK_SHADOW_LIB")
+        && let Ok(lib) = ShadowLibrary::open(Path::new(&val))
+    {
+        return Some(lib);
+    }
+    let mut candidates = vec![PathBuf::from("ldraw").join(SHADOW_ZIP_NAME)];
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        candidates.push(PathBuf::from(home).join("ldraw").join(SHADOW_ZIP_NAME));
+    }
+    candidates.into_iter().find_map(|p| ShadowLibrary::open(&p).ok())
+}
+
+/// Strip an archive root such as `LDCadShadowLibrary-main/` so the path starts at `parts/` or `p/`.
+fn strip_shadow_root(path: &str) -> &str {
+    let trimmed = path.trim_start_matches('/');
+    let starts_lib = |p: &str| {
+        let lower = p.to_ascii_lowercase();
+        lower.starts_with("parts/") || lower.starts_with("p/")
+    };
+    if starts_lib(trimmed) {
+        return trimmed;
+    }
+    match trimmed.split_once('/') {
+        Some((_, rest)) if starts_lib(rest) => rest,
+        _ => trimmed,
+    }
+}
+
+fn walk_shadow_folder(root: &Path, dir: &Path, by_id: &mut HashMap<String, String>) -> Result<(), LibraryError> {
+    for item in fs::read_dir(dir)? {
+        let path = item?.path();
+        if path.is_dir() {
+            walk_shadow_folder(root, &path, by_id)?;
+            continue;
+        }
+        let Ok(rel) = path.strip_prefix(root) else {
+            continue;
+        };
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if let Some((_, id)) = classify_library_path(strip_shadow_root(&rel_str)) {
+            by_id.insert(id, rel_str);
         }
     }
+    Ok(())
 }
 
 fn walk_folder(

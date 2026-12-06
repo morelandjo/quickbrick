@@ -2179,7 +2179,9 @@ dependencies = [
 name = "quickbrick-cli"
 version = "0.0.1"
 dependencies = [
+ "quickbrick-connect",
  "quickbrick-core",
+ "quickbrick-ldraw",
 ]
 
 [[package]]
@@ -2202,6 +2204,7 @@ version = "0.0.1"
 dependencies = [
  "quickbrick-core",
  "thiserror 2.0.21",
+ "ureq",
  "zip",
 ]
 
@@ -3790,8 +3793,8 @@ name = "xtask"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "quickbrick-ldraw",
  "serde_json",
- "ureq",
 ]
 
 [[package]]

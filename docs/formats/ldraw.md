@@ -100,6 +100,22 @@ projected line through `v1` and `v2`.
   `ALPHA <0..=255>`, optional `LUMINANCE <0..=255>`, and optional finish (`CHROME`, `PEARLESCENT`,
   `RUBBER`, `MATTE_METALLIC`, `METAL`, or `MATERIAL <kind> <params...>`).
 
+Flattening (`quickbrick_ldraw::flatten`) resolves colour `16` to the parent colour but leaves
+colour `24` unresolved: the edge colour depends on the final main colour's `EDGE` value in
+`LDConfig.ldr`, so the renderer resolves it.
+
+## Saving models (RFC 0001, D1)
+
+QuickBrick opens `.ldr` / `.mpd` files with submodels flattened into one list of placements, and
+saves that list as a single flat file: one `0 FILE` block with a title, `0 Name:` and `0 Author:`
+header and one type-1 line per placement. Saving does not preserve the original file's
+structure. It drops:
+
+- submodels (all MPD blocks other than the single block written),
+- steps (`0 STEP` and legacy stepping commands),
+- comments, and
+- META commands QuickBrick does not model.
+
 ## Error reporting
 
 Every parse error carries the source filename (when provided) and the 1-based line number, plus a

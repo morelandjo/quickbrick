@@ -12,7 +12,9 @@ name = "quickbrick-cli"
 path = "src/main.rs"
 
 [dependencies]
+quickbrick-connect.workspace = true
 quickbrick-core.workspace = true
+quickbrick-ldraw.workspace = true
 
 [lints]
 workspace = true
