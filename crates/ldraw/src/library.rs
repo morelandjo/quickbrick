@@ -335,7 +335,8 @@ struct PartHeader {
     keywords: Vec<String>,
 }
 
-/// Fast header-only scanner: stops at the first non-`0` geometry/reference line or `0 BFC`.
+/// Fast header-only scanner: stops at the first geometry/reference line (type 1-5) or end of file.
+/// `0 BFC` lines precede `!CATEGORY`/`!KEYWORDS` in spec order, so they are scanned past.
 fn parse_part_header<R: BufRead>(mut reader: R, kind: PartKind) -> PartHeader {
     let mut description = String::new();
     let mut category: Option<String> = None;
@@ -380,8 +381,6 @@ fn parse_part_header<R: BufRead>(mut reader: R, kind: PartKind) -> PartHeader {
             for kw in kw_str.split(',').map(str::trim).filter(|s| !s.is_empty()) {
                 keywords.push(kw.to_owned());
             }
-        } else if strip_meta_kw(rest, "BFC").is_some() {
-            break;
         }
     }
 

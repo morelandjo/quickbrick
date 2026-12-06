@@ -59,10 +59,11 @@ fn indexes_folder_and_zip_libraries_identically() {
     let brick_3001 = "\
 0 Brick  2 x  4
 0 Name: 3001.dat
-0 !CATEGORY Brick
+0 !LICENSE Redistributable under CCAL version 2.0 : see CAreadme.txt
+0 BFC CERTIFY CCW
+0 !CATEGORY Basic
 0 !KEYWORDS basic, classic, system
 0 !KEYWORDS brick 2x4
-0 BFC CERTIFY CCW
 1 16 0 0 0 1 0 0 0 1 0 0 0 1 s\\3001s01.dat
 ";
     let plate_3020 = "\
@@ -120,7 +121,7 @@ fn indexes_folder_and_zip_libraries_identically() {
         let p3001 = index.get("3001.DAT").unwrap();
         assert_eq!(p3001.kind, PartKind::Part);
         assert_eq!(p3001.description, "Brick  2 x  4");
-        assert_eq!(p3001.category.as_deref(), Some("Brick"));
+        assert_eq!(p3001.category.as_deref(), Some("Basic"));
         assert_eq!(p3001.keywords, vec!["basic", "classic", "system", "brick 2x4"]);
 
         // Category inferred from first word of description when `!CATEGORY` is absent.
