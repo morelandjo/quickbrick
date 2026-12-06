@@ -126,7 +126,7 @@ enum MpdDirective {
 fn parse_mpd_directive(trimmed: &str) -> Option<MpdDirective> {
     let rest = strip_line_type_zero(trimmed)?;
     let rest = rest.trim_start();
-    if rest.eq_ignore_ascii_case("NOFILE") {
+    if rest == "NOFILE" {
         return Some(MpdDirective::NoFile);
     }
     if let Some(name) = strip_keyword(rest, "FILE")
@@ -175,16 +175,16 @@ fn parse_meta(rest: &str) -> Result<Meta, ParseErrorKind> {
     if rest.is_empty() {
         return Ok(Meta::Comment(String::new()));
     }
-    if rest.eq_ignore_ascii_case("STEP") {
+    if rest == "STEP" {
         return Ok(Meta::Step);
     }
-    if rest.eq_ignore_ascii_case("CLEAR") {
+    if rest == "CLEAR" {
         return Ok(Meta::Clear);
     }
-    if rest.eq_ignore_ascii_case("PAUSE") {
+    if rest == "PAUSE" {
         return Ok(Meta::Pause);
     }
-    if rest.eq_ignore_ascii_case("SAVE") {
+    if rest == "SAVE" {
         return Ok(Meta::Save);
     }
 
@@ -228,7 +228,7 @@ fn parse_meta(rest: &str) -> Result<Meta, ParseErrorKind> {
     Ok(Meta::Comment(rest.to_owned()))
 }
 
-/// Match a leading keyword followed by whitespace (or end-of-line) and return the trimmed remainder.
+/// Match a leading keyword (case-sensitive, per the spec) followed by whitespace (or end-of-line) and return the trimmed remainder.
 fn strip_keyword<'a>(input: &'a str, kw: &str) -> Option<&'a str> {
     if input.len() < kw.len() {
         return None;
@@ -237,7 +237,7 @@ fn strip_keyword<'a>(input: &'a str, kw: &str) -> Option<&'a str> {
         return None;
     }
     let (head, tail) = input.split_at(kw.len());
-    if !head.eq_ignore_ascii_case(kw) {
+    if head != kw {
         return None;
     }
     if tail.is_empty() {

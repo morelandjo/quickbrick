@@ -252,3 +252,15 @@ fn reports_file_and_line_on_invalid_fixtures() {
         }
     );
 }
+
+#[test]
+fn lowercase_file_comment_is_not_mpd_framing() {
+    let src = "0 My model\n0 file made by hand\n1 16 0 0 0 1 0 0 0 1 0 0 0 1 part.dat\n";
+    let doc = parse_str(src, Some("m.ldr")).unwrap();
+    assert!(!doc.is_mpd);
+    assert_eq!(doc.files.len(), 1);
+    let file = doc.main_file().unwrap();
+    assert_eq!(file.name.as_deref(), Some("m.ldr"));
+    assert_eq!(file.lines.len(), 3);
+    assert!(matches!(&file.lines[1], Line::Meta(Meta::Comment(c)) if c == "file made by hand"));
+}
