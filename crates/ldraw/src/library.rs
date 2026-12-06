@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 use thiserror::Error;
 
 /// Errors when locating, indexing, or reading from an LDraw parts library.
@@ -132,6 +133,8 @@ pub struct PartIndex {
     entries: Vec<PartEntry>,
     by_id: HashMap<String, usize>,
     ldconfig_path: Option<String>,
+    /// Opened ZIP kept for the index lifetime so reads skip re-parsing the central directory.
+    zip_archive: Option<Arc<Mutex<zip::ZipArchive<File>>>>,
 }
 
 impl PartIndex {
@@ -139,6 +142,7 @@ impl PartIndex {
     pub fn build(source: LibrarySource) -> Result<Self, LibraryError> {
         let mut entries = Vec::new();
         let mut ldconfig_path = None;
+        let mut zip_archive = None;
 
         match &source {
             LibrarySource::Zip(zip_path) => {
@@ -172,6 +176,7 @@ impl PartIndex {
                         archive_path: raw_name,
                     });
                 }
+                zip_archive = Some(Arc::new(Mutex::new(archive)));
             }
             LibrarySource::Folder(root) => {
                 walk_folder(root, root, &mut entries, &mut ldconfig_path)?;
@@ -188,6 +193,7 @@ impl PartIndex {
             entries,
             by_id,
             ldconfig_path,
+            zip_archive,
         })
     }
 
@@ -243,8 +249,10 @@ impl PartIndex {
     fn read_archive_path(&self, archive_path: &str) -> Result<Vec<u8>, LibraryError> {
         match &self.source {
             LibrarySource::Zip(zip_path) => {
-                let file = File::open(zip_path)?;
-                let mut archive = zip::ZipArchive::new(file)?;
+                let Some(shared) = &self.zip_archive else {
+                    return Err(LibraryError::InvalidSource(zip_path.clone()));
+                };
+                let mut archive = shared.lock().unwrap_or_else(PoisonError::into_inner);
                 let mut entry = archive.by_name(archive_path)?;
                 let mut buf = Vec::new();
                 entry.read_to_end(&mut buf)?;
