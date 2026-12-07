@@ -7,10 +7,10 @@ QuickBrick aims to match the design features of BrickLink Stud.io on Windows, ma
 [![CI](https://github.com/morelandjo/quickbrick/actions/workflows/ci.yml/badge.svg)](https://github.com/morelandjo/quickbrick/actions/workflows/ci.yml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 
-> **Status: pre-alpha. This is a scaffold. Nothing works yet.**
-> There is no installable build, no viewport, no parts library loading and no file I/O.
-> The repository currently holds the project structure, CI, documentation and policies. Do not
-> expect to design anything with it. See [ROADMAP.md](ROADMAP.md) for what comes next.
+> **Status: pre-alpha. Most things do not work yet.**
+> Release packages are built on version tags, but none has been published, so build from source.
+> The app can download or load the LDraw parts library on first run (not yet tried interactively).
+> Do not expect to design anything with it. See [ROADMAP.md](ROADMAP.md) for what comes next.
 
 ## What works
 
