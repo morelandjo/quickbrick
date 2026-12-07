@@ -5,9 +5,27 @@ use eframe::wgpu;
 use quickbrick_core::Vec3;
 use quickbrick_render::{
     Camera, ConditionalLineVertex, EdgeVertex, GpuMesh, GroundConfig, GroundMode, InstancedRenderer, LineRenderer,
-    MeshVertex, RenderInstance, build_baseplate, build_ground_grid_vertices,
+    MeshVertex, RenderInstance, StudLodConfig, StudLodLevel, build_baseplate, build_ground_grid_vertices,
+    select_stud_lod,
 };
 use std::sync::Arc;
+
+/// Number of LOD mesh tiers stored consecutively per distinct part (`Full`, `Simplified`, `Omitted`).
+pub const STUD_LOD_TIERS: usize = 3;
+
+/// User-selectable Stud LOD mode in the View menu (issue #19).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StudLodMode {
+    /// Dynamically choose per-instance stud detail from projected screen-space pixel size.
+    #[default]
+    Auto,
+    /// Always render full `stud*.dat` geometry.
+    ForceFull,
+    /// Always render simplified 6-sided prism studs.
+    ForceSimplified,
+    /// Always omit male stud geometry.
+    ForceOmitted,
+}
 
 /// CPU-side scene snapshot sent to the wgpu viewport callback each frame.
 #[derive(Clone, Default)]
@@ -16,7 +34,9 @@ pub struct SceneData {
     pub version: u64,
     /// Bumped only when `mesh_vertices` changes; the viewport re-creates GPU meshes only then.
     pub mesh_version: u64,
+    /// Part meshes laid out as `[Full, Simplified, Omitted]` per distinct part (`STUD_LOD_TIERS` each).
     pub mesh_vertices: Arc<Vec<Vec<MeshVertex>>>,
+    /// Part instances whose `mesh_id` is the `Full` base index (`part_index * STUD_LOD_TIERS`).
     pub instances: Vec<RenderInstance>,
     pub edges: Vec<EdgeVertex>,
     pub conds: Arc<Vec<ConditionalLineVertex>>,
@@ -75,10 +95,15 @@ pub struct ViewportResources {
     uploaded: Option<(u64, GroundConfig)>,
     /// Scene mesh version the part meshes in `gpu_meshes` were uploaded for.
     meshes_version: Option<u64>,
-    /// One mesh per scene part, followed by the baseplate mesh when the baseplate is shown.
+    /// Three LOD meshes (`Full`, `Simplified`, `Omitted`) per scene part, followed by the
+    /// baseplate mesh when the baseplate is shown.
     gpu_meshes: Vec<GpuMesh>,
-    /// Scene instances, followed by the baseplate instance when the baseplate is shown.
+    /// Scene instances (with base `Full` mesh IDs), followed by the baseplate instance when shown.
     instances: Vec<RenderInstance>,
+    /// Number of scene part instances at the front of `instances` (excludes the baseplate).
+    scene_instance_count: usize,
+    /// Per-frame scratch buffer with per-instance LOD offsets applied.
+    lod_instances: Vec<RenderInstance>,
 }
 
 impl ViewportResources {
@@ -166,6 +191,8 @@ impl ViewportResources {
             meshes_version: None,
             gpu_meshes: Vec::new(),
             instances: Vec::new(),
+            scene_instance_count: 0,
+            lod_instances: Vec::new(),
         }
     }
 
@@ -263,6 +290,7 @@ impl ViewportResources {
         let (cx, cz) = scene.model_center_xz;
         self.instances.clear();
         self.instances.extend_from_slice(&scene.instances);
+        self.scene_instance_count = scene.instances.len();
         if ground.mode == GroundMode::Baseplate {
             let (mesh, instance) = build_baseplate(device, ground, cx, cz, self.gpu_meshes.len());
             self.gpu_meshes.push(mesh);
@@ -277,11 +305,53 @@ impl ViewportResources {
     }
 }
 
+/// Offset within a part's `[Full, Simplified, Omitted]` LOD triad.
+pub fn lod_tier_offset(level: StudLodLevel) -> usize {
+    match level {
+        StudLodLevel::Full => 0,
+        StudLodLevel::Simplified => 1,
+        StudLodLevel::Omitted => 2,
+    }
+}
+
+/// Populate `out` with `instances`, offsetting `mesh_id` for the first `scene_instance_count`
+/// part instances according to `mode` and projected stud size in `camera`.
+///
+/// Trailing non-part instances (such as the baseplate) keep their `mesh_id` unchanged.
+pub fn resolve_lod_instances(
+    instances: &[RenderInstance],
+    scene_instance_count: usize,
+    camera: &Camera,
+    viewport_height_px: f32,
+    mode: StudLodMode,
+    out: &mut Vec<RenderInstance>,
+) {
+    out.clear();
+    out.extend_from_slice(instances);
+    let config = StudLodConfig::default();
+    let count = scene_instance_count.min(out.len());
+    for inst in &mut out[..count] {
+        let level = match mode {
+            StudLodMode::Auto => select_stud_lod(
+                camera,
+                Vec3::from(inst.transform.translation),
+                viewport_height_px,
+                &config,
+            ),
+            StudLodMode::ForceFull => StudLodLevel::Full,
+            StudLodMode::ForceSimplified => StudLodLevel::Simplified,
+            StudLodMode::ForceOmitted => StudLodLevel::Omitted,
+        };
+        inst.mesh_id += lod_tier_offset(level);
+    }
+}
+
 /// `egui_wgpu::CallbackTrait` implementation rendering the 3D viewport into an MSAA target
 /// and blitting it into egui's central panel.
 pub struct ViewportCallback {
     pub camera: Camera,
     pub ground: GroundConfig,
+    pub stud_lod: StudLodMode,
     pub scene: Arc<SceneData>,
     pub width: u32,
     pub height: u32,
@@ -300,8 +370,18 @@ impl egui_wgpu::CallbackTrait for ViewportCallback {
             return Vec::new();
         };
 
-        res.ensure_targets(device, self.width, self.height);
+        let w = self.width.max(1);
+        let h = self.height.max(1);
+        res.ensure_targets(device, w, h);
         res.sync_scene(device, queue, &self.scene, &self.ground);
+        resolve_lod_instances(
+            &res.instances,
+            res.scene_instance_count,
+            &self.camera,
+            h as f32,
+            self.stud_lod,
+            &mut res.lod_instances,
+        );
 
         if let (Some(resolved_view), Some(msaa_view)) = (&res.resolved_view, &res.msaa_view) {
             res.instanced.render_scene(
@@ -309,8 +389,8 @@ impl egui_wgpu::CallbackTrait for ViewportCallback {
                 queue,
                 resolved_view,
                 Some(msaa_view),
-                self.width.max(1),
-                self.height.max(1),
+                w,
+                h,
                 wgpu::Color {
                     r: 0.11,
                     g: 0.13,
@@ -319,7 +399,7 @@ impl egui_wgpu::CallbackTrait for ViewportCallback {
                 },
                 &self.camera,
                 &res.gpu_meshes,
-                &res.instances,
+                &res.lod_instances,
                 Some(&res.lines),
             );
         }
@@ -342,5 +422,62 @@ impl egui_wgpu::CallbackTrait for ViewportCallback {
         render_pass.set_pipeline(&res.blit_pipeline);
         render_pass.set_bind_group(0, bg, &[]);
         render_pass.draw(0..3, 0..1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quickbrick_core::{Affine3A, ColorId};
+
+    fn dummy_instance(mesh_id: usize, pos: Vec3) -> RenderInstance {
+        RenderInstance {
+            mesh_id,
+            color_id: ColorId(4),
+            rgba: [1.0, 0.0, 0.0, 1.0],
+            transform: Affine3A::from_translation(pos),
+        }
+    }
+
+    #[test]
+    fn resolve_lod_selects_tiers_by_distance_and_leaves_baseplate_untouched() {
+        // Two parts (base mesh IDs 0 and 3) plus a trailing baseplate at mesh_id 6.
+        let instances = vec![
+            dummy_instance(0, Vec3::ZERO),
+            dummy_instance(STUD_LOD_TIERS, Vec3::ZERO),
+            dummy_instance(2 * STUD_LOD_TIERS, Vec3::ZERO),
+        ];
+        let mut cam = Camera {
+            target: Vec3::ZERO,
+            distance: 150.0,
+            ..Camera::default()
+        };
+        let mut out = Vec::new();
+
+        // Close up -> Full (+0)
+        resolve_lod_instances(&instances, 2, &cam, 800.0, StudLodMode::Auto, &mut out);
+        assert_eq!(out[0].mesh_id, 0);
+        assert_eq!(out[1].mesh_id, 3);
+        assert_eq!(out[2].mesh_id, 6, "baseplate must not be LOD-offset");
+
+        // Mid distance -> Simplified (+1)
+        cam.distance = 2_000.0;
+        resolve_lod_instances(&instances, 2, &cam, 800.0, StudLodMode::Auto, &mut out);
+        assert_eq!(out[0].mesh_id, 1);
+        assert_eq!(out[1].mesh_id, 4);
+        assert_eq!(out[2].mesh_id, 6);
+
+        // Far away -> Omitted (+2)
+        cam.distance = 8_000.0;
+        resolve_lod_instances(&instances, 2, &cam, 800.0, StudLodMode::Auto, &mut out);
+        assert_eq!(out[0].mesh_id, 2);
+        assert_eq!(out[1].mesh_id, 5);
+        assert_eq!(out[2].mesh_id, 6);
+
+        // Manual override ignores camera distance.
+        resolve_lod_instances(&instances, 2, &cam, 800.0, StudLodMode::ForceFull, &mut out);
+        assert_eq!(out[0].mesh_id, 0);
+        assert_eq!(out[1].mesh_id, 3);
+        assert_eq!(out[2].mesh_id, 6);
     }
 }

@@ -27,7 +27,8 @@ pub use download::{
 pub use error::{ParseError, ParseErrorKind};
 pub use flatten::{
     FlattenWarning, FlattenedEdge, FlattenedMesh, FlattenedOptionalLine, FlattenedTriangle, MemoryResolver,
-    PartResolver, SubfileVisit, flatten_document, flatten_part, line_color_for_placement,
+    PartResolver, StudDetail, SubfileVisit, flatten_document, flatten_part, flatten_part_with_lod,
+    line_color_for_placement,
 };
 pub use library::{
     LibraryError, LibrarySource, PartEntry, PartIndex, PartKind, SHADOW_ZIP_NAME, ShadowLibrary, locate_library,

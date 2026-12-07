@@ -26,8 +26,8 @@ use quickbrick_connect::{
 };
 use quickbrick_core::{Affine3A, ColorId, ColorTable, CommandStack, Model, PartId, Vec3};
 use quickbrick_ldraw::{
-    FlattenedMesh, PartIndex, PartResolver, flatten_part, line_color_for_placement, locate_library, open_model_bytes,
-    save_model_mpd,
+    FlattenedMesh, PartIndex, PartResolver, StudDetail, flatten_part_with_lod, line_color_for_placement,
+    locate_library, open_model_bytes, save_model_mpd,
 };
 use quickbrick_render::{
     Camera, CameraPreset, ConditionalLineVertex, EdgeVertex, GroundConfig, GroundMode, MeshVertex, RenderInstance,
@@ -39,7 +39,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use thumbnails::ThumbnailManager;
-use viewport::{SceneData, ViewportCallback, ViewportResources};
+use viewport::{STUD_LOD_TIERS, SceneData, StudLodMode, ViewportCallback, ViewportResources};
 use watcher::FileWatcher;
 
 /// Whether loading a model reframes the camera.
@@ -51,26 +51,39 @@ enum CameraFit {
     KeepView,
 }
 
-/// Flattened part meshes by lower-case part name, kept across scene rebuilds so each part is
-/// flattened once per session rather than once per placement on every load or reload.
+/// Flattened part meshes by `(lower-case part name, StudDetail)`, kept across scene rebuilds so
+/// each part/LOD tier is flattened once per session rather than once per placement on every load.
 #[derive(Default)]
 struct PartMeshCache {
     /// `None` records a part that could not be flattened, so it is not retried.
-    meshes: HashMap<String, Option<Arc<FlattenedMesh>>>,
+    meshes: HashMap<(String, StudDetail), Option<Arc<FlattenedMesh>>>,
     /// Number of times a part was actually flattened.
     flatten_count: usize,
 }
 
 impl PartMeshCache {
-    /// The flattened mesh for `key`, flattening it through `resolver` on first use.
+    /// The full-detail flattened mesh for `key`, flattening it through `resolver` on first use.
     fn get<R: PartResolver>(&mut self, key: &str, resolver: Option<&R>) -> Option<Arc<FlattenedMesh>> {
-        if let Some(mesh) = self.meshes.get(key) {
+        self.get_lod(key, StudDetail::Full, resolver)
+    }
+
+    /// The flattened mesh for `key` at `detail`, flattening it through `resolver` on first use.
+    fn get_lod<R: PartResolver>(
+        &mut self,
+        key: &str,
+        detail: StudDetail,
+        resolver: Option<&R>,
+    ) -> Option<Arc<FlattenedMesh>> {
+        let cache_key = (key.to_owned(), detail);
+        if let Some(mesh) = self.meshes.get(&cache_key) {
             return mesh.clone();
         }
         let resolver = resolver?;
         self.flatten_count += 1;
-        let mesh = flatten_part(key, ColorId::MAIN, resolver).ok().map(Arc::new);
-        self.meshes.insert(key.to_owned(), mesh.clone());
+        let mesh = flatten_part_with_lod(key, ColorId::MAIN, resolver, detail)
+            .ok()
+            .map(Arc::new);
+        self.meshes.insert(cache_key, mesh.clone());
         mesh
     }
 }
@@ -102,6 +115,7 @@ struct QuickBrickApp {
     colors: ColorTable,
     camera: Camera,
     ground: GroundConfig,
+    stud_lod: StudLodMode,
     scene: Arc<SceneData>,
     scene_version: u64,
     /// Version of `scene.mesh_vertices`; bumped only when the set of distinct parts changes.
@@ -165,6 +179,7 @@ impl QuickBrickApp {
             colors,
             camera: Camera::default(),
             ground: GroundConfig::default(),
+            stud_lod: StudLodMode::Auto,
             scene: Arc::new(SceneData::default()),
             scene_version: 0,
             mesh_version: 0,
@@ -223,8 +238,9 @@ impl QuickBrickApp {
     fn rebuild_scene(&mut self) -> Option<(Vec3, Vec3)> {
         self.scene_version = self.scene_version.wrapping_add(1);
 
-        // Distinct part keys in mesh-id order; the ghost's part (if any) is appended so moving
-        // the ghost never needs a new mesh.
+        // Distinct part keys in mesh-id order; each part occupies `STUD_LOD_TIERS` consecutive
+        // mesh slots (`Full`, `Simplified`, `Omitted`). The ghost's part (if any) is appended so
+        // moving the ghost never needs a new mesh.
         let mut part_to_mesh: HashMap<String, usize> = HashMap::new();
         let mut mesh_keys: Vec<String> = Vec::new();
         let ghost_key = self.ghost.as_ref().map(|g| g.part_id.to_ascii_lowercase());
@@ -236,7 +252,7 @@ impl QuickBrickApp {
             .chain(ghost_key)
         {
             if !part_to_mesh.contains_key(&key) {
-                part_to_mesh.insert(key.clone(), mesh_keys.len());
+                part_to_mesh.insert(key.clone(), mesh_keys.len() * STUD_LOD_TIERS);
                 mesh_keys.push(key);
             }
         }
@@ -245,23 +261,26 @@ impl QuickBrickApp {
             Arc::clone(&self.scene.mesh_vertices)
         } else {
             self.mesh_version = self.mesh_version.wrapping_add(1);
-            let verts: Vec<Vec<MeshVertex>> = mesh_keys
-                .iter()
-                .map(|key| match self.part_meshes.get(key, self.library.as_ref()) {
-                    Some(mesh) => mesh
-                        .triangles
-                        .iter()
-                        .flat_map(|t| {
-                            let n = t.normal.to_array();
-                            t.vertices.map(|v| MeshVertex {
-                                position: v.to_array(),
-                                normal: n,
+            let mut verts: Vec<Vec<MeshVertex>> = Vec::with_capacity(mesh_keys.len() * STUD_LOD_TIERS);
+            for key in &mesh_keys {
+                for detail in [StudDetail::Full, StudDetail::Simplified, StudDetail::Omitted] {
+                    let tier_verts = match self.part_meshes.get_lod(key, detail, self.library.as_ref()) {
+                        Some(mesh) => mesh
+                            .triangles
+                            .iter()
+                            .flat_map(|t| {
+                                let n = t.normal.to_array();
+                                t.vertices.map(|v| MeshVertex {
+                                    position: v.to_array(),
+                                    normal: n,
+                                })
                             })
-                        })
-                        .collect(),
-                    None => Vec::new(),
-                })
-                .collect();
+                            .collect(),
+                        None => Vec::new(),
+                    };
+                    verts.push(tier_verts);
+                }
+            }
             self.scene_mesh_keys = mesh_keys;
             Arc::new(verts)
         };
@@ -803,6 +822,12 @@ impl eframe::App for QuickBrickApp {
                     ui.radio_value(&mut self.ground.mode, GroundMode::Grid, "Stud Grid");
                     ui.radio_value(&mut self.ground.mode, GroundMode::Baseplate, "Baseplate");
                     ui.radio_value(&mut self.ground.mode, GroundMode::Hidden, "Hidden");
+                    ui.separator();
+                    ui.label("Stud LOD:");
+                    ui.radio_value(&mut self.stud_lod, StudLodMode::Auto, "Auto");
+                    ui.radio_value(&mut self.stud_lod, StudLodMode::ForceFull, "Full");
+                    ui.radio_value(&mut self.stud_lod, StudLodMode::ForceSimplified, "Simplified");
+                    ui.radio_value(&mut self.stud_lod, StudLodMode::ForceOmitted, "Omitted");
                 });
                 ui.separator();
                 ui.label(&self.status_message);
@@ -1146,6 +1171,7 @@ impl eframe::App for QuickBrickApp {
                 ViewportCallback {
                     camera: self.camera,
                     ground: self.ground,
+                    stud_lod: self.stud_lod,
                     scene: Arc::clone(&self.scene),
                     width,
                     height,

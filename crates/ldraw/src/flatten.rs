@@ -8,6 +8,18 @@ use std::collections::HashMap;
 
 const MAX_FLATTEN_DEPTH: usize = 64;
 
+/// Level of detail used when expanding male `stud*.dat` primitives during flattening (issue #19).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum StudDetail {
+    /// Expand official `stud*.dat` primitives in full.
+    #[default]
+    Full,
+    /// Replace male `stud*.dat` primitives with a low-poly 6-sided prism (16 triangles, no edges).
+    Simplified,
+    /// Omit male `stud*.dat` geometry completely (0 triangles, 0 edges).
+    Omitted,
+}
+
 /// A flattened triangle in part-local LDU coordinates with consistent CCW front-facing winding.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FlattenedTriangle {
@@ -142,10 +154,20 @@ pub fn flatten_part<R: PartResolver>(
     root_color: ColorId,
     resolver: &R,
 ) -> Result<FlattenedMesh, LibraryError> {
+    flatten_part_with_lod(name, root_color, resolver, StudDetail::Full)
+}
+
+/// Flatten a named part from `resolver` at the requested [`StudDetail`] level.
+pub fn flatten_part_with_lod<R: PartResolver>(
+    name: &str,
+    root_color: ColorId,
+    resolver: &R,
+    stud_detail: StudDetail,
+) -> Result<FlattenedMesh, LibraryError> {
     let Some(doc) = resolver.load_part(name)? else {
         return Err(LibraryError::NotFound(name.to_owned()));
     };
-    flatten_root(&doc, Some(name), root_color, resolver)
+    flatten_root(&doc, Some(name), root_color, resolver, stud_detail)
 }
 
 /// Flatten a parsed [`Document`] (resolving external references through `resolver`).
@@ -154,7 +176,7 @@ pub fn flatten_document<R: PartResolver>(
     root_color: ColorId,
     resolver: &R,
 ) -> Result<FlattenedMesh, LibraryError> {
-    flatten_root(doc, None, root_color, resolver)
+    flatten_root(doc, None, root_color, resolver, StudDetail::Full)
 }
 
 fn flatten_root<R: PartResolver>(
@@ -162,6 +184,7 @@ fn flatten_root<R: PartResolver>(
     root_name: Option<&str>,
     root_color: ColorId,
     resolver: &R,
+    stud_detail: StudDetail,
 ) -> Result<FlattenedMesh, LibraryError> {
     let mut mesh = FlattenedMesh::default();
     let Some(main) = doc.main_file() else {
@@ -184,6 +207,7 @@ fn flatten_root<R: PartResolver>(
         root_color,
         false,
         true,
+        stud_detail,
         &mut stack,
         resolver,
         &mut mesh,
@@ -254,6 +278,7 @@ fn flatten_file<R: PartResolver>(
     parent_color: ColorId,
     invert_all: bool,
     parent_culled: bool,
+    stud_detail: StudDetail,
     stack: &mut Vec<String>,
     resolver: &R,
     out: &mut FlattenedMesh,
@@ -286,6 +311,12 @@ fn flatten_file<R: PartResolver>(
                 });
 
                 let key = normalise_part_name(&sub.file);
+                if stud_detail != StudDetail::Full && is_male_stud_primitive(&key) {
+                    if stud_detail == StudDetail::Simplified {
+                        emit_simplified_stud(out, child_color, composed, child_invert, child_culled);
+                    }
+                    continue;
+                }
                 if stack.contains(&key) {
                     let mut chain = stack.clone();
                     chain.push(key);
@@ -310,6 +341,7 @@ fn flatten_file<R: PartResolver>(
                         child_color,
                         child_invert,
                         child_culled,
+                        stud_detail,
                         stack,
                         resolver,
                         out,
@@ -326,6 +358,7 @@ fn flatten_file<R: PartResolver>(
                             child_color,
                             child_invert,
                             child_culled,
+                            stud_detail,
                             stack,
                             resolver,
                             out,
@@ -435,4 +468,98 @@ fn emit_triangle(out: &mut FlattenedMesh, color: ColorId, p0: Vec3, p1: Vec3, p2
         normal,
         bfc_culled,
     });
+}
+
+/// Returns `true` if `norm_key` refers to a male LDraw stud primitive (`stud.dat`, `stud2.dat`,
+/// etc.), excluding underside posts/tubes (`stud3*.dat`, `stud4*.dat`).
+fn is_male_stud_primitive(norm_key: &str) -> bool {
+    let base = norm_key.rsplit('/').next().unwrap_or(norm_key);
+    let Some(stem) = base.strip_suffix(".dat") else {
+        return false;
+    };
+    if stem == "stud" {
+        return true;
+    }
+    let Some(rest) = stem.strip_prefix("stud") else {
+        return false;
+    };
+    if rest.starts_with('3') || rest.starts_with('4') {
+        return false;
+    }
+    rest.starts_with(|c: char| c.is_ascii_digit())
+}
+
+/// Emit a 6-sided low-poly stud prism (radius 6 LDU, height 4 LDU along `-Y`) for `StudDetail::Simplified`.
+fn emit_simplified_stud(out: &mut FlattenedMesh, color: ColorId, transform: Affine3A, invert: bool, bfc_culled: bool) {
+    const SIDES: usize = 6;
+    const RADIUS: f32 = 6.0;
+    const TOP_Y: f32 = -4.0;
+
+    let mut top = [Vec3::ZERO; SIDES];
+    let mut bot = [Vec3::ZERO; SIDES];
+    for i in 0..SIDES {
+        let a = (i as f32 / SIDES as f32) * std::f32::consts::TAU;
+        let x = RADIUS * a.cos();
+        let z = RADIUS * a.sin();
+        top[i] = transform.transform_point3(Vec3::new(x, TOP_Y, z));
+        bot[i] = transform.transform_point3(Vec3::new(x, 0.0, z));
+    }
+
+    // 6 side quads (12 triangles)
+    for i in 0..SIDES {
+        let next = (i + 1) % SIDES;
+        emit_triangle(out, color, bot[i], bot[next], top[next], invert, bfc_culled);
+        emit_triangle(out, color, bot[i], top[next], top[i], invert, bfc_culled);
+    }
+
+    // Top cap fan (4 triangles)
+    for i in 1..(SIDES - 1) {
+        emit_triangle(out, color, top[0], top[i + 1], top[i], invert, bfc_culled);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::parse_str;
+
+    #[test]
+    fn stud_lod_reduces_geometry_while_preserving_subfile_refs() {
+        let mut resolver = MemoryResolver::new();
+        // Synthetic high-poly stud (30 triangles + 10 edges)
+        let mut stud_src = String::from("0 Stud\n0 BFC CERTIFY CCW\n");
+        for i in 0..30 {
+            let x = i as f32 * 0.1;
+            stud_src.push_str(&format!("3 16 {x} 0 0 6 -4 0 0 -4 6\n"));
+        }
+        for i in 0..10 {
+            let x = i as f32 * 0.1;
+            stud_src.push_str(&format!("2 24 {x} 0 0 6 -4 0\n"));
+        }
+        resolver.insert("stud.dat", parse_str(&stud_src, Some("stud.dat")).unwrap());
+
+        let brick_src = "\
+0 Brick
+0 BFC CERTIFY CCW
+4 16 -20 24 -20 20 24 -20 20 24 20 -20 24 20
+1 16 -10 0 -10 1 0 0 0 1 0 0 0 1 stud.dat
+1 16  10 0  10 1 0 0 0 1 0 0 0 1 stud.dat
+";
+        resolver.insert("brick.dat", parse_str(brick_src, Some("brick.dat")).unwrap());
+
+        let full = flatten_part_with_lod("brick.dat", ColorId(4), &resolver, StudDetail::Full).unwrap();
+        let simp = flatten_part_with_lod("brick.dat", ColorId(4), &resolver, StudDetail::Simplified).unwrap();
+        let omit = flatten_part_with_lod("brick.dat", ColorId(4), &resolver, StudDetail::Omitted).unwrap();
+
+        assert_eq!(full.triangles.len(), 2 + 60);
+        assert_eq!(full.edges.len(), 20);
+        assert_eq!(simp.triangles.len(), 2 + 32); // 16 tris per simplified stud
+        assert_eq!(simp.edges.len(), 0);
+        assert_eq!(omit.triangles.len(), 2);
+        assert_eq!(omit.edges.len(), 0);
+        // Subfile refs (used by connectivity inference) are preserved at all LOD levels.
+        assert_eq!(full.subfile_refs.len(), 2);
+        assert_eq!(simp.subfile_refs.len(), 2);
+        assert_eq!(omit.subfile_refs.len(), 2);
+    }
 }
