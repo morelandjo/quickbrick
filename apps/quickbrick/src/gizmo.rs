@@ -332,16 +332,11 @@ fn pick_rotate_ring(ray: &Ray, center: Vec3, handle_len: f32) -> Option<GizmoAxi
     // (ray_t, dist_to_ring, is_handle, axis)
     let mut best: Option<(f32, f32, bool, GizmoAxis)> = None;
     let mut consider = |t: f32, dist: f32, is_handle: bool, axis: GizmoAxis| {
-        let wins = match best {
-            None => true,
-            Some((bt, bdist, b_handle, _)) => {
-                if (t - bt).abs() <= tol && is_handle != b_handle {
-                    is_handle
-                } else {
-                    rotate_candidate_wins((t, dist), Some((bt, bdist)), tol)
-                }
-            }
-        };
+        let wins = rotate_candidate_wins(
+            (t, dist, is_handle),
+            best.map(|(bt, bdist, b_handle, _)| (bt, bdist, b_handle)),
+            tol,
+        );
         if wins {
             best = Some((t, dist, is_handle, axis));
         }
@@ -378,15 +373,21 @@ fn pick_rotate_ring(ray: &Ray, center: Vec3, handle_len: f32) -> Option<GizmoAxi
     best.map(|(_, _, _, a)| a)
 }
 
-/// Rotate-pick tie-break: whether candidate `(ray_t, dist)` beats the current `best`. A hit
-/// nearer along the ray wins, unless both are within `tol` in depth, in which case the smaller
-/// perpendicular distance wins.
-fn rotate_candidate_wins(candidate: (f32, f32), best: Option<(f32, f32)>, tol: f32) -> bool {
-    let (t, dist) = candidate;
+/// Rotate-pick tie-break: whether candidate `(ray_t, dist, is_handle)` beats the current `best`.
+/// Within `tol` in depth, a grab handle beats a ring hit; between two of the same kind the smaller
+/// perpendicular distance wins. Otherwise a hit nearer along the ray wins.
+fn rotate_candidate_wins(candidate: (f32, f32, bool), best: Option<(f32, f32, bool)>, tol: f32) -> bool {
+    let (t, dist, is_handle) = candidate;
     match best {
         None => true,
-        Some((bt, bdist)) if (t - bt).abs() <= tol => dist < bdist,
-        Some((bt, _)) => t < bt,
+        Some((bt, bdist, b_handle)) if (t - bt).abs() <= tol => {
+            if is_handle != b_handle {
+                is_handle
+            } else {
+                dist < bdist
+            }
+        }
+        Some((bt, _, _)) => t < bt,
     }
 }
 
@@ -901,13 +902,41 @@ mod tests {
                 Some(axis),
                 "{axis:?} handle"
             );
-            // The same construction on the opposite side of the ring, where there is no handle,
-            // must not pick `axis`: the handle, not the ring, made the pick above.
-            let opposite = oblique_ray_past(-hpos, axis, -radial, -tangent, 5.0);
-            assert_ne!(
-                pick_gizmo_axis(GizmoMode::Rotate, &opposite, Vec3::ZERO, handle_len),
-                Some(axis),
+            // The same construction at the ring's 135 degree point, where there is no handle:
+            // the ray must pick nothing, so the handle, not the ring, made the pick above. The
+            // exact mirror of the handle is unusable for X and Z: it lies on the Y (equator) ring,
+            // which would legitimately be picked. 135 degrees in the ring basis is 45 degrees off
+            // every ring intersection (the axis points) and off every handle, so no other ring or
+            // handle is near either.
+            let (u, v) = ring_basis(axis);
+            let (sin, cos) = (3.0 * FRAC_PI_4).sin_cos();
+            let far_radial = u * cos + v * sin;
+            let far_tangent = -u * sin + v * cos;
+            let far = oblique_ray_past(far_radial * radius, axis, far_radial, far_tangent, 5.0);
+            assert_eq!(
+                pick_gizmo_axis(GizmoMode::Rotate, &far, Vec3::ZERO, handle_len),
+                None,
                 "{axis:?} no handle"
+            );
+        }
+    }
+
+    #[test]
+    fn rotate_y_ring_near_a_x_or_z_handle_picks_that_handle() {
+        // Intended by design: the X and Z handles sit on the equator, which is also the Y ring.
+        // A face-on click on the Y ring within the handle radius at +X picks the Z handle (and at
+        // +Z the X handle) rather than the Y ring.
+        let handle_len = 60.0;
+        let radius = ring_radius(handle_len);
+        // Slightly oblique from above so the handle's segment is not parallel to the ray.
+        let dir = (Vec3::NEG_Y + Vec3::new(0.3, 0.0, 0.3)).normalize();
+        for (point, expected) in [(Vec3::X * radius, GizmoAxis::Z), (Vec3::Z * radius, GizmoAxis::X)] {
+            let (hpos, _, _) = rotate_handle_pos(expected, Vec3::ZERO, radius);
+            assert!((hpos - point).length() < 1e-3);
+            let ray = Ray::new(point - dir * 400.0, dir);
+            assert_eq!(
+                pick_gizmo_axis(GizmoMode::Rotate, &ray, Vec3::ZERO, handle_len),
+                Some(expected)
             );
         }
     }
@@ -932,16 +961,78 @@ mod tests {
     fn rotate_pick_tie_break_prefers_nearer_then_closer_to_ring() {
         let tol = 9.6;
         // First candidate always wins.
-        assert!(rotate_candidate_wins((100.0, 5.0), None, tol));
+        assert!(rotate_candidate_wins((100.0, 5.0, false), None, tol));
         // Clearly nearer along the ray wins even when farther from its ring.
-        assert!(rotate_candidate_wins((80.0, 8.0), Some((100.0, 1.0)), tol));
-        assert!(!rotate_candidate_wins((120.0, 1.0), Some((100.0, 8.0)), tol));
+        assert!(rotate_candidate_wins(
+            (80.0, 8.0, false),
+            Some((100.0, 1.0, false)),
+            tol
+        ));
+        assert!(!rotate_candidate_wins(
+            (120.0, 1.0, false),
+            Some((100.0, 8.0, false)),
+            tol
+        ));
         // Within `tol` in depth: the smaller perpendicular distance wins, either way round.
-        assert!(rotate_candidate_wins((105.0, 2.0), Some((100.0, 6.0)), tol));
-        assert!(!rotate_candidate_wins((95.0, 6.0), Some((100.0, 2.0)), tol));
+        assert!(rotate_candidate_wins(
+            (105.0, 2.0, false),
+            Some((100.0, 6.0, false)),
+            tol
+        ));
+        assert!(!rotate_candidate_wins(
+            (95.0, 6.0, false),
+            Some((100.0, 2.0, false)),
+            tol
+        ));
         // Depth difference exactly at `tol` still counts as a tie.
-        assert!(rotate_candidate_wins((100.0 + tol, 2.0), Some((100.0, 6.0)), tol));
+        assert!(rotate_candidate_wins(
+            (100.0 + tol, 2.0, false),
+            Some((100.0, 6.0, false)),
+            tol
+        ));
         // Equal distance at the same depth keeps the existing best.
-        assert!(!rotate_candidate_wins((100.0, 3.0), Some((100.0, 3.0)), tol));
+        assert!(!rotate_candidate_wins(
+            (100.0, 3.0, false),
+            Some((100.0, 3.0, false)),
+            tol
+        ));
+    }
+
+    #[test]
+    fn rotate_pick_tie_break_handle_beats_ring_within_tol() {
+        let tol = 9.6;
+        // A handle beats a ring within `tol` in depth even when farther from its own centreline
+        // and slightly deeper along the ray.
+        assert!(rotate_candidate_wins(
+            (105.0, 6.0, true),
+            Some((100.0, 1.0, false)),
+            tol
+        ));
+        // Exactly at `tol` is still a tie.
+        assert!(rotate_candidate_wins(
+            (100.0 + tol, 6.0, true),
+            Some((100.0, 1.0, false)),
+            tol
+        ));
+        // A ring never displaces a handle within `tol`, even when closer to its centreline.
+        assert!(!rotate_candidate_wins(
+            (95.0, 0.0, false),
+            Some((100.0, 6.0, true)),
+            tol
+        ));
+        // Outside `tol` a nearer ring beats a handle ...
+        assert!(rotate_candidate_wins((80.0, 8.0, false), Some((100.0, 1.0, true)), tol));
+        // ... and a nearer handle beats a ring.
+        assert!(rotate_candidate_wins((80.0, 8.0, true), Some((100.0, 1.0, false)), tol));
+        // A farther handle outside `tol` loses to the nearer ring.
+        assert!(!rotate_candidate_wins(
+            (120.0, 1.0, true),
+            Some((100.0, 8.0, false)),
+            tol
+        ));
+        // Handle vs handle falls back to depth, then perpendicular distance.
+        assert!(rotate_candidate_wins((80.0, 5.0, true), Some((100.0, 1.0, true)), tol));
+        assert!(rotate_candidate_wins((105.0, 2.0, true), Some((100.0, 6.0, true)), tol));
+        assert!(!rotate_candidate_wins((95.0, 6.0, true), Some((100.0, 2.0, true)), tol));
     }
 }
