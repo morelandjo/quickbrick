@@ -70,6 +70,16 @@ impl PartMeshCache {
     }
 }
 
+/// A part's inferred connectivity and collision body bounds (local space).
+type PartGeometry = (Arc<PartConnectivity>, (Vec3, Vec3));
+
+/// World-space connectors and collision boxes of every placement in the model, rebuilt only
+/// when the model changes (not on every ghost mouse move).
+struct PlacementWorld {
+    connectors: Vec<WorldConnector>,
+    collision: CollisionWorld,
+}
+
 struct QuickBrickApp {
     model: Model,
     command_stack: CommandStack,
@@ -87,6 +97,18 @@ struct QuickBrickApp {
     ground: GroundConfig,
     scene: Arc<SceneData>,
     scene_version: u64,
+    /// Version of `scene.mesh_vertices`; bumped only when the set of distinct parts changes.
+    mesh_version: u64,
+    /// Part keys in mesh-id order that `scene.mesh_vertices` was built for.
+    scene_mesh_keys: Vec<String>,
+    /// Part key -> mesh id for the current scene (includes the ghost's part).
+    scene_part_to_mesh: HashMap<String, usize>,
+    /// Number of model (non-ghost) instances and edge vertices at the start of the scene.
+    scene_base_counts: (usize, usize),
+    /// Connectivity and body bounds by lower-case part name, inferred once per session.
+    part_geometry: HashMap<String, PartGeometry>,
+    /// Cached world connectors and collision world; `None` after a model change.
+    placement_world: Option<Arc<PlacementWorld>>,
     watcher: Option<FileWatcher>,
     open_path_input: String,
     status_message: String,
@@ -136,6 +158,12 @@ impl QuickBrickApp {
             ground: GroundConfig::default(),
             scene: Arc::new(SceneData::default()),
             scene_version: 0,
+            mesh_version: 0,
+            scene_mesh_keys: Vec::new(),
+            scene_part_to_mesh: HashMap::new(),
+            scene_base_counts: (0, 0),
+            part_geometry: HashMap::new(),
+            placement_world: None,
             watcher: None,
             open_path_input: String::new(),
             status_message: "Ready (pick a part from the palette or open an .mpd/.ldr file)".to_owned(),
@@ -164,6 +192,7 @@ impl QuickBrickApp {
                 self.command_stack.clear();
                 self.selection.clear();
                 self.ghost = None;
+                self.mark_model_changed();
                 let bounds = self.rebuild_scene();
                 self.ground.follow_model_bounds(bounds);
                 if fit == CameraFit::FitToModel
@@ -179,24 +208,37 @@ impl QuickBrickApp {
         }
     }
 
+    /// Rebuild the model part of the scene (instances, edges, selection highlight) and re-apply
+    /// the ghost overlay. Part meshes are only rebuilt (and re-uploaded to the GPU) when the set
+    /// of distinct parts changes, so selection clicks and paints keep the existing GPU meshes.
     fn rebuild_scene(&mut self) -> Option<(Vec3, Vec3)> {
         self.scene_version = self.scene_version.wrapping_add(1);
+
+        // Distinct part keys in mesh-id order; the ghost's part (if any) is appended so moving
+        // the ghost never needs a new mesh.
         let mut part_to_mesh: HashMap<String, usize> = HashMap::new();
-        let mut mesh_vertices: Vec<Vec<MeshVertex>> = Vec::new();
-        let mut instances: Vec<RenderInstance> = Vec::with_capacity(self.model.len());
-        let mut edges: Vec<EdgeVertex> = Vec::new();
-        let mut conds: Vec<ConditionalLineVertex> = Vec::new();
-        let mut model_bounds: Option<(Vec3, Vec3)> = None;
+        let mut mesh_keys: Vec<String> = Vec::new();
+        let ghost_key = self.ghost.as_ref().map(|g| g.part_id.to_ascii_lowercase());
+        for key in self
+            .model
+            .placements()
+            .iter()
+            .map(|p| p.part.as_str().to_ascii_lowercase())
+            .chain(ghost_key)
+        {
+            if !part_to_mesh.contains_key(&key) {
+                part_to_mesh.insert(key.clone(), mesh_keys.len());
+                mesh_keys.push(key);
+            }
+        }
 
-        for placement in self.model.placements() {
-            let key = placement.part.as_str().to_ascii_lowercase();
-            let flattened = self.part_meshes.get(&key, self.library.as_ref());
-
-            let mesh_id = if let Some(&id) = part_to_mesh.get(&key) {
-                id
-            } else {
-                let id = mesh_vertices.len();
-                let verts: Vec<MeshVertex> = match &flattened {
+        let mesh_vertices = if mesh_keys == self.scene_mesh_keys {
+            Arc::clone(&self.scene.mesh_vertices)
+        } else {
+            self.mesh_version = self.mesh_version.wrapping_add(1);
+            let verts: Vec<Vec<MeshVertex>> = mesh_keys
+                .iter()
+                .map(|key| match self.part_meshes.get(key, self.library.as_ref()) {
                     Some(mesh) => mesh
                         .triangles
                         .iter()
@@ -209,11 +251,21 @@ impl QuickBrickApp {
                         })
                         .collect(),
                     None => Vec::new(),
-                };
-                mesh_vertices.push(verts);
-                part_to_mesh.insert(key.clone(), id);
-                id
-            };
+                })
+                .collect();
+            self.scene_mesh_keys = mesh_keys;
+            Arc::new(verts)
+        };
+
+        let mut instances: Vec<RenderInstance> = Vec::with_capacity(self.model.len() + 1);
+        let mut edges: Vec<EdgeVertex> = Vec::new();
+        let mut conds: Vec<ConditionalLineVertex> = Vec::new();
+        let mut model_bounds: Option<(Vec3, Vec3)> = None;
+
+        for placement in self.model.placements() {
+            let key = placement.part.as_str().to_ascii_lowercase();
+            let flattened = self.part_meshes.get(&key, self.library.as_ref());
+            let mesh_id = part_to_mesh.get(&key).copied().unwrap_or(0);
 
             let rgba = resolve_rgba(&self.colors, placement.color);
             instances.push(RenderInstance {
@@ -284,82 +336,112 @@ impl QuickBrickApp {
             edges.extend(build_obb_highlight_edges(&obb, highlight_color));
         }
 
-        // Translucent ghost preview when placing a part (#25).
-        if let Some(ghost) = self.ghost.clone() {
-            let key = ghost.part_id.to_ascii_lowercase();
-            let flattened = self.part_meshes.get(&key, self.library.as_ref());
-            let mesh_id = if let Some(&id) = part_to_mesh.get(&key) {
-                id
-            } else {
-                let id = mesh_vertices.len();
-                let verts: Vec<MeshVertex> = match &flattened {
-                    Some(mesh) => mesh
-                        .triangles
-                        .iter()
-                        .flat_map(|t| {
-                            let n = t.normal.to_array();
-                            t.vertices.map(|v| MeshVertex {
-                                position: v.to_array(),
-                                normal: n,
-                            })
-                        })
-                        .collect(),
-                    None => Vec::new(),
-                };
-                mesh_vertices.push(verts);
-                part_to_mesh.insert(key, id);
-                id
-            };
-
-            let mut ghost_rgba = if ghost.colliding {
-                [0.95, 0.15, 0.15, 0.60]
-            } else {
-                let mut c = resolve_rgba(&self.colors, self.color_picker.active_color);
-                c[3] = 0.55;
-                c
-            };
-            ghost_rgba[3] = ghost_rgba[3].min(0.65);
-
-            instances.push(RenderInstance {
-                mesh_id,
-                color_id: self.color_picker.active_color,
-                rgba: ghost_rgba,
-                transform: ghost.transform,
-            });
-
-            let (bmin, bmax) = flattened
-                .as_ref()
-                .and_then(|m| m.bounds)
-                .unwrap_or((Vec3::new(-40.0, 0.0, -20.0), Vec3::new(40.0, 24.0, 20.0)));
-            let obb = Obb::from_local_bounds(bmin, bmax, ghost.transform, 0.0);
-            let outline = if ghost.colliding {
-                [1.0, 0.2, 0.2, 1.0]
-            } else {
-                [0.2, 1.0, 0.45, 1.0]
-            };
-            edges.extend(build_obb_highlight_edges(&obb, outline));
-        }
-
         let center_xz = match model_bounds {
             Some((min, max)) => ((min.x + max.x) * 0.5, (min.z + max.z) * 0.5),
             None => (0.0, 0.0),
         };
 
-        self.scene = Arc::new(SceneData {
+        self.scene_base_counts = (instances.len(), edges.len());
+        self.scene_part_to_mesh = part_to_mesh;
+        let mut scene = SceneData {
             version: self.scene_version,
+            mesh_version: self.mesh_version,
             mesh_vertices,
             instances,
             edges,
-            conds,
+            conds: Arc::new(conds),
             model_center_xz: center_xz,
-        });
+        };
+        self.push_ghost_overlay(&mut scene);
+        self.scene = Arc::new(scene);
 
         model_bounds
     }
 
-    fn connectivity_and_body_bounds(&mut self, part: &str) -> (PartConnectivity, (Vec3, Vec3)) {
+    /// Re-apply the ghost overlay after the ghost moved, rotated or was cancelled, without
+    /// rebuilding the model scene or changing the mesh version (so no GPU mesh is re-created).
+    fn refresh_ghost(&mut self) {
+        let needs_mesh = self
+            .ghost
+            .as_ref()
+            .is_some_and(|g| !self.scene_part_to_mesh.contains_key(&g.part_id.to_ascii_lowercase()));
+        if needs_mesh {
+            self.rebuild_scene();
+            return;
+        }
+        self.scene_version = self.scene_version.wrapping_add(1);
+        let (n_instances, n_edges) = self.scene_base_counts;
+        let mut scene = SceneData {
+            version: self.scene_version,
+            mesh_version: self.scene.mesh_version,
+            mesh_vertices: Arc::clone(&self.scene.mesh_vertices),
+            instances: self.scene.instances[..n_instances.min(self.scene.instances.len())].to_vec(),
+            edges: self.scene.edges[..n_edges.min(self.scene.edges.len())].to_vec(),
+            conds: Arc::clone(&self.scene.conds),
+            model_center_xz: self.scene.model_center_xz,
+        };
+        self.push_ghost_overlay(&mut scene);
+        self.scene = Arc::new(scene);
+    }
+
+    /// Append the translucent ghost preview instance and its outline to `scene` (#25).
+    fn push_ghost_overlay(&mut self, scene: &mut SceneData) {
+        let Some(ghost) = self.ghost.clone() else {
+            return;
+        };
+        let key = ghost.part_id.to_ascii_lowercase();
+        let Some(&mesh_id) = self.scene_part_to_mesh.get(&key) else {
+            return;
+        };
+        let flattened = self.part_meshes.get(&key, self.library.as_ref());
+
+        let mut ghost_rgba = if ghost.colliding {
+            [0.95, 0.15, 0.15, 0.60]
+        } else {
+            let mut c = resolve_rgba(&self.colors, self.color_picker.active_color);
+            c[3] = 0.55;
+            c
+        };
+        ghost_rgba[3] = ghost_rgba[3].min(0.65);
+
+        scene.instances.push(RenderInstance {
+            mesh_id,
+            color_id: self.color_picker.active_color,
+            rgba: ghost_rgba,
+            transform: ghost.transform,
+        });
+
+        let (bmin, bmax) = flattened
+            .as_ref()
+            .and_then(|m| m.bounds)
+            .unwrap_or((Vec3::new(-40.0, 0.0, -20.0), Vec3::new(40.0, 24.0, 20.0)));
+        let obb = Obb::from_local_bounds(bmin, bmax, ghost.transform, 0.0);
+        let outline = if ghost.colliding {
+            [1.0, 0.2, 0.2, 1.0]
+        } else {
+            [0.2, 1.0, 0.45, 1.0]
+        };
+        scene.edges.extend(build_obb_highlight_edges(&obb, outline));
+    }
+
+    /// Forget everything derived from the model's geometry; call after any model mutation.
+    fn mark_model_changed(&mut self) {
+        self.placement_world = None;
+    }
+
+    /// Connectivity and collision body bounds of `part`, inferred once per part per session.
+    fn connectivity_and_body_bounds(&mut self, part: &str) -> PartGeometry {
         let key = part.to_ascii_lowercase();
-        if let Some(mesh) = self.part_meshes.get(&key, self.library.as_ref()) {
+        if let Some(geom) = self.part_geometry.get(&key) {
+            return geom.clone();
+        }
+        let geom = self.infer_part_geometry(&key);
+        self.part_geometry.insert(key, geom.clone());
+        geom
+    }
+
+    fn infer_part_geometry(&mut self, key: &str) -> PartGeometry {
+        if let Some(mesh) = self.part_meshes.get(key, self.library.as_ref()) {
             let refs: Vec<(PartId, Affine3A)> = mesh
                 .subfile_refs
                 .iter()
@@ -370,7 +452,7 @@ impl QuickBrickApp {
                 .bounds
                 .map(|(lo, hi)| body_bounds(lo, hi, &conn))
                 .unwrap_or((Vec3::new(-20.0, 0.0, -20.0), Vec3::new(20.0, 24.0, 20.0)));
-            (conn, bounds)
+            (Arc::new(conn), bounds)
         } else {
             let bounds = (Vec3::new(-40.0, 0.0, -20.0), Vec3::new(40.0, 24.0, 20.0));
             let stud_refs: Vec<(PartId, Affine3A)> = [-30.0, -10.0, 10.0, 30.0]
@@ -385,30 +467,28 @@ impl QuickBrickApp {
                 })
                 .collect();
             let conn = infer_connectivity(PartId::new(key), &stud_refs, Some(bounds));
-            (conn, bounds)
+            (Arc::new(conn), bounds)
         }
     }
 
-    fn scene_world_connectors(&mut self) -> Vec<WorldConnector> {
-        let placements = self.model.placements().to_vec();
-        let mut out = Vec::new();
-        for p in placements {
-            let (conn, _) = self.connectivity_and_body_bounds(p.part.as_str());
-            out.extend(world_connectors(p.id, &conn, p.transform));
+    /// World connectors and collision world of the current model, built once per model change.
+    fn placement_world(&mut self) -> Arc<PlacementWorld> {
+        if let Some(world) = &self.placement_world {
+            return Arc::clone(world);
         }
-        out
-    }
-
-    fn scene_collision_world(&mut self) -> CollisionWorld {
         let placements = self.model.placements().to_vec();
-        let mut world = CollisionWorld::new();
+        let mut connectors = Vec::new();
+        let mut collision = CollisionWorld::new();
         for p in placements {
-            let (_, (bmin, bmax)) = self.connectivity_and_body_bounds(p.part.as_str());
-            world.insert(
+            let (conn, (bmin, bmax)) = self.connectivity_and_body_bounds(p.part.as_str());
+            connectors.extend(world_connectors(p.id, &conn, p.transform));
+            collision.insert(
                 p.id,
                 Obb::from_local_bounds(bmin, bmax, p.transform, DEFAULT_INWARD_TOLERANCE),
             );
         }
+        let world = Arc::new(PlacementWorld { connectors, collision });
+        self.placement_world = Some(Arc::clone(&world));
         world
     }
 
@@ -454,6 +534,7 @@ impl QuickBrickApp {
     fn undo(&mut self) {
         if let Ok(true) = self.command_stack.undo(&mut self.model) {
             self.selection.retain_existing(&self.model);
+            self.mark_model_changed();
             self.rebuild_scene();
             self.status_message = "Undid last edit".to_owned();
         }
@@ -462,6 +543,7 @@ impl QuickBrickApp {
     fn redo(&mut self) {
         if let Ok(true) = self.command_stack.redo(&mut self.model) {
             self.selection.retain_existing(&self.model);
+            self.mark_model_changed();
             self.rebuild_scene();
             self.status_message = "Redid edit".to_owned();
         }
@@ -636,13 +718,13 @@ impl eframe::App for QuickBrickApp {
             if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.ghost = None;
                 self.status_message = "Cancelled placement".to_owned();
-                self.rebuild_scene();
+                self.refresh_ghost();
             } else if ui.input(|i| i.key_pressed(egui::Key::R)) {
                 let step = if ui.input(|i| i.modifiers.shift) { 1 } else { 2 };
                 if let Some(g) = &mut self.ghost {
                     g.rotate_steps(step);
                 }
-                self.rebuild_scene();
+                self.refresh_ghost();
             }
         }
 
@@ -664,8 +746,7 @@ impl eframe::App for QuickBrickApp {
                 let (ray, hit) = self.pick_hit_at_ndc(ndc_x, ndc_y, aspect);
                 if let Some(part_id) = self.ghost.as_ref().map(|g| g.part_id.clone()) {
                     let (inc_conn, inc_bounds) = self.connectivity_and_body_bounds(&part_id);
-                    let scene_conns = self.scene_world_connectors();
-                    let coll_world = self.scene_collision_world();
+                    let world = self.placement_world();
                     if let Some(g) = &mut self.ghost {
                         g.grid_mode = self.grid_mode;
                         g.update_from_ray(
@@ -674,11 +755,11 @@ impl eframe::App for QuickBrickApp {
                             self.ground.y_level,
                             &inc_conn,
                             inc_bounds,
-                            &scene_conns,
-                            &coll_world,
+                            &world.connectors,
+                            &world.collision,
                         );
                     }
-                    self.rebuild_scene();
+                    self.refresh_ghost();
                 }
             }
 
@@ -691,6 +772,7 @@ impl eframe::App for QuickBrickApp {
                     match ghost.commit(&mut self.model, &mut self.command_stack, self.color_picker.active_color) {
                         Ok(new_id) => {
                             self.status_message = format!("Placed {} (#{new_id})", ghost.part_id);
+                            self.mark_model_changed();
                             self.rebuild_scene();
                         }
                         Err(PlacementCommitError::Colliding) => {
@@ -719,8 +801,9 @@ impl eframe::App for QuickBrickApp {
                                         self.selection.select_by_type(&self.model, hit_id, shift_held);
                                     }
                                     SelectionMode::ByConnected => {
-                                        let conns = self.scene_world_connectors();
-                                        self.selection.select_by_connected(hit_id, &conns, shift_held);
+                                        let world = self.placement_world();
+                                        self.selection
+                                            .select_by_connected(hit_id, &world.connectors, shift_held);
                                     }
                                 }
                                 self.status_message = format!("Selected {} placement(s)", self.selection.len());
@@ -731,6 +814,7 @@ impl eframe::App for QuickBrickApp {
                                     self.color_picker
                                         .paint_placement(&mut self.model, &mut self.command_stack, hit_id)
                                 {
+                                    self.mark_model_changed();
                                     self.rebuild_scene();
                                     self.status_message =
                                         format!("Painted #{hit_id} with colour {}", self.color_picker.active_color.0);
@@ -892,5 +976,47 @@ mod tests {
         assert!(app.camera.distance > fitted.distance);
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn ghost_moves_keep_meshes_and_placement_world_cached() {
+        let mut app = QuickBrickApp::with_library(None, ColorTable::default(), egui::Context::default());
+        app.load_model_bytes(TWO_BRICKS.as_bytes(), Path::new("two.ldr"), CameraFit::KeepView);
+        let base_instances = app.scene.instances.len();
+        assert_eq!(base_instances, 2);
+
+        app.ghost = Some(GhostPlacement::new("3001.dat".to_owned(), GridMode::MediumPlate));
+        app.refresh_ghost();
+        let mesh_version = app.scene.mesh_version;
+        assert_eq!(app.scene.instances.len(), base_instances + 1);
+
+        let world = app.placement_world();
+        for i in 0..5 {
+            if let Some(g) = &mut app.ghost {
+                g.transform = Affine3A::from_translation(Vec3::new(0.0, -24.0 * (i + 1) as f32, 0.0));
+            }
+            app.refresh_ghost();
+            assert_eq!(
+                app.scene.mesh_version, mesh_version,
+                "ghost moves must not re-create meshes"
+            );
+            assert_eq!(app.scene.instances.len(), base_instances + 1);
+            assert!(Arc::ptr_eq(&world, &app.placement_world()));
+        }
+
+        // Committing changes the model, which invalidates the cached placement world.
+        let ghost = app.ghost.clone().unwrap();
+        ghost
+            .commit(&mut app.model, &mut app.command_stack, app.color_picker.active_color)
+            .unwrap();
+        app.mark_model_changed();
+        app.rebuild_scene();
+        assert!(!Arc::ptr_eq(&world, &app.placement_world()));
+        assert_eq!(app.placement_world().collision.len(), 3);
+
+        // Cancelling the ghost drops its instance.
+        app.ghost = None;
+        app.refresh_ghost();
+        assert_eq!(app.scene.instances.len(), 3);
     }
 }

@@ -12,11 +12,14 @@ use std::sync::Arc;
 /// CPU-side scene snapshot sent to the wgpu viewport callback each frame.
 #[derive(Clone, Default)]
 pub struct SceneData {
+    /// Bumped on every change (instances, lines, ghost overlay).
     pub version: u64,
-    pub mesh_vertices: Vec<Vec<MeshVertex>>,
+    /// Bumped only when `mesh_vertices` changes; the viewport re-creates GPU meshes only then.
+    pub mesh_version: u64,
+    pub mesh_vertices: Arc<Vec<Vec<MeshVertex>>>,
     pub instances: Vec<RenderInstance>,
     pub edges: Vec<EdgeVertex>,
-    pub conds: Vec<ConditionalLineVertex>,
+    pub conds: Arc<Vec<ConditionalLineVertex>>,
     pub model_center_xz: (f32, f32),
 }
 
@@ -70,7 +73,7 @@ pub struct ViewportResources {
     /// Scene version and ground settings that `gpu_meshes`, `instances` and the line buffers
     /// were last built for. Nothing is rebuilt or uploaded while they stay the same.
     uploaded: Option<(u64, GroundConfig)>,
-    /// Scene version the part meshes in `gpu_meshes` were uploaded for.
+    /// Scene mesh version the part meshes in `gpu_meshes` were uploaded for.
     meshes_version: Option<u64>,
     /// One mesh per scene part, followed by the baseplate mesh when the baseplate is shown.
     gpu_meshes: Vec<GpuMesh>,
@@ -233,7 +236,7 @@ impl ViewportResources {
             return;
         }
 
-        if self.meshes_version == Some(scene.version) {
+        if self.meshes_version == Some(scene.mesh_version) {
             // Same parts; drop the old baseplate mesh, if any.
             self.gpu_meshes.truncate(scene.mesh_vertices.len());
         } else {
@@ -254,7 +257,7 @@ impl ViewportResources {
                     }
                 })
                 .collect();
-            self.meshes_version = Some(scene.version);
+            self.meshes_version = Some(scene.mesh_version);
         }
 
         let (cx, cz) = scene.model_center_xz;

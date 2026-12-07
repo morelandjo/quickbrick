@@ -3,7 +3,16 @@
 use quickbrick_connect::{Obb, WorldConnector};
 use quickbrick_core::{Model, PlacementId, Vec3};
 use quickbrick_render::{Camera, EdgeVertex};
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
+
+/// Maximum distance (LDU) between a stud and a tube for two placements to count as connected.
+/// Also the spatial-hash cell size, so any match lies in the same or a neighbouring cell.
+const CONNECT_TOLERANCE: f32 = 1.0;
+
+fn connector_cell(p: Vec3) -> (i32, i32, i32) {
+    let c = (p / CONNECT_TOLERANCE).floor();
+    (c.x as i32, c.y as i32, c.z as i32)
+}
 
 /// Active click-selection mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -83,28 +92,54 @@ impl SelectionState {
     }
 
     /// Select all placements transitively connected to `seed` via mating stud/tube connectors (BFS).
+    ///
+    /// Connector positions are bucketed in a spatial hash once, so each BFS step only compares
+    /// against connectors in neighbouring cells instead of every connector in the scene.
     pub fn select_by_connected(&mut self, seed: PlacementId, world_connectors: &[WorldConnector], additive: bool) {
         if !additive {
             self.selected.clear();
         }
+
+        let mut grid: HashMap<(i32, i32, i32), Vec<usize>> = HashMap::new();
+        let mut by_placement: HashMap<PlacementId, Vec<usize>> = HashMap::new();
+        for (i, wc) in world_connectors.iter().enumerate() {
+            grid.entry(connector_cell(wc.connector.position)).or_default().push(i);
+            by_placement.entry(wc.placement_id).or_default().push(i);
+        }
+
         let mut visited: BTreeSet<PlacementId> = BTreeSet::new();
         let mut queue = VecDeque::new();
         visited.insert(seed);
         queue.push_back(seed);
 
         while let Some(cur) = queue.pop_front() {
-            let cur_conns: Vec<&WorldConnector> = world_connectors.iter().filter(|wc| wc.placement_id == cur).collect();
-            for other in world_connectors {
-                if visited.contains(&other.placement_id) {
-                    continue;
-                }
-                let touches = cur_conns.iter().any(|c| {
-                    c.connector.gender != other.connector.gender
-                        && c.connector.position.distance_squared(other.connector.position) <= 1.0
-                });
-                if touches {
-                    visited.insert(other.placement_id);
-                    queue.push_back(other.placement_id);
+            let Some(cur_conns) = by_placement.get(&cur) else {
+                continue;
+            };
+            for &ci in cur_conns {
+                let c = &world_connectors[ci].connector;
+                let (cx, cy, cz) = connector_cell(c.position);
+                for dx in -1..=1 {
+                    for dy in -1..=1 {
+                        for dz in -1..=1 {
+                            let Some(bucket) = grid.get(&(cx + dx, cy + dy, cz + dz)) else {
+                                continue;
+                            };
+                            for &oi in bucket {
+                                let other = &world_connectors[oi];
+                                if visited.contains(&other.placement_id) {
+                                    continue;
+                                }
+                                if c.gender != other.connector.gender
+                                    && c.position.distance_squared(other.connector.position)
+                                        <= CONNECT_TOLERANCE * CONNECT_TOLERANCE
+                                {
+                                    visited.insert(other.placement_id);
+                                    queue.push_back(other.placement_id);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -192,6 +227,40 @@ mod tests {
     use quickbrick_connect::{ConnectivitySource, Connector, PartConnectivity, world_connectors};
     use quickbrick_core::{Affine3A, ColorId, Mat3A, PartId};
     use quickbrick_render::CameraPreset;
+
+    #[test]
+    fn by_connected_selects_only_the_clicked_stack() {
+        let brick = PartConnectivity::new(
+            PartId::from("3001.dat"),
+            vec![
+                Connector::stud(Vec3::new(0.0, 0.0, 0.0), Mat3A::IDENTITY),
+                Connector::tube(Vec3::new(0.0, 24.0, 0.0), Mat3A::IDENTITY),
+            ],
+            ConnectivitySource::Inferred,
+        );
+        let mut model = Model::new();
+        let mut conns = Vec::new();
+        let mut stack_a = Vec::new();
+        let mut stack_b = Vec::new();
+        for (x, ids) in [(0.0, &mut stack_a), (500.0, &mut stack_b)] {
+            for level in 0..3 {
+                let t = Affine3A::from_translation(Vec3::new(x, -24.0 * level as f32, 0.0));
+                let id = model.insert(PartId::from("3001.dat"), ColorId(4), t);
+                conns.extend(world_connectors(id, &brick, t));
+                ids.push(id);
+            }
+        }
+
+        let mut sel = SelectionState::default();
+        sel.select_by_connected(stack_a[1], &conns, false);
+        assert_eq!(sel.len(), 3);
+        assert!(stack_a.iter().all(|id| sel.contains(*id)));
+        assert!(stack_b.iter().all(|id| !sel.contains(*id)));
+
+        sel.select_by_connected(stack_b[2], &conns, false);
+        assert_eq!(sel.len(), 3);
+        assert!(stack_b.iter().all(|id| sel.contains(*id)));
+    }
 
     #[test]
     fn retain_existing_drops_removed_ids() {
