@@ -172,7 +172,7 @@ pub fn download_rebrickable_catalog(dest: &Path, ldraw_colors: &ColorTable) -> R
 fn fetch_and_gunzip(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, String> {
     let resp = agent
         .get(url)
-        .header("User-Agent", "QuickBrick/0.0.1")
+        .header("User-Agent", concat!("QuickBrick/", env!("CARGO_PKG_VERSION")))
         .call()
         .map_err(|e| format!("GET {url} failed: {e}"))?;
     let mut reader = resp.into_body().into_reader().take(MAX_CSV_GZ_BYTES);

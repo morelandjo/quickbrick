@@ -1,5 +1,6 @@
 //! Translucent viewport HUD overlays: Blender-style left-edge tool rail and top-right view bar.
 
+use crate::selection::SelectionMode;
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 use quickbrick_render::{Camera, CameraPreset, GroundMode, Projection};
 
@@ -59,10 +60,155 @@ const BTN_ACTIVE: Color32 = Color32::from_rgba_premultiplied(56, 189, 248, 210);
 const ICON_IDLE: Color32 = Color32::from_rgb(225, 232, 240);
 const ICON_ACTIVE: Color32 = Color32::from_rgb(15, 23, 34);
 
-/// Render the Blender-style vertical Tool rail anchored at the top-left of `viewport_rect`.
-/// Returns `Some(tool)` when the user clicks a tool button.
-pub fn show_tool_rail(ctx: &egui::Context, viewport_rect: Rect, active: ViewportTool) -> Option<ViewportTool> {
-    let mut clicked = None;
+/// Cached GPU textures for the AI-generated line icons used by the toolbar and selection pullout.
+#[derive(Clone)]
+struct ToolIconTextures {
+    rotate: Option<egui::TextureHandle>,
+    paint: Option<egui::TextureHandle>,
+    eyedropper: Option<egui::TextureHandle>,
+    select_click: Option<egui::TextureHandle>,
+    select_colour: Option<egui::TextureHandle>,
+    select_type: Option<egui::TextureHandle>,
+    select_connected: Option<egui::TextureHandle>,
+}
+
+impl ToolIconTextures {
+    fn get_or_load(ctx: &egui::Context) -> Self {
+        let id = egui::Id::unique("quickbrick_hud_tool_icons");
+        if let Some(cached) = ctx.data(|d| d.get_temp::<Self>(id)) {
+            return cached;
+        }
+        let loaded = Self {
+            rotate: load_icon_texture(ctx, "hud-icon-rotate", include_bytes!("../assets/icon_rotate.png")),
+            paint: load_icon_texture(ctx, "hud-icon-paint", include_bytes!("../assets/icon_paint.png")),
+            eyedropper: load_icon_texture(
+                ctx,
+                "hud-icon-eyedropper",
+                include_bytes!("../assets/icon_eyedropper.png"),
+            ),
+            select_click: load_icon_texture(
+                ctx,
+                "hud-icon-select-click",
+                include_bytes!("../assets/icon_select_click.png"),
+            ),
+            select_colour: load_icon_texture(
+                ctx,
+                "hud-icon-select-colour",
+                include_bytes!("../assets/icon_select_colour.png"),
+            ),
+            select_type: load_icon_texture(
+                ctx,
+                "hud-icon-select-type",
+                include_bytes!("../assets/icon_select_type.png"),
+            ),
+            select_connected: load_icon_texture(
+                ctx,
+                "hud-icon-select-connected",
+                include_bytes!("../assets/icon_select_connected.png"),
+            ),
+        };
+        ctx.data_mut(|d| d.insert_temp(id, loaded.clone()));
+        loaded
+    }
+
+    fn for_tool(&self, tool: ViewportTool) -> Option<&egui::TextureHandle> {
+        match tool {
+            ViewportTool::Rotate => self.rotate.as_ref(),
+            ViewportTool::Paint => self.paint.as_ref(),
+            ViewportTool::Eyedropper => self.eyedropper.as_ref(),
+            ViewportTool::Select | ViewportTool::Move => None,
+        }
+    }
+
+    fn for_selection_mode(&self, mode: SelectionMode) -> Option<&egui::TextureHandle> {
+        match mode {
+            SelectionMode::Single => self.select_click.as_ref(),
+            SelectionMode::ByColour => self.select_colour.as_ref(),
+            SelectionMode::ByType => self.select_type.as_ref(),
+            SelectionMode::ByConnected => self.select_connected.as_ref(),
+        }
+    }
+}
+
+/// Decode an embedded PNG to `(width, height, RGBA bytes)`; `None` if it is malformed or not RGB(A).
+fn decode_icon_png(png_bytes: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let bytes = &buf[..info.buffer_size()];
+    let (w, h) = (info.width as usize, info.height as usize);
+    match info.color_type {
+        png::ColorType::Rgba => Some((w, h, bytes.to_vec())),
+        png::ColorType::Rgb => {
+            let mut rgba = Vec::with_capacity(w * h * 4);
+            for px in bytes.as_chunks::<3>().0 {
+                rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+            Some((w, h, rgba))
+        }
+        _ => None,
+    }
+}
+
+fn load_icon_texture(ctx: &egui::Context, name: &str, png_bytes: &[u8]) -> Option<egui::TextureHandle> {
+    let (w, h, rgba) = decode_icon_png(png_bytes)?;
+    let image = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
+    Some(ctx.load_texture(name, image, egui::TextureOptions::LINEAR))
+}
+
+/// Left offset of the selection pullout from the viewport edge (12 + 44 + 6).
+const PULLOUT_LEFT: f32 = 62.0;
+/// Top offset of the pullout from the viewport edge.
+const PULLOUT_TOP: f32 = 12.0;
+/// Width of the pullout: 4 buttons (32 px), 3 gaps (4 px), 6 px margins and a 1 px stroke each side.
+const PULLOUT_WIDTH: f32 = 4.0 * 32.0 + 3.0 * 4.0 + 12.0 + 2.0;
+/// Height of the pullout: one 32 px button row plus margins and stroke.
+const PULLOUT_HEIGHT: f32 = 32.0 + 12.0 + 2.0;
+/// Clear space kept between the pullout and the viewport's far edges.
+const PULLOUT_MARGIN: f32 = 12.0;
+
+/// Whether the selection pullout fits in the viewport; hidden otherwise so it never spills over
+/// the side panels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PulloutLayout {
+    Shown,
+    Hidden,
+}
+
+fn pullout_layout(viewport: Vec2) -> PulloutLayout {
+    if viewport.x < PULLOUT_LEFT + PULLOUT_WIDTH + PULLOUT_MARGIN
+        || viewport.y < PULLOUT_TOP + PULLOUT_HEIGHT + PULLOUT_MARGIN
+    {
+        PulloutLayout::Hidden
+    } else {
+        PulloutLayout::Shown
+    }
+}
+
+/// Simple glyph shown when a selection-mode PNG icon failed to decode.
+fn selection_mode_fallback_glyph(mode: SelectionMode) -> &'static str {
+    match mode {
+        SelectionMode::Single => "1",
+        SelectionMode::ByColour => "C",
+        SelectionMode::ByType => "T",
+        SelectionMode::ByConnected => "A",
+    }
+}
+
+/// Render the Blender-style vertical Tool rail anchored at the top-left of `viewport_rect`,
+/// plus a horizontal selection-mode pullout beside **Select** when Select is active.
+/// Returns `(clicked_tool, clicked_selection_mode)`.
+pub fn show_tool_rail(
+    ctx: &egui::Context,
+    viewport_rect: Rect,
+    active: ViewportTool,
+    selection_mode: SelectionMode,
+) -> (Option<ViewportTool>, Option<SelectionMode>) {
+    let icons = ToolIconTextures::get_or_load(ctx);
+    let mut clicked_tool = None;
+    let mut clicked_sel = None;
     let frame = egui::Frame::NONE
         .fill(HUD_BG)
         .stroke(Stroke::new(1.0, HUD_BORDER))
@@ -71,7 +217,7 @@ pub fn show_tool_rail(ctx: &egui::Context, viewport_rect: Rect, active: Viewport
 
     egui::Area::new(egui::Id::unique("viewport_tool_rail"))
         .fixed_pos(viewport_rect.left_top() + Vec2::new(12.0, 12.0))
-        .order(egui::Order::Foreground)
+        .order(egui::Order::Middle)
         .interactable(true)
         .show(ctx, |ui| {
             frame.show(ui, |ui| {
@@ -80,15 +226,64 @@ pub fn show_tool_rail(ctx: &egui::Context, viewport_rect: Rect, active: Viewport
                     let is_active = tool == active;
                     let tip = format!("{} ({})", tool.label(), tool.shortcut());
                     if icon_button(ui, Vec2::splat(32.0), is_active, &tip, |p, r, c| {
-                        draw_tool_glyph(p, r, tool, c);
+                        if let Some(tex) = icons.for_tool(tool) {
+                            let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+                            p.image(tex.id(), r.expand(1.5), uv, c);
+                        } else {
+                            draw_tool_glyph(p, r, tool, c);
+                        }
                     }) {
-                        clicked = Some(tool);
+                        clicked_tool = Some(tool);
                     }
                 }
             });
         });
 
-    clicked
+    if active == ViewportTool::Select && pullout_layout(viewport_rect.size()) == PulloutLayout::Shown {
+        let pullout_frame = egui::Frame::NONE
+            .fill(HUD_BG)
+            .stroke(Stroke::new(1.0, HUD_BORDER))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(egui::Margin::same(6));
+        // Docked horizontally right beside the top Select button (12 + 44 + 6 = 62px from left).
+        egui::Area::new(egui::Id::unique("viewport_select_pullout"))
+            .fixed_pos(viewport_rect.left_top() + Vec2::new(PULLOUT_LEFT, PULLOUT_TOP))
+            .order(egui::Order::Middle)
+            .interactable(true)
+            .show(ctx, |ui| {
+                pullout_frame.show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 0.0);
+                        for (mode, tip) in [
+                            (SelectionMode::Single, "Select: Click (Single part)"),
+                            (SelectionMode::ByColour, "Select: By Colour"),
+                            (SelectionMode::ByType, "Select: By Part Type"),
+                            (SelectionMode::ByConnected, "Select: Connected Assembly"),
+                        ] {
+                            let is_active = mode == selection_mode;
+                            if icon_button(ui, Vec2::splat(32.0), is_active, tip, |p, r, c| {
+                                if let Some(tex) = icons.for_selection_mode(mode) {
+                                    let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+                                    p.image(tex.id(), r.expand(1.5), uv, c);
+                                } else {
+                                    p.text(
+                                        r.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        selection_mode_fallback_glyph(mode),
+                                        egui::FontId::proportional(16.0),
+                                        c,
+                                    );
+                                }
+                            }) {
+                                clicked_sel = Some(mode);
+                            }
+                        }
+                    });
+                });
+            });
+    }
+
+    (clicked_tool, clicked_sel)
 }
 
 /// Height of the single-row View bar (28px icons + 10px vertical margin + 12px bottom inset).
@@ -145,7 +340,7 @@ pub fn show_view_bar(
             viewport_rect.left() + VIEW_BAR_LEFT,
             (viewport_rect.bottom() - VIEW_BAR_BOTTOM_OFFSET).max(viewport_rect.top() + 12.0),
         ))
-        .order(egui::Order::Foreground)
+        .order(egui::Order::Middle)
         .interactable(true)
         .show(ctx, |ui| {
             frame.show(ui, |ui| {
@@ -476,5 +671,33 @@ mod tests {
         assert_eq!(view_bar_layout(Vec2::new(1200.0, 800.0)), ViewBarLayout::Full);
         assert_eq!(view_bar_layout(Vec2::new(300.0, 800.0)), ViewBarLayout::Compact);
         assert_eq!(view_bar_layout(Vec2::new(1200.0, 200.0)), ViewBarLayout::Hidden);
+    }
+
+    #[test]
+    fn pullout_layout_hides_when_viewport_too_small() {
+        assert_eq!(pullout_layout(Vec2::new(1200.0, 800.0)), PulloutLayout::Shown);
+        assert_eq!(
+            pullout_layout(Vec2::new(PULLOUT_LEFT + PULLOUT_WIDTH + PULLOUT_MARGIN, 300.0)),
+            PulloutLayout::Shown
+        );
+        assert_eq!(pullout_layout(Vec2::new(200.0, 800.0)), PulloutLayout::Hidden);
+        assert_eq!(pullout_layout(Vec2::new(1200.0, 40.0)), PulloutLayout::Hidden);
+    }
+
+    #[test]
+    fn embedded_icons_decode_to_64x64_rgba() {
+        let icons: [&[u8]; 7] = [
+            include_bytes!("../assets/icon_rotate.png"),
+            include_bytes!("../assets/icon_paint.png"),
+            include_bytes!("../assets/icon_eyedropper.png"),
+            include_bytes!("../assets/icon_select_click.png"),
+            include_bytes!("../assets/icon_select_colour.png"),
+            include_bytes!("../assets/icon_select_type.png"),
+            include_bytes!("../assets/icon_select_connected.png"),
+        ];
+        for bytes in icons {
+            let decoded = decode_icon_png(bytes);
+            assert!(matches!(&decoded, Some((64, 64, rgba)) if rgba.len() == 64 * 64 * 4));
+        }
     }
 }

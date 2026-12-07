@@ -155,51 +155,24 @@ impl ColorPickerState {
             ui.colored_label(egui::Color32::from_rgb(245, 190, 65), warning);
         }
 
-        // Active / initial colour preview + favourite toggle.
+        // Active / initial colour preview + favourite star + truncated name (never widens panel).
         let active = self.active_color;
         let (active_rgba, active_name) = swatch_info(table, active);
+        let active_label = format!("{active_name} (#{})", active.0);
         ui.horizontal(|ui| {
             draw_swatch(ui, active_rgba, true);
-            ui.label(format!("{} (#{})", active_name, active.0));
-            let star = if self.is_favorite(active) { "★" } else { "☆" };
-            if ui.small_button(star).on_hover_text("Toggle favourite").clicked() {
+            let fav = self.is_favorite(active);
+            let tip = if fav {
+                "Remove from favourites"
+            } else {
+                "Add to favourites"
+            };
+            if draw_star_button(ui, fav).on_hover_text(tip).clicked() {
                 self.toggle_favorite(active);
             }
+            ui.add(egui::Label::new(&active_label).truncate())
+                .on_hover_text(&active_label);
         });
-
-        // Optional real LEGO colour availability filter (Rebrickable catalog).
-        if catalog.loaded {
-            ui.checkbox(&mut self.official_only, "Real LEGO colours only");
-            if self.official_only {
-                match (catalog.context_part, catalog.allowed_colors) {
-                    (Some(part), Some(cols)) => {
-                        ui.small(format!("{} produced colour(s) for {part}", cols.len()));
-                    }
-                    (Some(part), None) => {
-                        ui.small(format!("No Rebrickable data for {part} (showing all)"));
-                    }
-                    (None, _) => {
-                        ui.small("Pick or select a part to filter its real colours");
-                    }
-                }
-            }
-        } else if catalog.downloading {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.small("Loading Rebrickable colour catalog...");
-            });
-        } else {
-            if ui
-                .small_button("Load real part colours (Rebrickable)")
-                .on_hover_text("Downloads Rebrickable's public element colour table to filter colours per part. Colour data courtesy of Rebrickable.")
-                .clicked()
-            {
-                request_download = true;
-            }
-            if let Some(err) = catalog.error {
-                ui.colored_label(egui::Color32::from_rgb(235, 95, 95), err);
-            }
-        }
 
         let allowed = if self.official_only {
             catalog.allowed_colors
@@ -208,51 +181,10 @@ impl ColorPickerState {
         };
         let is_allowed = |id: ColorId| allowed.is_none_or(|list| list.contains(&id));
 
-        // Favourites row
-        if !self.favorites.is_empty() {
-            ui.label("Favourites:");
-            let favs = self.favorites.clone();
-            ui.horizontal_wrapped(|ui| {
-                for color in favs {
-                    if !is_allowed(color) {
-                        continue;
-                    }
-                    let (rgba, name) = swatch_info(table, color);
-                    let resp = draw_swatch(ui, rgba, color == self.active_color)
-                        .on_hover_text(format!("{name} (#{})", color.0));
-                    if resp.clicked() {
-                        self.select_color(color);
-                    }
-                    if resp.secondary_clicked() {
-                        self.toggle_favorite(color);
-                    }
-                }
-            });
-        }
-
-        // Recents row
-        if !self.recents.is_empty() {
-            ui.label("Recents:");
-            let recents = self.recents.clone();
-            ui.horizontal_wrapped(|ui| {
-                for color in recents {
-                    if !is_allowed(color) {
-                        continue;
-                    }
-                    let (rgba, name) = swatch_info(table, color);
-                    let resp = draw_swatch(ui, rgba, color == self.active_color)
-                        .on_hover_text(format!("{name} (#{})", color.0));
-                    if resp.clicked() {
-                        self.select_color(color);
-                    }
-                }
-            });
-        }
-
         ui.separator();
         ui.horizontal(|ui| {
             ui.label("Filter:");
-            ui.text_edit_singleline(&mut self.search);
+            ui.add(egui::TextEdit::singleline(&mut self.search).desired_width(f32::INFINITY));
         });
 
         let query = self.search.trim().to_ascii_lowercase();
@@ -289,7 +221,7 @@ impl ColorPickerState {
                             continue;
                         }
                         let resp = draw_swatch(ui, *rgba, *id == self.active_color)
-                            .on_hover_text(format!("{name} (#{})\nRight-click to star", id.0));
+                            .on_hover_text(format!("{name} (#{})", id.0));
                         if resp.clicked() {
                             self.select_color(*id);
                         }
@@ -300,8 +232,127 @@ impl ColorPickerState {
                 });
             });
 
+        // Optional real LEGO colour availability filter (Rebrickable catalog), at the bottom of
+        // the Filter/palette section right above the divider before Recents.
+        if catalog.loaded {
+            ui.checkbox(&mut self.official_only, "Limit colors to real world pieces");
+            if self.official_only {
+                match (catalog.context_part, catalog.allowed_colors) {
+                    (Some(part), Some(cols)) => {
+                        ui.small(format!("{} produced colour(s) for {part}", cols.len()));
+                    }
+                    (Some(part), None) => {
+                        ui.small(format!("No Rebrickable data for {part} (showing all)"));
+                    }
+                    (None, _) => {
+                        ui.small("Pick or select a part to filter its real colours");
+                    }
+                }
+            }
+        } else if catalog.downloading {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.small("Loading Rebrickable colour catalog...");
+            });
+        } else {
+            if ui
+                .small_button("Load real part colours (Rebrickable)")
+                .on_hover_text(
+                    "Downloads Rebrickable's public element colour table to filter colours per part. Colour data courtesy of Rebrickable.",
+                )
+                .clicked()
+            {
+                request_download = true;
+            }
+            if let Some(err) = catalog.error {
+                ui.colored_label(egui::Color32::from_rgb(235, 95, 95), err);
+            }
+        }
+
+        // Recents row
+        if !self.recents.is_empty() {
+            ui.separator();
+            ui.label("Recents:");
+            let recents = self.recents.clone();
+            ui.horizontal_wrapped(|ui| {
+                for color in recents {
+                    if !is_allowed(color) {
+                        continue;
+                    }
+                    let (rgba, name) = swatch_info(table, color);
+                    let resp = draw_swatch(ui, rgba, color == self.active_color)
+                        .on_hover_text(format!("{name} (#{})", color.0));
+                    if resp.clicked() {
+                        self.select_color(color);
+                    }
+                    if resp.secondary_clicked() {
+                        self.toggle_favorite(color);
+                    }
+                }
+            });
+        }
+
+        // Favourites row
+        if !self.favorites.is_empty() {
+            ui.label("Favourites:");
+            let favs = self.favorites.clone();
+            ui.horizontal_wrapped(|ui| {
+                for color in favs {
+                    if !is_allowed(color) {
+                        continue;
+                    }
+                    let (rgba, name) = swatch_info(table, color);
+                    let resp = draw_swatch(ui, rgba, color == self.active_color)
+                        .on_hover_text(format!("{name} (#{})", color.0));
+                    if resp.clicked() {
+                        self.select_color(color);
+                    }
+                    if resp.secondary_clicked() {
+                        self.toggle_favorite(color);
+                    }
+                }
+            });
+        }
+
         request_download
     }
+}
+
+fn draw_star_button(ui: &mut egui::Ui, filled: bool) -> egui::Response {
+    let size = egui::vec2(22.0, 22.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let painter = ui.painter();
+    if response.hovered() {
+        painter.rect_filled(rect, 4.0, egui::Color32::from_rgba_premultiplied(255, 255, 255, 28));
+    }
+    let center = rect.center();
+    let outer_r = 7.5_f32;
+    let inner_r = 3.3_f32;
+    let pts: Vec<egui::Pos2> = (0..10)
+        .map(|i| {
+            let angle = -std::f32::consts::FRAC_PI_2 + (i as f32) * (std::f32::consts::TAU / 10.0);
+            let r = if i % 2 == 0 { outer_r } else { inner_r };
+            egui::pos2(center.x + r * angle.cos(), center.y + r * angle.sin())
+        })
+        .collect();
+    if filled {
+        let gold = egui::Color32::from_rgb(245, 196, 48);
+        // Triangulate the 5-point star around `center` so concave valleys fill cleanly.
+        for i in 0..10 {
+            let next = (i + 1) % 10;
+            painter.add(egui::Shape::convex_polygon(
+                vec![center, pts[i], pts[next]],
+                gold,
+                egui::Stroke::NONE,
+            ));
+        }
+    } else {
+        painter.add(egui::Shape::closed_line(
+            pts,
+            egui::Stroke::new(1.4, egui::Color32::from_rgb(195, 202, 212)),
+        ));
+    }
+    response
 }
 
 fn draw_swatch(ui: &mut egui::Ui, color: egui::Color32, selected: bool) -> egui::Response {
