@@ -416,7 +416,10 @@ element_id,part_num,color_id,design_id
         // Black, Red (deduped), Trans-Light Blue -> 43, LBG -> 71, Dark Purple -> 85; the
         // unmapped colours (326, 1062, 9999) are dropped.
         let brick_cols = cat.colors_for_part("3001.dat", &[]).unwrap();
-        assert_eq!(brick_cols, &[ColorId(0), ColorId(4), ColorId(43), ColorId(71), ColorId(85)]);
+        assert_eq!(
+            brick_cols,
+            &[ColorId(0), ColorId(4), ColorId(43), ColorId(71), ColorId(85)]
+        );
 
         // Rebrickable keyword maps 18394p02.dat -> 18394pat0002 -> Trans_Clear(47).
         let kws = vec!["Bricklink 18394pb02".to_owned(), "Rebrickable 18394pat0002".to_owned()];
