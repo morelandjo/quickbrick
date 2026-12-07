@@ -89,6 +89,11 @@ specified from public documentation only. See [CLEAN_ROOM.md](CLEAN_ROOM.md).
 QuickBrick is an independent project. It is not affiliated with, endorsed by or sponsored by the
 LEGO Group or BrickLink. See [DISCLAIMER.md](DISCLAIMER.md).
 
+## Attribution
+
+Optional per-part colour availability data is fetched on demand from Rebrickable's public CSV
+downloads (<https://rebrickable.com/downloads/>). Nothing from Rebrickable is bundled with QuickBrick.
+
 ## License
 
 Licensed under either of

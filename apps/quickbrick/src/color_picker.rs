@@ -172,8 +172,8 @@ impl ColorPickerState {
             });
         } else {
             if ui
-                .small_button("Load real part colours (Rebrickable, ~1.2 MB)")
-                .on_hover_text("Downloads Rebrickable's public element colour table to filter colours per part")
+                .small_button("Load real part colours (Rebrickable)")
+                .on_hover_text("Downloads Rebrickable's public element colour table to filter colours per part. Colour data courtesy of Rebrickable.")
                 .clicked()
             {
                 request_download = true;
