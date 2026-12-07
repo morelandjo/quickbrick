@@ -15,6 +15,18 @@ pub enum ActiveTool {
     Eyedropper,
 }
 
+/// Optional Rebrickable part-colour catalog status passed into [`ColorPickerState::ui`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ColorCatalogUi<'a> {
+    pub loaded: bool,
+    pub downloading: bool,
+    pub error: Option<&'a str>,
+    /// Part currently being placed (ghost) or selected, if any.
+    pub context_part: Option<&'a str>,
+    /// Produced LDraw colours for `context_part` when known by the catalog.
+    pub allowed_colors: Option<&'a [ColorId]>,
+}
+
 /// Colour picker state shared across new-part placement, paint, and eyedropper tools.
 #[derive(Debug, Clone)]
 pub struct ColorPickerState {
@@ -26,6 +38,8 @@ pub struct ColorPickerState {
     pub recents: Vec<ColorId>,
     /// Filter box text for searching LDConfig colours by name or numeric code.
     pub search: String,
+    /// When true (and catalog data exists for the active part), show only produced LEGO colours.
+    pub official_only: bool,
     /// Active viewport tool (`Select`, `Paint`, or `Eyedropper`).
     pub tool: ActiveTool,
 }
@@ -46,6 +60,7 @@ impl Default for ColorPickerState {
             ],
             recents: vec![ColorId(4)],
             search: String::new(),
+            official_only: false,
             tool: ActiveTool::Select,
         }
     }
@@ -108,7 +123,10 @@ impl ColorPickerState {
     }
 
     /// Render the colour picker panel in egui.
-    pub fn ui(&mut self, ui: &mut egui::Ui, table: &ColorTable) {
+    ///
+    /// Returns `true` if the user clicked the button to download the Rebrickable part-colour catalog.
+    pub fn ui(&mut self, ui: &mut egui::Ui, table: &ColorTable, catalog: &ColorCatalogUi<'_>) -> bool {
+        let mut request_download = false;
         ui.heading("Colours");
 
         ui.horizontal(|ui| {
@@ -131,12 +149,56 @@ impl ColorPickerState {
             }
         });
 
+        // Optional real LEGO colour availability filter (Rebrickable catalog).
+        if catalog.loaded {
+            ui.checkbox(&mut self.official_only, "Real LEGO colours only");
+            if self.official_only {
+                match (catalog.context_part, catalog.allowed_colors) {
+                    (Some(part), Some(cols)) => {
+                        ui.small(format!("{} produced colour(s) for {part}", cols.len()));
+                    }
+                    (Some(part), None) => {
+                        ui.small(format!("No Rebrickable data for {part} (showing all)"));
+                    }
+                    (None, _) => {
+                        ui.small("Pick or select a part to filter its real colours");
+                    }
+                }
+            }
+        } else if catalog.downloading {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.small("Loading Rebrickable colour catalog...");
+            });
+        } else {
+            if ui
+                .small_button("Load real part colours (Rebrickable, ~1.2 MB)")
+                .on_hover_text("Downloads Rebrickable's public element colour table to filter colours per part")
+                .clicked()
+            {
+                request_download = true;
+            }
+            if let Some(err) = catalog.error {
+                ui.colored_label(egui::Color32::from_rgb(235, 95, 95), err);
+            }
+        }
+
+        let allowed = if self.official_only {
+            catalog.allowed_colors
+        } else {
+            None
+        };
+        let is_allowed = |id: ColorId| allowed.is_none_or(|list| list.contains(&id));
+
         // Favourites row
         if !self.favorites.is_empty() {
             ui.label("Favourites:");
             let favs = self.favorites.clone();
             ui.horizontal_wrapped(|ui| {
                 for color in favs {
+                    if !is_allowed(color) {
+                        continue;
+                    }
                     let (rgba, name) = swatch_info(table, color);
                     let resp = draw_swatch(ui, rgba, color == self.active_color)
                         .on_hover_text(format!("{name} (#{})", color.0));
@@ -156,6 +218,9 @@ impl ColorPickerState {
             let recents = self.recents.clone();
             ui.horizontal_wrapped(|ui| {
                 for color in recents {
+                    if !is_allowed(color) {
+                        continue;
+                    }
                     let (rgba, name) = swatch_info(table, color);
                     let resp = draw_swatch(ui, rgba, color == self.active_color)
                         .on_hover_text(format!("{name} (#{})", color.0));
@@ -196,6 +261,9 @@ impl ColorPickerState {
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     for (id, name, rgba) in &all_colors {
+                        if !is_allowed(*id) {
+                            continue;
+                        }
                         if !query.is_empty()
                             && !name.to_ascii_lowercase().contains(&query)
                             && !id.0.to_string().contains(&query)
@@ -213,6 +281,8 @@ impl ColorPickerState {
                     }
                 });
             });
+
+        request_download
     }
 }
 

@@ -5,6 +5,7 @@
 pub mod ast;
 pub mod cache;
 pub mod color;
+pub mod color_catalog;
 pub mod download;
 pub mod error;
 pub mod flatten;
@@ -20,6 +21,10 @@ pub use ast::{
 };
 pub use cache::{BakeStats, BakedMeshCache, default_mesh_cache_dir};
 pub use color::{color_table_from_document, parse_ldconfig_bytes, parse_ldconfig_str};
+pub use color_catalog::{
+    PartColorCatalog, REBRICKABLE_COLORS_CSV_GZ_URL, REBRICKABLE_ELEMENTS_CSV_GZ_URL, default_color_catalog_path,
+    download_rebrickable_catalog,
+};
 pub use download::{
     DownloadError, DownloadProgress, DownloadResult, LDCAD_SHADOW_ZIP_URL, LDRAW_COMPLETE_ZIP_URL,
     download_ldraw_library, download_shadow_library, download_zip_resumable, download_zip_resumable_cancellable,

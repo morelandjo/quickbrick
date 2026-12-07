@@ -14,6 +14,9 @@ quickbrick-ldraw.workspace = true
 quickbrick-render.workspace = true
 anyhow.workspace = true
 eframe = { workspace = true, features = ["wgpu", "wayland", "x11", "default_fonts", "clipboard", "links"] }
+rfd.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true

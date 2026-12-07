@@ -20,9 +20,11 @@ quickbrick-mcp = { path = "crates/mcp" }         # MCP tool layer (layer 2)
 # Shared external crates
 anyhow = "1"
 bytemuck = { version = "1", features = ["derive"] }
+flate2 = "1"
 glam = "0.34"
 png = "0.18"
 pollster = "1"
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
 rmcp = { version = "3.12", features = ["server", "transport-io"] }
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
