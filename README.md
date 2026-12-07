@@ -80,6 +80,9 @@ sent. To turn it off:
 installed with `install-user.sh` and run that installed binary, the app can download the release
 from GitHub over HTTPS, verify its SHA-256 checksum and reinstall itself. Every other install
 opens the release page instead.
+Updates are verified against the project's signing key: the app checks a minisign signature on
+the release's checksum file before trusting it, and a build or release without one only opens
+the release page.
 
 ## AI agents (MCP)
 
