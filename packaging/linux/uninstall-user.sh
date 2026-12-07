@@ -3,8 +3,15 @@
 # Does not remove your downloaded LDraw library under ~/.local/share/quickbrick/ldraw/.
 set -euo pipefail
 
-BIN_DIR="${XDG_BIN_HOME:-$HOME/.local/bin}"
-DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}"
+case "${XDG_BIN_HOME:-}" in
+    /*) BIN_DIR="$XDG_BIN_HOME" ;;
+    *) BIN_DIR="$HOME/.local/bin" ;;
+esac
+# Per the XDG spec, ignore XDG_DATA_HOME unless it is an absolute path.
+case "${XDG_DATA_HOME:-}" in
+    /*) DATA_DIR="$XDG_DATA_HOME" ;;
+    *) DATA_DIR="$HOME/.local/share" ;;
+esac
 APP_DIR="$DATA_DIR/applications"
 ICON_DIR="$DATA_DIR/icons/hicolor/scalable/apps"
 MIME_DIR="$DATA_DIR/mime/packages"

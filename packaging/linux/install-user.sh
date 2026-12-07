@@ -18,8 +18,15 @@ else
     exit 1
 fi
 
-BIN_DIR="${XDG_BIN_HOME:-$HOME/.local/bin}"
-DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}"
+case "${XDG_BIN_HOME:-}" in
+    /*) BIN_DIR="$XDG_BIN_HOME" ;;
+    *) BIN_DIR="$HOME/.local/bin" ;;
+esac
+# Per the XDG spec, ignore XDG_DATA_HOME unless it is an absolute path.
+case "${XDG_DATA_HOME:-}" in
+    /*) DATA_DIR="$XDG_DATA_HOME" ;;
+    *) DATA_DIR="$HOME/.local/share" ;;
+esac
 APP_DIR="$DATA_DIR/applications"
 ICON_DIR="$DATA_DIR/icons/hicolor/scalable/apps"
 MIME_DIR="$DATA_DIR/mime/packages"
@@ -32,7 +39,20 @@ install -Dm644 "$ASSET_SRC/quickbrick.xml" "$MIME_DIR/quickbrick.xml"
 mkdir -p "$APP_DIR"
 # Point Exec directly at $BIN_DIR/quickbrick so graphical launchers find it even if
 # ~/.local/bin is not in the desktop session's PATH.
-sed "s|^Exec=quickbrick |Exec=$BIN_DIR/quickbrick |" "$ASSET_SRC/quickbrick.desktop" > "$APP_DIR/quickbrick.desktop"
+# The path is quoted per the Desktop Entry spec (backslash and double quote escaped; the
+# spec also requires doubling backslashes inside quoted strings, and escaping $ and `).
+exec_path="$BIN_DIR/quickbrick"
+exec_path="${exec_path//\\/\\\\}"
+exec_path="${exec_path//\"/\\\"}"
+exec_path="${exec_path//\$/\\\$}"
+exec_path="${exec_path//\`/\\\`}"
+while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ "$line" == "Exec=quickbrick "* ]]; then
+        printf 'Exec="%s" %s\n' "$exec_path" "${line#Exec=quickbrick }"
+    else
+        printf '%s\n' "$line"
+    fi
+done < "$ASSET_SRC/quickbrick.desktop" > "$APP_DIR/quickbrick.desktop"
 chmod 644 "$APP_DIR/quickbrick.desktop"
 
 if command -v update-desktop-database >/dev/null 2>&1; then

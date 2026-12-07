@@ -29,7 +29,9 @@ with wgpu rendering, LDraw part support, and an MCP server for agent workflows."
 assets = [
     ["target/release/quickbrick", "usr/bin/quickbrick", "755"],
     ["target/release/quickbrick-cli", "usr/bin/quickbrick-cli", "755"],
-    ["packaging/linux/quickbrick.desktop", "usr/share/applications/quickbrick.desktop", "644"],
-    ["packaging/linux/quickbrick.svg", "usr/share/icons/hicolor/scalable/apps/quickbrick.svg", "644"],
-    ["packaging/linux/quickbrick.xml", "usr/share/mime/packages/quickbrick.xml", "644"],
+    ["../../packaging/linux/quickbrick.desktop", "usr/share/applications/quickbrick.desktop", "644"],
+    ["../../packaging/linux/quickbrick.svg", "usr/share/icons/hicolor/scalable/apps/quickbrick.svg", "644"],
+    ["../../packaging/linux/quickbrick.xml", "usr/share/mime/packages/quickbrick.xml", "644"],
+    ["../../LICENSE-MIT", "usr/share/doc/quickbrick/LICENSE-MIT", "644"],
+    ["../../LICENSE-APACHE", "usr/share/doc/quickbrick/LICENSE-APACHE", "644"],
 ]
