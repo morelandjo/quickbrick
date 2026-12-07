@@ -27,6 +27,67 @@ pub enum StudLodMode {
     ForceOmitted,
 }
 
+/// World-space edge and conditional line vertices of the model's part instances, one
+/// contiguous run per instance in instance order.
+#[derive(Clone, Default)]
+pub struct LineSet {
+    pub edges: Vec<EdgeVertex>,
+    pub conds: Vec<ConditionalLineVertex>,
+    /// Per instance, the exclusive end offsets of its run in `edges` and `conds`.
+    pub ends: Vec<(usize, usize)>,
+}
+
+impl LineSet {
+    /// Close the current instance's run (everything pushed since the previous call).
+    pub fn end_instance(&mut self) {
+        self.ends.push((self.edges.len(), self.conds.len()));
+    }
+
+    /// Edge and conditional line runs of instance `i` (empty if out of range).
+    fn instance_runs(&self, i: usize) -> (&[EdgeVertex], &[ConditionalLineVertex]) {
+        let Some(&(edge_end, cond_end)) = self.ends.get(i) else {
+            return (&[], &[]);
+        };
+        let (edge_start, cond_start) = i
+            .checked_sub(1)
+            .and_then(|p| self.ends.get(p))
+            .copied()
+            .unwrap_or((0, 0));
+        (
+            self.edges.get(edge_start..edge_end).unwrap_or(&[]),
+            self.conds.get(cond_start..cond_end).unwrap_or(&[]),
+        )
+    }
+}
+
+/// Part lines at the two detail levels the stud LOD tiers need.
+///
+/// Flattening at `StudDetail::Simplified` and `StudDetail::Omitted` drops every edge and
+/// conditional line of male `stud*.dat` sub-files (the simplified prism has no lines), so both
+/// reduced tiers share one line set. Each instance draws `full` at the `Full` tier and `reduced`
+/// otherwise, so stud outlines never float above omitted studs and line cost drops with distance.
+#[derive(Clone, Default)]
+pub struct PartLines {
+    pub full: LineSet,
+    pub reduced: LineSet,
+}
+
+/// Append each part instance's lines to `edges`/`conds`: its `full` run when `is_full(i)`, its
+/// `reduced` run otherwise.
+pub fn assemble_part_lines(
+    lines: &PartLines,
+    is_full: impl Fn(usize) -> bool,
+    edges: &mut Vec<EdgeVertex>,
+    conds: &mut Vec<ConditionalLineVertex>,
+) {
+    for i in 0..lines.full.ends.len() {
+        let set = if is_full(i) { &lines.full } else { &lines.reduced };
+        let (e, c) = set.instance_runs(i);
+        edges.extend_from_slice(e);
+        conds.extend_from_slice(c);
+    }
+}
+
 /// CPU-side scene snapshot sent to the wgpu viewport callback each frame.
 #[derive(Clone, Default)]
 pub struct SceneData {
@@ -38,8 +99,10 @@ pub struct SceneData {
     pub mesh_vertices: Arc<Vec<Vec<MeshVertex>>>,
     /// Part instances whose `mesh_id` is the `Full` base index (`part_index * STUD_LOD_TIERS`).
     pub instances: Vec<RenderInstance>,
+    /// Overlay lines (selection highlight, gizmo, ghost outline), drawn at every LOD tier.
     pub edges: Vec<EdgeVertex>,
-    pub conds: Arc<Vec<ConditionalLineVertex>>,
+    /// Lines of the first `part_lines.full.ends.len()` part instances, chosen per LOD tier.
+    pub part_lines: Arc<PartLines>,
     pub model_center_xz: (f32, f32),
 }
 
@@ -104,6 +167,12 @@ pub struct ViewportResources {
     scene_instance_count: usize,
     /// Per-frame scratch buffer with per-instance LOD offsets applied.
     lod_instances: Vec<RenderInstance>,
+    /// Scene version, ground and per-instance "Full tier" flags the line buffers were last
+    /// uploaded for; lines are re-assembled only when one of them changes.
+    lines_uploaded: Option<(u64, GroundConfig)>,
+    line_tiers_uploaded: Vec<bool>,
+    /// Per-frame scratch buffer of per-instance "Full tier" flags.
+    line_tiers: Vec<bool>,
 }
 
 impl ViewportResources {
@@ -193,6 +262,9 @@ impl ViewportResources {
             instances: Vec::new(),
             scene_instance_count: 0,
             lod_instances: Vec::new(),
+            lines_uploaded: None,
+            line_tiers_uploaded: Vec::new(),
+            line_tiers: Vec::new(),
         }
     }
 
@@ -255,9 +327,9 @@ impl ViewportResources {
         self.blit_bind_group = Some(blit_bg);
     }
 
-    /// Upload meshes, instances and lines for `scene` with `ground`, only if either changed since
-    /// the last upload.
-    fn sync_scene(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, scene: &SceneData, ground: &GroundConfig) {
+    /// Upload meshes and instances for `scene` with `ground`, only if either changed since the
+    /// last upload. Lines are uploaded by [`Self::sync_lines`] once LOD tiers are known.
+    fn sync_scene(&mut self, device: &wgpu::Device, scene: &SceneData, ground: &GroundConfig) {
         let key = (scene.version, *ground);
         if self.uploaded == Some(key) {
             return;
@@ -297,11 +369,41 @@ impl ViewportResources {
             self.instances.push(instance);
         }
 
-        let mut edges = build_ground_grid_vertices(ground, cx, cz);
-        edges.extend_from_slice(&scene.edges);
-        self.lines.upload(device, queue, &edges, &scene.conds);
-
         self.uploaded = Some(key);
+    }
+
+    /// Upload ground, part and overlay lines, choosing each part instance's line set from its
+    /// resolved LOD tier in `lod_instances`. Re-assembles only when the scene, the ground or
+    /// any instance's tier changed since the last upload.
+    fn sync_lines(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, scene: &SceneData, ground: &GroundConfig) {
+        let part_count = scene.part_lines.full.ends.len().min(self.lod_instances.len());
+        self.line_tiers.clear();
+        self.line_tiers.extend(
+            self.lod_instances[..part_count]
+                .iter()
+                .zip(&self.instances)
+                .map(|(lod, base)| lod.mesh_id == base.mesh_id),
+        );
+        let key = (scene.version, *ground);
+        if self.lines_uploaded == Some(key) && self.line_tiers == self.line_tiers_uploaded {
+            return;
+        }
+
+        let (cx, cz) = scene.model_center_xz;
+        let mut edges = build_ground_grid_vertices(ground, cx, cz);
+        let mut conds = Vec::new();
+        let tiers = &self.line_tiers;
+        assemble_part_lines(
+            &scene.part_lines,
+            |i| tiers.get(i).copied().unwrap_or(true),
+            &mut edges,
+            &mut conds,
+        );
+        edges.extend_from_slice(&scene.edges);
+        self.lines.upload(device, queue, &edges, &conds);
+
+        self.lines_uploaded = Some(key);
+        std::mem::swap(&mut self.line_tiers_uploaded, &mut self.line_tiers);
     }
 }
 
@@ -373,7 +475,7 @@ impl egui_wgpu::CallbackTrait for ViewportCallback {
         let w = self.width.max(1);
         let h = self.height.max(1);
         res.ensure_targets(device, w, h);
-        res.sync_scene(device, queue, &self.scene, &self.ground);
+        res.sync_scene(device, &self.scene, &self.ground);
         resolve_lod_instances(
             &res.instances,
             res.scene_instance_count,
@@ -382,6 +484,7 @@ impl egui_wgpu::CallbackTrait for ViewportCallback {
             self.stud_lod,
             &mut res.lod_instances,
         );
+        res.sync_lines(device, queue, &self.scene, &self.ground);
 
         if let (Some(resolved_view), Some(msaa_view)) = (&res.resolved_view, &res.msaa_view) {
             res.instanced.render_scene(
@@ -479,5 +582,55 @@ mod tests {
         assert_eq!(out[0].mesh_id, 0);
         assert_eq!(out[1].mesh_id, 3);
         assert_eq!(out[2].mesh_id, 6);
+    }
+
+    #[test]
+    fn instances_below_full_tier_draw_reduced_lines_without_stud_outlines() {
+        let edge = |x: f32| EdgeVertex {
+            position: [x, 0.0, 0.0],
+            color: [0.0, 0.0, 0.0, 1.0],
+        };
+        let cond = |x: f32| {
+            ConditionalLineVertex::pair(
+                Vec3::new(x, 0.0, 0.0),
+                Vec3::new(x, 1.0, 0.0),
+                Vec3::ZERO,
+                Vec3::ONE,
+                [0.0; 4],
+            )
+        };
+        // Instance 0: body edge 1 + stud edge 2 + stud cond 3; instance 1: body edge 10 + stud edge 20.
+        let mut lines = PartLines::default();
+        lines.full.edges.extend([edge(1.0), edge(1.0), edge(2.0), edge(2.0)]);
+        lines.full.conds.extend(cond(3.0));
+        lines.full.end_instance();
+        lines
+            .full
+            .edges
+            .extend([edge(10.0), edge(10.0), edge(20.0), edge(20.0)]);
+        lines.full.end_instance();
+        lines.reduced.edges.extend([edge(1.0), edge(1.0)]);
+        lines.reduced.end_instance();
+        lines.reduced.edges.extend([edge(10.0), edge(10.0)]);
+        lines.reduced.end_instance();
+
+        let xs = |e: &[EdgeVertex]| e.iter().map(|v| v.position[0]).collect::<Vec<_>>();
+
+        let (mut edges, mut conds) = (Vec::new(), Vec::new());
+        assemble_part_lines(&lines, |_| true, &mut edges, &mut conds);
+        assert_eq!(xs(&edges), [1.0, 1.0, 2.0, 2.0, 10.0, 10.0, 20.0, 20.0]);
+        assert_eq!(conds.len(), 2);
+
+        // Instance 0 near (Full), instance 1 far (Simplified/Omitted): only 1 keeps stud lines.
+        let (mut edges, mut conds) = (Vec::new(), Vec::new());
+        assemble_part_lines(&lines, |i| i == 0, &mut edges, &mut conds);
+        assert_eq!(xs(&edges), [1.0, 1.0, 2.0, 2.0, 10.0, 10.0]);
+        assert_eq!(conds.len(), 2);
+
+        // Everything far: no stud edges or conditional lines remain.
+        let (mut edges, mut conds) = (Vec::new(), Vec::new());
+        assemble_part_lines(&lines, |_| false, &mut edges, &mut conds);
+        assert_eq!(xs(&edges), [1.0, 1.0, 10.0, 10.0]);
+        assert!(conds.is_empty());
     }
 }

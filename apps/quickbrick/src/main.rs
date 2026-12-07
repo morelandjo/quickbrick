@@ -42,7 +42,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use thumbnails::ThumbnailManager;
-use viewport::{STUD_LOD_TIERS, SceneData, StudLodMode, ViewportCallback, ViewportResources};
+use viewport::{LineSet, PartLines, STUD_LOD_TIERS, SceneData, StudLodMode, ViewportCallback, ViewportResources};
 use watcher::FileWatcher;
 
 /// Whether loading a model reframes the camera.
@@ -302,12 +302,17 @@ impl QuickBrickApp {
 
         let mut instances: Vec<RenderInstance> = Vec::with_capacity(self.model.len() + 1);
         let mut edges: Vec<EdgeVertex> = Vec::new();
-        let mut conds: Vec<ConditionalLineVertex> = Vec::new();
+        let mut part_lines = PartLines::default();
         let mut model_bounds: Option<(Vec3, Vec3)> = None;
 
         for placement in self.model.placements() {
             let key = placement.part.as_str().to_ascii_lowercase();
             let flattened = self.part_meshes.get(&key, self.library.as_ref());
+            // Lines without male-stud outlines, drawn when the instance's stud LOD tier is not
+            // `Full` (shared by `Simplified` and `Omitted`; see `PartLines`).
+            let reduced = self
+                .part_meshes
+                .get_lod(&key, StudDetail::Omitted, self.library.as_ref());
             let mesh_id = part_to_mesh.get(&key).copied().unwrap_or(0);
 
             let rgba = resolve_rgba(&self.colors, placement.color);
@@ -318,30 +323,22 @@ impl QuickBrickApp {
                 transform: placement.transform,
             });
 
+            push_part_lines(
+                &mut part_lines.full,
+                flattened.as_deref(),
+                placement.transform,
+                placement.color,
+                &self.colors,
+            );
+            push_part_lines(
+                &mut part_lines.reduced,
+                reduced.as_deref(),
+                placement.transform,
+                placement.color,
+                &self.colors,
+            );
+
             if let Some(mesh) = flattened.as_deref() {
-                for e in &mesh.edges {
-                    let color = line_rgba(&self.colors, e.color, e.main_color, placement.color);
-                    let v1 = placement.transform.transform_point3(e.v1);
-                    let v2 = placement.transform.transform_point3(e.v2);
-                    edges.push(EdgeVertex {
-                        position: v1.to_array(),
-                        color,
-                    });
-                    edges.push(EdgeVertex {
-                        position: v2.to_array(),
-                        color,
-                    });
-                }
-                for c in &mesh.optional_lines {
-                    let pair = ConditionalLineVertex::pair(
-                        placement.transform.transform_point3(c.v1),
-                        placement.transform.transform_point3(c.v2),
-                        placement.transform.transform_point3(c.c1),
-                        placement.transform.transform_point3(c.c2),
-                        line_rgba(&self.colors, c.color, c.main_color, placement.color),
-                    );
-                    conds.extend_from_slice(&pair);
-                }
                 if let Some((bmin, bmax)) = mesh.bounds {
                     let wmin = placement.transform.transform_point3(bmin);
                     let wmax = placement.transform.transform_point3(bmax);
@@ -401,7 +398,7 @@ impl QuickBrickApp {
             mesh_vertices,
             instances,
             edges,
-            conds: Arc::new(conds),
+            part_lines: Arc::new(part_lines),
             model_center_xz: center_xz,
         };
         self.push_ghost_overlay(&mut scene);
@@ -429,7 +426,7 @@ impl QuickBrickApp {
             mesh_vertices: Arc::clone(&self.scene.mesh_vertices),
             instances: self.scene.instances[..n_instances.min(self.scene.instances.len())].to_vec(),
             edges: self.scene.edges[..n_edges.min(self.scene.edges.len())].to_vec(),
-            conds: Arc::clone(&self.scene.conds),
+            part_lines: Arc::clone(&self.scene.part_lines),
             model_center_xz: self.scene.model_center_xz,
         };
         self.push_ghost_overlay(&mut scene);
@@ -734,6 +731,39 @@ impl QuickBrickApp {
             }
         }
     }
+}
+
+/// Append the world-space edges and conditional lines of `mesh` placed at `transform` in
+/// `color` to `set` as one instance run (an empty run when the part has no mesh).
+fn push_part_lines(
+    set: &mut LineSet,
+    mesh: Option<&FlattenedMesh>,
+    transform: Affine3A,
+    color: ColorId,
+    colors: &ColorTable,
+) {
+    if let Some(mesh) = mesh {
+        for e in &mesh.edges {
+            let rgba = line_rgba(colors, e.color, e.main_color, color);
+            for v in [e.v1, e.v2] {
+                set.edges.push(EdgeVertex {
+                    position: transform.transform_point3(v).to_array(),
+                    color: rgba,
+                });
+            }
+        }
+        for c in &mesh.optional_lines {
+            let pair = ConditionalLineVertex::pair(
+                transform.transform_point3(c.v1),
+                transform.transform_point3(c.v2),
+                transform.transform_point3(c.c1),
+                transform.transform_point3(c.c2),
+                line_rgba(colors, c.color, c.main_color, color),
+            );
+            set.conds.extend_from_slice(&pair);
+        }
+    }
+    set.end_instance();
 }
 
 /// Surface colour of a part placed in `color`.
@@ -1340,6 +1370,9 @@ mod tests {
         app.load_model_bytes(TWO_BRICKS.as_bytes(), Path::new("two.ldr"), CameraFit::KeepView);
         let base_instances = app.scene.instances.len();
         assert_eq!(base_instances, 2);
+        // One per-tier line run per model instance, in instance order (#19).
+        assert_eq!(app.scene.part_lines.full.ends.len(), base_instances);
+        assert_eq!(app.scene.part_lines.reduced.ends.len(), base_instances);
 
         app.ghost = Some(GhostPlacement::new("3001.dat".to_owned(), GridMode::MediumPlate));
         app.refresh_ghost();
