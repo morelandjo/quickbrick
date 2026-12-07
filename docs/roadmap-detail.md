@@ -68,7 +68,11 @@ gizmos). M5 only needs core commands, so the CLI half can start after M1.
     - **Full studs** (700 tris/brick, 3.50M tris total): **182.3 fps** (30 frames in 164.6 ms).
     - **Simplified studs** (444 tris/brick, 2.22M tris total, −36.6%): **286.6 fps** (30 frames in 104.7 ms, 1.57×).
     - **Omitted studs** (316 tris/brick, 1.58M tris total, −54.9%): **393.1 fps** (30 frames in 76.3 ms, 2.16×).
-    - (Synthetic box-brick baseline: 2,286.3 fps / 13.1 ms for 30 frames; all tiers exceed the 60 fps target.)
+    - (Synthetic box-brick baseline: 2,286.3 fps / 13.1 ms for 30 frames).
+    - Caveats: these figures count triangles only (no edge or conditional-line pass); the scene is synthetic
+      (5,000 instances built in the benchmark), not an MPD loaded through the app; and they were measured on an
+      AMD Ryzen 7 7800X3D integrated GPU (RADV), not the Intel iGPU named in the exit criterion. The Intel iGPU
+      figure is unmeasured, and the exit criterion is not claimed as met.
   - Runs on Vulkan, Metal and D3D12 adapters from at least three vendors, with GL as a fallback (checked by testers; tracked in #20).
   - Measured release binary sizes (Linux x86_64, `lto = "fat"`, `strip = true`, 2026-12-07):
     `quickbrick` **13 MB**, `quickbrick-cli` **6.2 MB** (budget: keep GUI ≤ 20 MB, CLI ≤ 10 MB).
