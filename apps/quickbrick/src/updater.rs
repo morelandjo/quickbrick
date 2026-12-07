@@ -570,16 +570,17 @@ impl Drop for PrivateDir {
     }
 }
 
-/// Base directory for the private staging dir: `$XDG_RUNTIME_DIR` when set and absolute, else the
-/// user cache dir (`$XDG_CACHE_HOME` or `$HOME/.cache`), else the system temp dir.
+/// Base directory for the private staging dir: the user cache dir (`$XDG_CACHE_HOME` or
+/// `$HOME/.cache`) on disk, else `$XDG_RUNTIME_DIR`, else the system temp dir. The runtime dir is
+/// usually a small RAM-backed tmpfs, so it is only a fallback for the tarball plus its extraction.
 fn staging_base_dir() -> PathBuf {
     let absolute = |name: &str| std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute());
-    if let Some(runtime) = absolute("XDG_RUNTIME_DIR").filter(|p| p.is_dir()) {
-        return runtime;
-    }
     let cache = absolute("XDG_CACHE_HOME").or_else(|| absolute("HOME").map(|h| h.join(".cache")));
     if let Some(cache) = cache.filter(|c| fs::create_dir_all(c).is_ok()) {
         return cache;
+    }
+    if let Some(runtime) = absolute("XDG_RUNTIME_DIR").filter(|p| p.is_dir()) {
+        return runtime;
     }
     std::env::temp_dir()
 }
