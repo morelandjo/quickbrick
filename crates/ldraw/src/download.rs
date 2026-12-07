@@ -4,6 +4,7 @@ use crate::library::{LibraryError, LibrarySource};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use thiserror::Error;
 
@@ -46,6 +47,9 @@ pub enum DownloadError {
     CorruptArchive(String),
     #[error("library error: {0}")]
     Library(#[from] LibraryError),
+    /// The caller's cancel flag was set. Any `.part` file is left in place so a later call resumes.
+    #[error("download cancelled")]
+    Cancelled,
 }
 
 /// Outcome of a completed download.
@@ -66,7 +70,23 @@ pub struct DownloadResult {
 /// `Range` (200), answers 416 for a `.part` that does not verify, or returns a mismatched
 /// `Content-Range` causes the `.part` file to be discarded and the download restarted from zero
 /// (at most once per call).
-pub fn download_zip_resumable<F>(url: &str, dest: &Path, mut on_progress: F) -> Result<DownloadResult, DownloadError>
+pub fn download_zip_resumable<F>(url: &str, dest: &Path, on_progress: F) -> Result<DownloadResult, DownloadError>
+where
+    F: FnMut(DownloadProgress),
+{
+    download_zip_resumable_cancellable(url, dest, &AtomicBool::new(false), on_progress)
+}
+
+/// [`download_zip_resumable`] with a cancel flag. The flag is checked before each request and
+/// between body reads; once set, the call returns [`DownloadError::Cancelled`] and leaves the
+/// `.part` file (and its validator) in place so a later call can resume. A read that is already
+/// blocked waits for data or its per-read timeout before the flag is seen.
+pub fn download_zip_resumable_cancellable<F>(
+    url: &str,
+    dest: &Path,
+    cancel: &AtomicBool,
+    mut on_progress: F,
+) -> Result<DownloadResult, DownloadError>
 where
     F: FnMut(DownloadProgress),
 {
@@ -82,7 +102,10 @@ where
     // First attempt may resume; if the server's answer is unusable for resuming, discard the
     // partial file and try exactly once more from zero.
     for _ in 0..2 {
-        match attempt_download(&agent, url, &paths, &mut on_progress)? {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(DownloadError::Cancelled);
+        }
+        match attempt_download(&agent, url, &paths, cancel, &mut on_progress)? {
             Attempt::Done(result) => return Ok(result),
             Attempt::Restart => paths.discard(),
         }
@@ -135,6 +158,7 @@ fn attempt_download<F>(
     agent: &ureq::Agent,
     url: &str,
     paths: &PartPaths,
+    cancel: &AtomicBool,
     on_progress: &mut F,
 ) -> Result<Attempt, DownloadError>
 where
@@ -153,7 +177,7 @@ where
     let response = req.call().map_err(|e| DownloadError::Http(e.to_string()))?;
     let status = response.status().as_u16();
 
-    let (resumed, mut downloaded, total_bytes, mut out) = match status {
+    let (resumed, start, total_bytes, mut out) = match status {
         206 => {
             let Some(range) = parse_content_range(&response) else {
                 return Ok(Attempt::Restart);
@@ -202,22 +226,12 @@ where
     };
 
     let mut reader = response.into_body().into_reader();
-    let mut buf = [0u8; 64 * 1024];
-
-    loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        out.write_all(&buf[..n])?;
-        downloaded = downloaded.saturating_add(n as u64);
-        on_progress(DownloadProgress {
-            downloaded_bytes: downloaded,
-            total_bytes,
-        });
-    }
-    out.flush()?;
+    let copied = copy_with_progress(&mut reader, &mut out, start, total_bytes, cancel, on_progress);
+    // Flush whatever was written even when cancelled, so the `.part` file can be resumed.
+    let flushed = out.flush();
     drop(out);
+    let downloaded = copied?;
+    flushed?;
 
     // If the server gave an exact length, verify we received the full byte count
     // (leave `.part` intact on short reads so a subsequent call can resume).
@@ -237,6 +251,40 @@ where
         bytes: downloaded,
         resumed,
     }))
+}
+
+/// Copy `reader` into `out`, reporting progress after each chunk and checking `cancel` before
+/// each read. Returns the running byte count (`start` plus bytes copied).
+fn copy_with_progress<R, W, F>(
+    reader: &mut R,
+    out: &mut W,
+    start: u64,
+    total_bytes: Option<u64>,
+    cancel: &AtomicBool,
+    on_progress: &mut F,
+) -> Result<u64, DownloadError>
+where
+    R: Read + ?Sized,
+    W: Write + ?Sized,
+    F: FnMut(DownloadProgress),
+{
+    let mut downloaded = start;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(DownloadError::Cancelled);
+        }
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            return Ok(downloaded);
+        }
+        out.write_all(&buf[..n])?;
+        downloaded = downloaded.saturating_add(n as u64);
+        on_progress(DownloadProgress {
+            downloaded_bytes: downloaded,
+            total_bytes,
+        });
+    }
 }
 
 /// Download the official LDraw `complete.zip` into `dest_dir/complete.zip`.
@@ -386,7 +434,62 @@ fn verify_zip(path: &Path) -> Result<(), DownloadError> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
     use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn copy_stops_when_cancel_is_set_during_transfer() {
+        let data = vec![7u8; 200 * 1024];
+        let mut reader = Cursor::new(data);
+        let mut out = Vec::new();
+        let cancel = AtomicBool::new(false);
+        let mut seen = Vec::new();
+        let result = copy_with_progress(&mut reader, &mut out, 10, None, &cancel, &mut |p: DownloadProgress| {
+            seen.push(p.downloaded_bytes);
+            cancel.store(true, Ordering::Relaxed);
+        });
+        assert!(matches!(result, Err(DownloadError::Cancelled)));
+        assert_eq!(seen, vec![10 + 64 * 1024]);
+        // The chunk read before the flag was seen is kept, so a resume continues from it.
+        assert_eq!(out.len(), 64 * 1024);
+    }
+
+    #[test]
+    fn copy_without_cancel_copies_everything() {
+        let data = vec![1u8; 100 * 1024 + 3];
+        let mut out = Vec::new();
+        let n = copy_with_progress(
+            &mut Cursor::new(data.clone()),
+            &mut out,
+            0,
+            Some(data.len() as u64),
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(n, data.len() as u64);
+        assert_eq!(out, data);
+    }
+
+    #[test]
+    fn cancelled_download_keeps_part_file_and_makes_no_request() {
+        let dir = std::env::temp_dir().join(format!("quickbrick-dl-cancel-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("complete.zip");
+        let part = path_with_suffix(&dest, ".part");
+        fs::write(&part, b"partial bytes").unwrap();
+
+        // The flag is checked before any request, so this unroutable URL is never contacted.
+        let cancel = AtomicBool::new(true);
+        let result = download_zip_resumable_cancellable("http://127.0.0.1:9/complete.zip", &dest, &cancel, |_| {});
+        assert!(matches!(result, Err(DownloadError::Cancelled)));
+        assert_eq!(fs::read(&part).unwrap(), b"partial bytes");
+        assert!(!dest.exists());
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn parses_content_range() {

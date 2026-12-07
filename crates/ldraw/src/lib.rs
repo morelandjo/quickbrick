@@ -22,7 +22,8 @@ pub use cache::{BakeStats, BakedMeshCache, default_mesh_cache_dir};
 pub use color::{color_table_from_document, parse_ldconfig_bytes, parse_ldconfig_str};
 pub use download::{
     DownloadError, DownloadProgress, DownloadResult, LDCAD_SHADOW_ZIP_URL, LDRAW_COMPLETE_ZIP_URL,
-    download_ldraw_library, download_shadow_library, download_zip_resumable, use_existing_library,
+    download_ldraw_library, download_shadow_library, download_zip_resumable, download_zip_resumable_cancellable,
+    use_existing_library,
 };
 pub use error::{ParseError, ParseErrorKind};
 pub use flatten::{

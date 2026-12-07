@@ -1,3 +1,4 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
 //! QuickBrick desktop app (layer 3).
 //!
 //! Renders LDraw models through an `egui_wgpu` paint callback (#16) with ground grid/baseplate
@@ -154,13 +155,32 @@ impl QuickBrickApp {
             render_state.renderer.write().callback_resources.insert(resources);
         }
 
-        let library = locate_library(None).and_then(|src| PartIndex::build(src).ok());
-        let colors = library
-            .as_ref()
-            .and_then(|idx| idx.load_color_table().ok())
-            .unwrap_or_default();
+        // A path the user loaded earlier wins; a stale or missing one falls back silently.
+        let source = library_setup::remembered_path_file()
+            .and_then(|file| library_setup::read_remembered_path(&file))
+            .and_then(|path| locate_library(Some(&path)))
+            .or_else(|| locate_library(None));
+        let source_path = source.as_ref().map(|src| src.path().to_path_buf());
+        let library = source.and_then(|src| PartIndex::build(src).ok());
+        let (colors, color_warning) = match library.as_ref().map(PartIndex::load_color_table) {
+            Some(Ok(colors)) => (colors, None),
+            Some(Err(err)) => (
+                ColorTable::default(),
+                Some(format!(
+                    "could not read LDConfig.ldr colours ({err}); using default colours"
+                )),
+            ),
+            None => (ColorTable::default(), None),
+        };
 
+        let library_loaded = library.is_some();
         let mut app = Self::with_library(library, colors, cc.egui_ctx.clone());
+        if library_loaded {
+            app.library_setup.set_loaded_path(source_path);
+        }
+        if let Some(warning) = color_warning {
+            app.status_message = format!("Warning: {warning}");
+        }
 
         if let Some(path) = initial_file {
             app.open_path_input = path.display().to_string();
@@ -723,10 +743,20 @@ impl QuickBrickApp {
         self.scene_mesh_keys.clear();
         self.mark_model_changed();
         self.rebuild_scene();
-        self.status_message = format!(
+        let mut message = format!(
             "Loaded LDraw library ({count} parts) from {}",
             loaded.source_path.display()
         );
+        if let Some(warning) = &loaded.warning {
+            message.push_str(&format!(". Warning: {warning}"));
+        }
+        if let Some(file) = library_setup::remembered_path_file()
+            && let Err(err) = library_setup::write_remembered_path(&file, &loaded.source_path)
+        {
+            message.push_str(&format!(". Warning: could not remember the library path ({err})"));
+        }
+        self.status_message = message;
+        self.library_setup.set_loaded_path(Some(loaded.source_path));
     }
 
     /// Save the model to the file it was loaded from. Does nothing (beyond a status message) when
@@ -1330,12 +1360,28 @@ fn main() -> anyhow::Result<()> {
             .with_inner_size([1280.0, 800.0]),
         ..Default::default()
     };
-    eframe::run_native(
+    let result = eframe::run_native(
         "QuickBrick",
         options,
         Box::new(move |cc| Ok(Box::new(QuickBrickApp::new(cc, initial_file)))),
     )
-    .map_err(|e| anyhow::anyhow!("failed to run QuickBrick: {e}"))
+    .map_err(|e| anyhow::anyhow!("failed to run QuickBrick: {e}"));
+    if let Err(err) = &result {
+        // A Windows GUI-subsystem build has no console, so stderr is lost there: also leave the
+        // error in a log file the user can find.
+        write_startup_error_log(&format!("{err:#}"));
+    }
+    result
+}
+
+/// Best-effort: write a fatal startup error to `<data dir>/quickbrick/quickbrick-error.log`.
+fn write_startup_error_log(message: &str) {
+    let Some(dir) = quickbrick_ldraw::default_user_library_dir().and_then(|d| d.parent().map(Path::to_path_buf)) else {
+        return;
+    };
+    if fs::create_dir_all(&dir).is_ok() {
+        let _ = fs::write(dir.join("quickbrick-error.log"), format!("{message}\n"));
+    }
 }
 
 #[cfg(test)]

@@ -1,23 +1,34 @@
 //! First-run LDraw parts library download and path-selection UI.
 //!
 //! Runs downloads and ZIP indexing on a background thread so the viewport stays responsive,
-//! reusing `quickbrick_ldraw::download_zip_resumable` (resumable `.part` transfers + CRC check).
+//! reusing `quickbrick_ldraw::download_zip_resumable_cancellable` (resumable `.part` transfers +
+//! CRC check). The last successfully loaded library path is remembered in a small text file
+//! (`<data dir>/quickbrick/library-path.txt`) so it is found again on the next start.
 
 use eframe::egui;
 use quickbrick_core::ColorTable;
 use quickbrick_ldraw::{
-    DownloadProgress, LDRAW_COMPLETE_ZIP_URL, LibrarySource, PartIndex, default_user_library_path,
-    download_zip_resumable,
+    DownloadError, DownloadProgress, LDRAW_COMPLETE_ZIP_URL, LibrarySource, PartIndex, default_user_library_dir,
+    default_user_library_path, download_zip_resumable_cancellable,
 };
-use std::path::PathBuf;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
+
+/// File name (in the per-user QuickBrick data dir) that remembers the last loaded library path.
+const REMEMBERED_PATH_FILE: &str = "library-path.txt";
 
 /// A ready-to-use LDraw library produced by the background setup worker.
 pub struct LoadedLibrary {
     pub index: PartIndex,
     pub colors: ColorTable,
     pub source_path: PathBuf,
+    /// Non-fatal problem found while loading (for example an unreadable `LDConfig.ldr`).
+    pub warning: Option<String>,
 }
 
 /// Visible progress/error state of [`LibrarySetup`].
@@ -33,6 +44,8 @@ pub enum LibrarySetupStatus {
     Indexing {
         path: PathBuf,
     },
+    /// The user cancelled a download; the `.part` file is kept so the next download resumes.
+    Cancelled,
     Failed(String),
 }
 
@@ -40,6 +53,7 @@ enum SetupEvent {
     Progress(DownloadProgress),
     Indexing(PathBuf),
     Ready(Box<LoadedLibrary>),
+    Cancelled,
     Failed(String),
 }
 
@@ -50,11 +64,37 @@ pub struct LibrarySetup {
     path_input: String,
     rx: Option<mpsc::Receiver<SetupEvent>>,
     window_open: bool,
+    /// Cancel flag shared with the running download thread (a fresh one per download).
+    cancel: Arc<AtomicBool>,
+    /// Path of the library currently loaded in the app, if any.
+    loaded_path: Option<PathBuf>,
+    /// The user clicked "Re-download" and has not yet confirmed or backed out.
+    confirm_redownload: bool,
 }
 
 impl LibrarySetup {
     pub fn open_window(&mut self) {
         self.window_open = true;
+        self.confirm_redownload = false;
+    }
+
+    /// Record which library the app has loaded, shown in the dialog.
+    pub fn set_loaded_path(&mut self, path: Option<PathBuf>) {
+        self.loaded_path = path;
+    }
+
+    /// Ask the running download to stop. It stops between reads and keeps the `.part` file.
+    pub fn request_cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    fn cancel_requested(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
+    /// True when a download would replace a library the user already has.
+    fn library_exists(&self) -> bool {
+        self.loaded_path.is_some() || Self::default_download_path().exists()
     }
 
     pub fn is_busy(&self) -> bool {
@@ -96,6 +136,10 @@ impl LibrarySetup {
                         ready = Some(*loaded);
                         finished = true;
                     }
+                    SetupEvent::Cancelled => {
+                        self.status = LibrarySetupStatus::Cancelled;
+                        finished = true;
+                    }
                     SetupEvent::Failed(msg) => {
                         self.status = LibrarySetupStatus::Failed(msg);
                         finished = true;
@@ -118,6 +162,9 @@ impl LibrarySetup {
         let dest = Self::default_download_path();
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
+        self.confirm_redownload = false;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel = Arc::clone(&cancel);
         self.status = LibrarySetupStatus::Downloading {
             downloaded_bytes: 0,
             total_bytes: None,
@@ -127,7 +174,7 @@ impl LibrarySetup {
         thread::spawn(move || {
             let progress_tx = tx.clone();
             let progress_ctx = egui_ctx.clone();
-            let result = download_zip_resumable(LDRAW_COMPLETE_ZIP_URL, &dest, move |p| {
+            let result = download_zip_resumable_cancellable(LDRAW_COMPLETE_ZIP_URL, &dest, &cancel, move |p| {
                 let _ = progress_tx.send(SetupEvent::Progress(p));
                 progress_ctx.request_repaint();
             });
@@ -137,9 +184,13 @@ impl LibrarySetup {
                     egui_ctx.request_repaint();
                     index_and_send(LibrarySource::Zip(dl.path), &tx, &egui_ctx);
                 }
+                Err(DownloadError::Cancelled) => {
+                    let _ = tx.send(SetupEvent::Cancelled);
+                    egui_ctx.request_repaint();
+                }
                 Err(err) => {
                     let _ = tx.send(SetupEvent::Failed(format!(
-                        "Download failed: {err}. Click Download again to resume."
+                        "Download failed: {err}. Click Retry Download to resume."
                     )));
                     egui_ctx.request_repaint();
                 }
@@ -170,16 +221,28 @@ impl LibrarySetup {
         let egui_ctx = ui.ctx().clone();
         ui.heading("LDraw Parts Library");
         ui.add_space(4.0);
-        ui.label("QuickBrick uses the official LDraw parts library (~130 MB, CC BY 4.0) for parts and meshes.");
+        ui.label(
+            "QuickBrick uses the official LDraw parts library (~130 MB, CC BY 4.0 / CC BY 2.0 (older parts)) \
+             for parts and meshes.",
+        );
+        ui.add_space(4.0);
+        match &self.loaded_path {
+            Some(path) => ui.small(format!("Current library: {}", path.display())),
+            None => ui.small("No library loaded"),
+        };
         ui.add_space(6.0);
 
         match &self.status {
             LibrarySetupStatus::Idle => {
-                let dest = Self::default_download_path();
-                if ui.button("Download Official LDraw Library").clicked() {
+                self.ui_download_button(ui, &egui_ctx);
+                self.ui_existing_path(ui, &egui_ctx);
+            }
+            LibrarySetupStatus::Cancelled => {
+                ui.label("Download cancelled");
+                ui.add_space(4.0);
+                if ui.button("Resume Download").clicked() {
                     self.start_download(egui_ctx.clone());
                 }
-                ui.small(format!("Saves to {}", dest.display()));
                 self.ui_existing_path(ui, &egui_ctx);
             }
             LibrarySetupStatus::Downloading {
@@ -205,6 +268,12 @@ impl LibrarySetup {
                     });
                 }
                 ui.small(format!("Destination: {}", dest.display()));
+                ui.add_space(4.0);
+                if self.cancel_requested() {
+                    ui.add_enabled(false, egui::Button::new("Cancelling..."));
+                } else if ui.button("Cancel").clicked() {
+                    self.request_cancel();
+                }
             }
             LibrarySetupStatus::Indexing { path } => {
                 ui.horizontal(|ui| {
@@ -241,6 +310,34 @@ impl LibrarySetup {
         self.window_open = open;
     }
 
+    /// One-click download on first run; a confirm step when a library already exists.
+    fn ui_download_button(&mut self, ui: &mut egui::Ui, egui_ctx: &egui::Context) {
+        let dest = Self::default_download_path();
+        if !self.library_exists() {
+            if ui.button("Download Official LDraw Library").clicked() {
+                self.start_download(egui_ctx.clone());
+            }
+        } else if !self.confirm_redownload {
+            if ui.button("Re-download Official LDraw Library").clicked() {
+                self.confirm_redownload = true;
+            }
+        } else {
+            ui.label(format!(
+                "This downloads ~130 MB again and replaces {} when it finishes.",
+                dest.display()
+            ));
+            ui.horizontal(|ui| {
+                if ui.button("Confirm re-download").clicked() {
+                    self.start_download(egui_ctx.clone());
+                }
+                if ui.button("Keep current library").clicked() {
+                    self.confirm_redownload = false;
+                }
+            });
+        }
+        ui.small(format!("Saves to {}", dest.display()));
+    }
+
     fn ui_existing_path(&mut self, ui: &mut egui::Ui, egui_ctx: &egui::Context) {
         ui.add_space(8.0);
         ui.separator();
@@ -266,11 +363,20 @@ fn index_and_send(source: LibrarySource, tx: &mpsc::Sender<SetupEvent>, egui_ctx
     let source_path = source.path().to_path_buf();
     match PartIndex::build(source) {
         Ok(index) => {
-            let colors = index.load_color_table().unwrap_or_default();
+            let (colors, warning) = match index.load_color_table() {
+                Ok(colors) => (colors, None),
+                Err(err) => (
+                    ColorTable::default(),
+                    Some(format!(
+                        "could not read LDConfig.ldr colours ({err}); using default colours"
+                    )),
+                ),
+            };
             let _ = tx.send(SetupEvent::Ready(Box::new(LoadedLibrary {
                 index,
                 colors,
                 source_path,
+                warning,
             })));
         }
         Err(err) => {
@@ -278,6 +384,42 @@ fn index_and_send(source: LibrarySource, tx: &mpsc::Sender<SetupEvent>, egui_ctx
         }
     }
     egui_ctx.request_repaint();
+}
+
+/// Location of the file that remembers the last loaded library path, next to the default
+/// library dir (`<data dir>/quickbrick/library-path.txt`).
+pub fn remembered_path_file() -> Option<PathBuf> {
+    let library_dir = default_user_library_dir()?;
+    Some(library_dir.parent()?.join(REMEMBERED_PATH_FILE))
+}
+
+/// Read a remembered library path. Returns `None` when the file is missing, empty or unreadable,
+/// or when the remembered path no longer exists, so the caller falls back silently.
+pub fn read_remembered_path(file: &Path) -> Option<PathBuf> {
+    let text = fs::read_to_string(file).ok()?;
+    let line = text.lines().next()?.trim();
+    if line.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(line);
+    path.exists().then_some(path)
+}
+
+/// Remember `path` (made absolute) in `file`, creating the parent directory if needed.
+pub fn write_remembered_path(file: &Path, path: &Path) -> io::Result<()> {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let Some(text) = absolute.to_str() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "library path is not valid UTF-8",
+        ));
+    };
+    if let Some(parent) = file.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(file, format!("{text}\n"))
 }
 
 fn bytes_to_mib(bytes: u64) -> f64 {
@@ -324,8 +466,43 @@ mod tests {
 
         let loaded = loaded.expect("background loader should finish within 5s");
         assert_eq!(loaded.index.len(), 1);
+        assert!(loaded.warning.is_none());
         assert!(!setup.is_busy());
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn remembered_path_round_trips_and_ignores_missing_targets() {
+        let dir = std::env::temp_dir().join(format!("quickbrick-remember-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let file = dir.join("nested").join(REMEMBERED_PATH_FILE);
+        let library = dir.join("complete.zip");
+
+        // No file yet: nothing remembered.
+        assert_eq!(read_remembered_path(&file), None);
+
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&library, b"zip").unwrap();
+        write_remembered_path(&file, &library).unwrap();
+        assert_eq!(read_remembered_path(&file), Some(library.clone()));
+
+        // A remembered path that no longer exists falls back to None.
+        fs::remove_file(&library).unwrap();
+        assert_eq!(read_remembered_path(&file), None);
+
+        // Empty file: nothing remembered.
+        fs::write(&file, "  \n").unwrap();
+        assert_eq!(read_remembered_path(&file), None);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cancel_request_sets_shared_flag() {
+        let setup = LibrarySetup::default();
+        assert!(!setup.cancel_requested());
+        setup.request_cancel();
+        assert!(setup.cancel_requested());
     }
 }
