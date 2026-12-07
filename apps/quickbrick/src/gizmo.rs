@@ -35,6 +35,12 @@ pub fn ring_radius(handle_len: f32) -> f32 {
     handle_len * 0.85
 }
 
+/// Length from the gizmo centre to the drawn Move arrow tip for handle length `handle_len`.
+/// Drawing and picking both use it, so a click on the arrowhead picks the axis.
+fn move_arrow_len(handle_len: f32) -> f32 {
+    handle_len * 1.06
+}
+
 /// Pick tolerance (LDU) for a gizmo of handle length `handle_len`.
 fn pick_tolerance(handle_len: f32) -> f32 {
     (handle_len * 0.16).max(4.0)
@@ -284,12 +290,14 @@ pub fn pick_gizmo_axis(mode: GizmoMode, ray: &Ray, center: Vec3, handle_len: f32
     }
 }
 
-/// Closest straight axis handle within the pick tolerance of `ray`.
+/// Closest straight axis handle (shaft and arrowhead, up to the drawn tip) within the pick
+/// tolerance of `ray`.
 fn pick_move_handle(ray: &Ray, center: Vec3, handle_len: f32) -> Option<GizmoAxis> {
     let threshold = pick_tolerance(handle_len);
+    let arrow_len = move_arrow_len(handle_len);
     let mut best: Option<(f32, GizmoAxis)> = None;
     for axis in AXES {
-        let end = center + axis.direction() * handle_len;
+        let end = center + axis.direction() * arrow_len;
         let (dist, _) = ray_segment_closest(ray, center, end);
         if dist <= threshold && best.is_none_or(|(b, _)| dist < b) {
             best = Some((dist, axis));
@@ -324,17 +332,7 @@ fn pick_rotate_ring(ray: &Ray, center: Vec3, handle_len: f32) -> Option<GizmoAxi
     // (ray_t, dist_to_ring, axis)
     let mut best: Option<(f32, f32, GizmoAxis)> = None;
     let mut consider = |t: f32, dist: f32, axis: GizmoAxis| {
-        let better = match best {
-            None => true,
-            Some((bt, bdist, _)) => {
-                if (t - bt).abs() <= tol {
-                    dist < bdist
-                } else {
-                    t < bt
-                }
-            }
-        };
-        if better {
+        if rotate_candidate_wins((t, dist), best.map(|(bt, bdist, _)| (bt, bdist)), tol) {
             best = Some((t, dist, axis));
         }
     };
@@ -368,6 +366,18 @@ fn pick_rotate_ring(ray: &Ray, center: Vec3, handle_len: f32) -> Option<GizmoAxi
         }
     }
     best.map(|(_, _, a)| a)
+}
+
+/// Rotate-pick tie-break: whether candidate `(ray_t, dist)` beats the current `best`. A hit
+/// nearer along the ray wins, unless both are within `tol` in depth, in which case the smaller
+/// perpendicular distance wins.
+fn rotate_candidate_wins(candidate: (f32, f32), best: Option<(f32, f32)>, tol: f32) -> bool {
+    let (t, dist) = candidate;
+    match best {
+        None => true,
+        Some((bt, bdist)) if (t - bt).abs() <= tol => dist < bdist,
+        Some((bt, _)) => t < bt,
+    }
 }
 
 /// Two orthonormal vectors spanning the plane of `axis`'s rotate ring.
@@ -438,7 +448,7 @@ pub fn build_gizmo_meshes(
                 let shaft_r = handle_len * if active { 0.032 } else { 0.024 };
                 let shaft_end = center + dir * (handle_len * 0.82);
                 let head_r = handle_len * if active { 0.088 } else { 0.072 };
-                let head_tip = center + dir * (handle_len * 1.06);
+                let head_tip = center + dir * move_arrow_len(handle_len);
 
                 let mut verts = Vec::new();
                 push_cylinder(&mut verts, center, shaft_end, u, v, shaft_r, CONE_SIDES);
@@ -810,5 +820,118 @@ mod tests {
         assert!(gizmo.drag.is_none());
         assert_eq!(model.get(id1).unwrap().transform, start[0]);
         assert_eq!(model.get(id2).unwrap().transform, start[1]);
+    }
+
+    /// Farthest extent of the drawn Move arrow for `axis` along that axis.
+    fn drawn_arrow_extent(axis: GizmoAxis, handle_len: f32) -> f32 {
+        let meshes = build_gizmo_meshes(GizmoMode::Move, Vec3::ZERO, handle_len, None);
+        let idx = AXES.iter().position(|&a| a == axis).unwrap();
+        meshes[idx]
+            .0
+            .iter()
+            .map(|v| Vec3::from_array(v.position).dot(axis.direction()))
+            .fold(f32::MIN, f32::max)
+    }
+
+    #[test]
+    fn move_pick_length_matches_the_drawn_arrow_tip() {
+        let handle_len = 60.0;
+        let tol = pick_tolerance(handle_len);
+        for axis in AXES {
+            let tip = drawn_arrow_extent(axis, handle_len);
+            assert!((tip - move_arrow_len(handle_len)).abs() < 1e-3, "{axis:?} tip {tip}");
+            // Camera looking along a direction perpendicular to the axis.
+            let view = if axis == GizmoAxis::Z { Vec3::NEG_X } else { Vec3::NEG_Z };
+            let ray_at = |along: f32| {
+                let p = axis.direction() * along;
+                Ray::new(p - view * 400.0, view)
+            };
+            // On the drawn tip, and just beyond it within the pick tolerance.
+            assert_eq!(
+                pick_gizmo_axis(GizmoMode::Move, &ray_at(tip), Vec3::ZERO, handle_len),
+                Some(axis)
+            );
+            // 0.9 * tol past the tip is more than tol past `handle_len`, so the old pick length
+            // (`handle_len`) missed this click.
+            let near = tip + 0.9 * tol;
+            assert!(near - handle_len > tol);
+            assert_eq!(
+                pick_gizmo_axis(GizmoMode::Move, &ray_at(near), Vec3::ZERO, handle_len),
+                Some(axis)
+            );
+            // Beyond the tolerance past the drawn tip: no pick.
+            assert_eq!(
+                pick_gizmo_axis(GizmoMode::Move, &ray_at(tip + 1.1 * tol), Vec3::ZERO, handle_len),
+                None
+            );
+        }
+    }
+
+    /// Ray through `on_axis_side + axis * offset` that crosses `axis`'s ring plane obliquely,
+    /// travelling outward along `radial` (`|cos|` to the ring normal of 0.25, above
+    /// `EDGE_ON_COS`), so its plane hit lands outside the ring's pick band.
+    fn oblique_ray_past(point: Vec3, axis: GizmoAxis, radial: Vec3, offset: f32) -> Ray {
+        let n = axis.direction();
+        let dir = (-n * 0.25 + radial * 0.25_f32.mul_add(-0.25, 1.0).sqrt()).normalize();
+        let through = point + n * offset;
+        Ray::new(through - dir * 400.0, dir)
+    }
+
+    #[test]
+    fn rotate_grab_handle_is_pickable_where_the_ring_alone_misses() {
+        let handle_len = 60.0;
+        let radius = ring_radius(handle_len);
+        for axis in AXES {
+            let (hpos, radial, _) = rotate_handle_pos(axis, Vec3::ZERO, radius);
+            // 5 LDU off the ring plane at the handle: within the handle tolerance (6.6 LDU here),
+            // while the oblique ray's plane hit is about 19 LDU outside the ring.
+            let ray = oblique_ray_past(hpos, axis, radial, 5.0);
+            assert_eq!(
+                pick_gizmo_axis(GizmoMode::Rotate, &ray, Vec3::ZERO, handle_len),
+                Some(axis),
+                "{axis:?} handle"
+            );
+            // The same construction on the opposite side of the ring, where there is no handle,
+            // picks nothing: the handle, not the ring, made the pick above.
+            let opposite = oblique_ray_past(-hpos, axis, -radial, 5.0);
+            assert_eq!(
+                pick_gizmo_axis(GizmoMode::Rotate, &opposite, Vec3::ZERO, handle_len),
+                None,
+                "{axis:?} no handle"
+            );
+        }
+    }
+
+    #[test]
+    fn rotate_handle_click_on_its_centre_picks_its_axis() {
+        let handle_len = 60.0;
+        let radius = ring_radius(handle_len);
+        for axis in AXES {
+            let (hpos, _, _) = rotate_handle_pos(axis, Vec3::ZERO, radius);
+            // Look at the handle along its ring's normal (face-on to that ring).
+            let dir = -axis.direction();
+            let ray = Ray::new(hpos - dir * 400.0, dir);
+            assert_eq!(
+                pick_gizmo_axis(GizmoMode::Rotate, &ray, Vec3::ZERO, handle_len),
+                Some(axis)
+            );
+        }
+    }
+
+    #[test]
+    fn rotate_pick_tie_break_prefers_nearer_then_closer_to_ring() {
+        let tol = 9.6;
+        // First candidate always wins.
+        assert!(rotate_candidate_wins((100.0, 5.0), None, tol));
+        // Clearly nearer along the ray wins even when farther from its ring.
+        assert!(rotate_candidate_wins((80.0, 8.0), Some((100.0, 1.0)), tol));
+        assert!(!rotate_candidate_wins((120.0, 1.0), Some((100.0, 8.0)), tol));
+        // Within `tol` in depth: the smaller perpendicular distance wins, either way round.
+        assert!(rotate_candidate_wins((105.0, 2.0), Some((100.0, 6.0)), tol));
+        assert!(!rotate_candidate_wins((95.0, 6.0), Some((100.0, 2.0)), tol));
+        // Depth difference exactly at `tol` still counts as a tie.
+        assert!(rotate_candidate_wins((100.0 + tol, 2.0), Some((100.0, 6.0)), tol));
+        // Equal distance at the same depth keeps the existing best.
+        assert!(!rotate_candidate_wins((100.0, 3.0), Some((100.0, 3.0)), tol));
     }
 }
