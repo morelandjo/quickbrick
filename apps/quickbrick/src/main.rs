@@ -424,6 +424,27 @@ impl QuickBrickApp {
         scene.edges.extend(build_obb_highlight_edges(&obb, outline));
     }
 
+    /// Commit the ghost at its last checked (snapped) transform in the colour picker's active
+    /// colour; refused while it collides.
+    fn commit_ghost(&mut self) {
+        let Some(ghost) = self.ghost.clone() else {
+            return;
+        };
+        match ghost.commit(&mut self.model, &mut self.command_stack, self.color_picker.active_color) {
+            Ok(new_id) => {
+                self.status_message = format!("Placed {} (#{new_id})", ghost.part_id);
+                self.mark_model_changed();
+                self.rebuild_scene();
+            }
+            Err(PlacementCommitError::Colliding) => {
+                self.status_message = "Placement refused: collides with existing part".to_owned();
+            }
+            Err(PlacementCommitError::Command(err)) => {
+                self.status_message = format!("Placement failed: {err}");
+            }
+        }
+    }
+
     /// Forget everything derived from the model's geometry; call after any model mutation.
     fn mark_model_changed(&mut self) {
         self.placement_world = None;
@@ -768,20 +789,8 @@ impl eframe::App for QuickBrickApp {
                 && rect.width() > 0.0
                 && rect.height() > 0.0
             {
-                if let Some(ghost) = self.ghost.clone() {
-                    match ghost.commit(&mut self.model, &mut self.command_stack, self.color_picker.active_color) {
-                        Ok(new_id) => {
-                            self.status_message = format!("Placed {} (#{new_id})", ghost.part_id);
-                            self.mark_model_changed();
-                            self.rebuild_scene();
-                        }
-                        Err(PlacementCommitError::Colliding) => {
-                            self.status_message = "Placement refused: collides with existing part".to_owned();
-                        }
-                        Err(PlacementCommitError::Command(err)) => {
-                            self.status_message = format!("Placement failed: {err}");
-                        }
-                    }
+                if self.ghost.is_some() {
+                    self.commit_ghost();
                 } else {
                     let ndc_x = ((pos.x - rect.left()) / rect.width()) * 2.0 - 1.0;
                     let ndc_y = 1.0 - ((pos.y - rect.top()) / rect.height()) * 2.0;
@@ -1004,13 +1013,13 @@ mod tests {
             assert!(Arc::ptr_eq(&world, &app.placement_world()));
         }
 
-        // Committing changes the model, which invalidates the cached placement world.
-        let ghost = app.ghost.clone().unwrap();
-        ghost
-            .commit(&mut app.model, &mut app.command_stack, app.color_picker.active_color)
-            .unwrap();
-        app.mark_model_changed();
-        app.rebuild_scene();
+        // Committing uses the colour picker's active colour (#33) and invalidates the cached
+        // placement world.
+        app.color_picker.active_color = ColorId(14);
+        app.commit_ghost();
+        let placed = app.model.placements().last().unwrap();
+        assert_eq!(placed.color, ColorId(14));
+        assert_eq!(placed.transform, app.ghost.as_ref().unwrap().transform);
         assert!(!Arc::ptr_eq(&world, &app.placement_world()));
         assert_eq!(app.placement_world().collision.len(), 3);
 

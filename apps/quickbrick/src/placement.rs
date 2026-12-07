@@ -186,4 +186,42 @@ mod tests {
             Err(PlacementCommitError::Colliding)
         );
     }
+
+    #[test]
+    fn update_from_ray_detects_collisions_on_the_committed_transform() {
+        let (conn, bounds) = brick_2x4();
+        let mut model = Model::new();
+        let mut stack = CommandStack::new();
+        let base_id = model.insert(PartId::from("3001.dat"), ColorId(4), Affine3A::IDENTITY);
+        let mut world = CollisionWorld::new();
+        world.insert(
+            base_id,
+            Obb::from_local_bounds(bounds.0, bounds.1, Affine3A::IDENTITY, DEFAULT_INWARD_TOLERANCE),
+        );
+        // No scene connectors, so the ghost falls back to the grid on the ground plane y = 24,
+        // which puts its body at y 0..24 (the same space as the base brick).
+        let no_conns: Vec<WorldConnector> = Vec::new();
+        let mut ghost = GhostPlacement::new("3001.dat".to_owned(), GridMode::MediumPlate);
+
+        let down_onto_base = Ray::new(Vec3::new(0.0, -200.0, 0.0), Vec3::Y);
+        ghost.update_from_ray(&down_onto_base, None, 24.0, &conn, bounds, &no_conns, &world);
+        assert_eq!(ghost.snapped_to, None);
+        assert!(
+            ghost.colliding,
+            "grid-fallback transform overlapping the base must collide"
+        );
+        let expected = Obb::from_local_bounds(bounds.0, bounds.1, ghost.transform, DEFAULT_INWARD_TOLERANCE);
+        assert!(world.collides(&expected, None));
+
+        assert_eq!(
+            ghost.commit(&mut model, &mut stack, ColorId(4)),
+            Err(PlacementCommitError::Colliding)
+        );
+
+        let down_on_clear_ground = Ray::new(Vec3::new(200.0, -200.0, 0.0), Vec3::Y);
+        ghost.update_from_ray(&down_on_clear_ground, None, 24.0, &conn, bounds, &no_conns, &world);
+        assert!(!ghost.colliding, "transform clear of the base must not collide");
+        let id = ghost.commit(&mut model, &mut stack, ColorId(4)).unwrap();
+        assert_eq!(model.get(id).unwrap().transform, ghost.transform);
+    }
 }
