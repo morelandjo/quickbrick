@@ -23,10 +23,10 @@ documentation and the clean-room policy.
 
 ## Next (M2 to M5 make up the MVP)
 
-- **[M2 Viewport](https://github.com/morelandjo/quickbrick/milestone/3)**: wgpu instanced rendering, camera (orbit, pan, zoom, presets, orthographic), edge lines, ground grid, picking. 6 of 9 pieces done (as of 2026-12-06, rough, not a promise).
-- **[M3 Building basics](https://github.com/morelandjo/quickbrick/milestone/4)**: place a part, grid modes, stud snapping, collision, move and rotate gizmos, selection modes, clone, delete, undo and redo. 5 of 10 pieces done (as of 2026-12-06, rough, not a promise).
-- **[M4 Parts palette and colours](https://github.com/morelandjo/quickbrick/milestone/5)**: search, categories, thumbnails, colour picker, favourites. 0 of 4 pieces done (as of 2026-12-06, rough, not a promise).
-- **[M5 MCP and CLI](https://github.com/morelandjo/quickbrick/milestone/6)**: headless MCP stdio server and CLI (convert, validate) with tools that mirror core commands. A live in-app MCP server is optional. 4 of 5 pieces done (as of 2026-12-06, rough, not a promise).
+- **[M2 Viewport](https://github.com/morelandjo/quickbrick/milestone/3)**: wgpu instanced rendering, camera (orbit, pan, zoom, presets, orthographic), edge lines, ground grid, picking. 7 of 9 pieces done (as of 2026-12-06, rough, not a promise).
+- **[M3 Building basics](https://github.com/morelandjo/quickbrick/milestone/4)**: place a part, grid modes, stud snapping, collision, move and rotate gizmos, selection modes, clone, delete, undo and redo. 7 of 10 pieces done (as of 2026-12-06, rough, not a promise).
+- **[M4 Parts palette and colours](https://github.com/morelandjo/quickbrick/milestone/5)**: search, categories, thumbnails, colour picker, favourites. all 4 pieces done (as of 2026-12-06).
+- **[M5 MCP and CLI](https://github.com/morelandjo/quickbrick/milestone/6)**: headless MCP stdio server and CLI (convert, validate) with tools that mirror core commands. A live in-app MCP server is optional. all 5 pieces done (as of 2026-12-06).
 
 ## Later
 
