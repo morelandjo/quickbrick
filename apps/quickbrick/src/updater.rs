@@ -1293,7 +1293,7 @@ mod tests {
 
     #[test]
     fn updater_placeholder_or_missing_key_disables_self_update() {
-        let placeholder = "untrusted comment: PLACEHOLDER: no QuickBrick update signing key is configured yet; see docs/releasing.md\n";
+        let placeholder = "untrusted comment: PLACEHOLDER: no QuickBrick update signing key is configured yet; see docs/book/src/installing.md\n";
         assert!(parse_update_public_key(placeholder).is_none());
         assert!(parse_update_public_key("").is_none());
         assert!(parse_update_public_key("untrusted comment: minisign public key\nnot-a-key\n").is_none());
