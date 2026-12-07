@@ -155,10 +155,18 @@ impl QuickBrickApp {
             render_state.renderer.write().callback_resources.insert(resources);
         }
 
-        // A path the user loaded earlier wins; a stale or missing one falls back silently.
-        let source = library_setup::remembered_path_file()
-            .and_then(|file| library_setup::read_remembered_path(&file))
-            .and_then(|path| locate_library(Some(&path)))
+        // An explicit environment variable wins, then a path the user loaded earlier; a stale or
+        // missing remembered path falls back silently to the usual search.
+        let env_override = ["QUICKBRICK_LDRAW_ZIP", "QUICKBRICK_LDRAW_DIR", "LDRAWDIR"]
+            .iter()
+            .filter_map(std::env::var_os)
+            .find_map(|val| locate_library(Some(Path::new(&val))));
+        let source = env_override
+            .or_else(|| {
+                library_setup::remembered_path_file()
+                    .and_then(|file| library_setup::read_remembered_path(&file))
+                    .and_then(|path| locate_library(Some(&path)))
+            })
             .or_else(|| locate_library(None));
         let source_path = source.as_ref().map(|src| src.path().to_path_buf());
         let library = source.and_then(|src| PartIndex::build(src).ok());

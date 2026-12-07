@@ -58,17 +58,17 @@ on the next start, it is ignored without an error.
 
 ## Lookup order at startup
 
-1. The remembered path from `library-path.txt`, if it still exists.
-2. The `QUICKBRICK_LDRAW_ZIP`, `QUICKBRICK_LDRAW_DIR` and `LDRAWDIR` environment variables, in
+1. The `QUICKBRICK_LDRAW_ZIP`, `QUICKBRICK_LDRAW_DIR` and `LDRAWDIR` environment variables, in
    that order.
+2. The remembered path from `library-path.txt`, if it still exists.
 3. `ldraw/complete.zip` and `ldraw/`, relative to the working directory.
 4. The default download location in the table above (`complete.zip`, then the folder itself).
 5. In your home folder: `ldraw/complete.zip`, `ldraw/`, `LDraw/`, and on macOS `Library/LDraw`.
 6. System folders: `/usr/share/ldraw` and `/usr/local/share/ldraw` on Unix, `C:\LDraw` on
    Windows.
 
-The first path that is a valid LDraw ZIP or folder wins. Because the remembered path comes
-first, an environment variable does not override a library you loaded from the GUI.
+The first path that is a valid LDraw ZIP or folder wins. An environment variable overrides a
+library you loaded from the GUI; unset it to go back to the remembered path.
 
 If `LDConfig.ldr` (the colour table) cannot be read, the library still loads with default
 colours and the status bar shows a warning.
