@@ -91,9 +91,34 @@ pub fn show_tool_rail(ctx: &egui::Context, viewport_rect: Rect, active: Viewport
     clicked
 }
 
-/// Estimated view-bar width: 4 icon buttons (28 px) + 6 text pills (26 px), 3 px gaps between the
 /// Height of the single-row View bar (28px icons + 10px vertical margin + 12px bottom inset).
 const VIEW_BAR_BOTTOM_OFFSET: f32 = 50.0;
+
+/// Left inset of the View bar from the viewport edge.
+const VIEW_BAR_LEFT: f32 = 12.0;
+/// Approximate width of the full bar: 10 icon buttons (28 px), 9 gaps (3 px), separator and margins.
+const VIEW_BAR_FULL_WIDTH: f32 = 340.0;
+/// Viewport height below which the bar would overlap the tool rail (5 x 32 px at top + 12) and is hidden.
+const VIEW_BAR_MIN_VIEWPORT_HEIGHT: f32 = 250.0;
+
+/// Whether the View bar should show every toggle, only the essentials, or nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ViewBarLayout {
+    Full,
+    /// Drops the six face-view buttons, keeping Isometric, projection, ground and fit.
+    Compact,
+    Hidden,
+}
+
+fn view_bar_layout(viewport: Vec2) -> ViewBarLayout {
+    if viewport.y < VIEW_BAR_MIN_VIEWPORT_HEIGHT {
+        ViewBarLayout::Hidden
+    } else if viewport.x < VIEW_BAR_FULL_WIDTH + 2.0 * VIEW_BAR_LEFT {
+        ViewBarLayout::Compact
+    } else {
+        ViewBarLayout::Full
+    }
+}
 
 /// Render the translucent floating View bar docked at the bottom-left of `viewport_rect`.
 pub fn show_view_bar(
@@ -103,6 +128,10 @@ pub fn show_view_bar(
     ground_mode: GroundMode,
 ) -> Option<ViewAction> {
     let mut action = None;
+    let layout = view_bar_layout(viewport_rect.size());
+    if layout == ViewBarLayout::Hidden {
+        return None;
+    }
     let frame = egui::Frame::NONE
         .fill(HUD_BG)
         .stroke(Stroke::new(1.0, HUD_BORDER))
@@ -113,7 +142,7 @@ pub fn show_view_bar(
 
     egui::Area::new(egui::Id::unique("viewport_view_bar"))
         .fixed_pos(Pos2::new(
-            viewport_rect.left() + 12.0,
+            viewport_rect.left() + VIEW_BAR_LEFT,
             (viewport_rect.bottom() - VIEW_BAR_BOTTOM_OFFSET).max(viewport_rect.top() + 12.0),
         ))
         .order(egui::Order::Foreground)
@@ -126,14 +155,19 @@ pub fn show_view_bar(
                     if icon_button(ui, Vec2::splat(28.0), false, "Isometric View", draw_iso_cube_glyph) {
                         action = Some(ViewAction::Preset(CameraPreset::Isometric));
                     }
-                    for (tip, preset) in [
-                        ("Front View", CameraPreset::Front),
-                        ("Back View", CameraPreset::Back),
-                        ("Left View", CameraPreset::Left),
-                        ("Right View", CameraPreset::Right),
-                        ("Top View", CameraPreset::Top),
-                        ("Bottom View", CameraPreset::Bottom),
-                    ] {
+                    let face_views: &[(&str, CameraPreset)] = if layout == ViewBarLayout::Full {
+                        &[
+                            ("Front View", CameraPreset::Front),
+                            ("Back View", CameraPreset::Back),
+                            ("Left View", CameraPreset::Left),
+                            ("Right View", CameraPreset::Right),
+                            ("Top View", CameraPreset::Top),
+                            ("Bottom View", CameraPreset::Bottom),
+                        ]
+                    } else {
+                        &[]
+                    };
+                    for &(tip, preset) in face_views {
                         if icon_button(ui, Vec2::splat(28.0), false, tip, |p, r, c| {
                             draw_cube_face_glyph(p, r, preset, c);
                         }) {
@@ -217,7 +251,6 @@ fn draw_cube_face_glyph(p: &egui::Painter, r: Rect, preset: CameraPreset, c: Col
     let bl = Pos2::new(cx - dx, cy + dy);
     let br = Pos2::new(cx + dx, cy + dy);
     // Interior back vertex (opposite `mid`) for Back/Bottom/Left-rear face icons.
-    let back_mid = Pos2::new(cx, cy);
 
     // Fill the highlighted face first so crisp outlines draw on top.
     match preset {
@@ -272,7 +305,6 @@ fn draw_cube_face_glyph(p: &egui::Painter, r: Rect, preset: CameraPreset, c: Col
         CameraPreset::Isometric => {}
     }
 
-    let _ = back_mid;
     p.add(egui::Shape::closed_line(vec![top, tr, br, bot, bl, tl], outline));
     p.line_segment([tl, mid], outline);
     p.line_segment([tr, mid], outline);
@@ -433,4 +465,16 @@ fn draw_fit_glyph(p: &egui::Painter, r: Rect, c: Color32) {
         s,
         StrokeKind::Middle,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn view_bar_layout_degrades_with_viewport_size() {
+        assert_eq!(view_bar_layout(Vec2::new(1200.0, 800.0)), ViewBarLayout::Full);
+        assert_eq!(view_bar_layout(Vec2::new(300.0, 800.0)), ViewBarLayout::Compact);
+        assert_eq!(view_bar_layout(Vec2::new(1200.0, 200.0)), ViewBarLayout::Hidden);
+    }
 }
