@@ -68,6 +68,50 @@ impl LibrarySource {
     }
 }
 
+/// Default per-user directory for QuickBrick's downloaded LDraw library.
+///
+/// - Linux/Unix: `$XDG_DATA_HOME/quickbrick/ldraw` or `$HOME/.local/share/quickbrick/ldraw`
+/// - macOS: `$HOME/Library/Application Support/quickbrick/ldraw`
+/// - Windows: `%LOCALAPPDATA%\quickbrick\ldraw`
+pub fn default_user_library_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(home).join("Library/Application Support/quickbrick/ldraw"));
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(local).join("quickbrick").join("ldraw"));
+        }
+        if let Some(profile) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+            return Some(
+                PathBuf::from(profile)
+                    .join("AppData")
+                    .join("Local")
+                    .join("quickbrick")
+                    .join("ldraw"),
+            );
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(xdg).join("quickbrick/ldraw"));
+        }
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(home).join(".local/share/quickbrick/ldraw"));
+        }
+    }
+    None
+}
+
+/// Default per-user destination path for QuickBrick's downloaded `complete.zip`.
+pub fn default_user_library_path() -> Option<PathBuf> {
+    default_user_library_dir().map(|dir| dir.join("complete.zip"))
+}
+
 /// Locate an LDraw library from an explicit path, environment variables, or standard OS locations.
 pub fn locate_library(explicit: Option<&Path>) -> Option<LibrarySource> {
     if let Some(p) = explicit {
@@ -83,6 +127,11 @@ pub fn locate_library(explicit: Option<&Path>) -> Option<LibrarySource> {
     }
 
     let mut candidates: Vec<PathBuf> = vec![PathBuf::from("ldraw/complete.zip"), PathBuf::from("ldraw")];
+
+    if let Some(user_dir) = default_user_library_dir() {
+        candidates.push(user_dir.join("complete.zip"));
+        candidates.push(user_dir);
+    }
 
     if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
         let home = PathBuf::from(home);
@@ -611,5 +660,18 @@ fn strip_meta_kw<'a>(input: &'a str, kw: &str) -> Option<&'a str> {
         Some(tail.trim())
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_user_library_path_ends_with_complete_zip() {
+        if let Some(path) = default_user_library_path() {
+            assert_eq!(path.file_name().and_then(|s| s.to_str()), Some("complete.zip"));
+            assert!(path.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str()) == Some("ldraw"));
+        }
     }
 }

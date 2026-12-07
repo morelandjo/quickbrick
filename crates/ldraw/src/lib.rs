@@ -31,8 +31,8 @@ pub use flatten::{
     line_color_for_placement,
 };
 pub use library::{
-    LibraryError, LibrarySource, PartEntry, PartIndex, PartKind, SHADOW_ZIP_NAME, ShadowLibrary, locate_library,
-    locate_shadow_library,
+    LibraryError, LibrarySource, PartEntry, PartIndex, PartKind, SHADOW_ZIP_NAME, ShadowLibrary,
+    default_user_library_dir, default_user_library_path, locate_library, locate_shadow_library,
 };
 pub use model_io::{open_model_bytes, open_model_document, open_model_str, save_model_document, save_model_mpd};
 pub use parser::{parse_bytes, parse_line, parse_str};

@@ -6,6 +6,7 @@
 mod clipboard;
 mod color_picker;
 mod gizmo;
+mod library_setup;
 mod palette;
 mod placement;
 mod selection;
@@ -21,6 +22,7 @@ use color_picker::{ActiveTool, ColorPickerState};
 use eframe::egui;
 use eframe::egui_wgpu;
 use gizmo::{GizmoAxis, GizmoMode, GizmoState, build_gizmo_edges, pick_gizmo_axis};
+use library_setup::{LibrarySetup, LoadedLibrary};
 use palette::PaletteState;
 use placement::{GhostPlacement, PlacementCommitError};
 use quickbrick_connect::{
@@ -117,6 +119,7 @@ struct QuickBrickApp {
     palette: PaletteState,
     thumbnails: ThumbnailManager,
     library: Option<PartIndex>,
+    library_setup: LibrarySetup,
     part_meshes: PartMeshCache,
     colors: ColorTable,
     camera: Camera,
@@ -185,6 +188,7 @@ impl QuickBrickApp {
             palette,
             thumbnails,
             library,
+            library_setup: LibrarySetup::default(),
             part_meshes: PartMeshCache::default(),
             colors,
             camera: Camera::default(),
@@ -707,6 +711,24 @@ impl QuickBrickApp {
         }
     }
 
+    /// Swap in a freshly downloaded or user-selected LDraw library and re-flatten the scene.
+    fn apply_loaded_library(&mut self, loaded: LoadedLibrary, egui_ctx: &egui::Context) {
+        let count = loaded.index.len();
+        self.library = Some(loaded.index);
+        self.colors = loaded.colors;
+        self.palette = PaletteState::new(self.library.as_ref());
+        self.thumbnails = ThumbnailManager::new(self.library.clone(), egui_ctx.clone());
+        self.part_meshes = PartMeshCache::default();
+        self.part_geometry.clear();
+        self.scene_mesh_keys.clear();
+        self.mark_model_changed();
+        self.rebuild_scene();
+        self.status_message = format!(
+            "Loaded LDraw library ({count} parts) from {}",
+            loaded.source_path.display()
+        );
+    }
+
     /// Save the model to the file it was loaded from. Does nothing (beyond a status message) when
     /// no file is loaded.
     fn action_save(&mut self) {
@@ -808,6 +830,12 @@ fn line_rgba(table: &ColorTable, color: ColorId, main_color: ColorId, placement:
 
 impl eframe::App for QuickBrickApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // Complete any background LDraw library download or load.
+        if let Some(loaded) = self.library_setup.poll() {
+            self.apply_loaded_library(loaded, ui.ctx());
+            ui.ctx().request_repaint();
+        }
+
         // Upload any newly rendered background thumbnails (#32).
         if self.thumbnails.poll_ready(ui.ctx()) {
             ui.ctx().request_repaint();
@@ -834,6 +862,11 @@ impl eframe::App for QuickBrickApp {
                             self.open_file(&p);
                         }
                     });
+                    ui.separator();
+                    if ui.button("LDraw Library...").clicked() {
+                        self.library_setup.open_window();
+                    }
+                    ui.separator();
                     if ui.button("Quit").clicked() {
                         ui.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
@@ -913,12 +946,16 @@ impl eframe::App for QuickBrickApp {
         });
 
         egui::Panel::left("parts").show(ui, |ui| {
-            if let Some(picked_part) = self.palette.ui(ui, self.library.as_ref(), &mut self.thumbnails) {
+            if self.library.is_none() {
+                self.library_setup.ui_contents(ui);
+            } else if let Some(picked_part) = self.palette.ui(ui, self.library.as_ref(), &mut self.thumbnails) {
                 self.ghost = Some(GhostPlacement::new(picked_part.clone(), self.grid_mode));
                 self.status_message = format!("Placing {picked_part} (R: rotate 90°, Esc: cancel)");
                 self.rebuild_scene();
             }
         });
+
+        self.library_setup.ui_window(ui.ctx());
 
         egui::Panel::right("properties").show(ui, |ui| {
             self.color_picker.ui(ui, &self.colors);

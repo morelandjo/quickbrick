@@ -1,0 +1,109 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwayland-dev libxkbcommon-dev libxcb-shape0-dev libxcb-xfixes0-dev pkg-config
+      - name: Build release binaries
+        run: cargo build --release --bin quickbrick --bin quickbrick-cli
+      - name: Package .deb
+        run: |
+          cargo install cargo-deb --locked
+          cargo deb -p quickbrick --no-build --output dist/
+      - name: Package Linux tarball with desktop installer
+        run: |
+          mkdir -p dist/quickbrick-linux-x86_64
+          cp target/release/quickbrick target/release/quickbrick-cli dist/quickbrick-linux-x86_64/
+          cp packaging/linux/quickbrick.desktop packaging/linux/quickbrick.svg packaging/linux/quickbrick.xml dist/quickbrick-linux-x86_64/
+          cp packaging/linux/install-user.sh packaging/linux/uninstall-user.sh dist/quickbrick-linux-x86_64/
+          tar -C dist -czf dist/quickbrick-linux-x86_64.tar.gz quickbrick-linux-x86_64
+          rm -rf dist/quickbrick-linux-x86_64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x86_64
+          path: dist/*
+
+  build-macos:
+    strategy:
+      matrix:
+        include:
+          - runner: macos-14
+            target: aarch64-apple-darwin
+            arch: arm64
+          - runner: macos-13
+            target: x86_64-apple-darwin
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build release binaries
+        run: cargo build --release --target ${{ matrix.target }} --bin quickbrick --bin quickbrick-cli
+      - name: Package QuickBrick.app DMG and CLI tarball
+        run: |
+          mkdir -p dist/dmg/QuickBrick.app/Contents/MacOS
+          cp target/${{ matrix.target }}/release/quickbrick dist/dmg/QuickBrick.app/Contents/MacOS/quickbrick
+          cp packaging/macos/Info.plist dist/dmg/QuickBrick.app/Contents/Info.plist
+          ln -s /Applications dist/dmg/Applications
+          hdiutil create -volname QuickBrick -srcfolder dist/dmg -ov -format UDZO dist/quickbrick-macos-${{ matrix.arch }}.dmg
+          rm -rf dist/dmg
+          tar -C target/${{ matrix.target }}/release -czf dist/quickbrick-cli-macos-${{ matrix.arch }}.tar.gz quickbrick-cli
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.arch }}
+          path: dist/*
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build release binaries
+        run: cargo build --release --bin quickbrick --bin quickbrick-cli
+      - name: Package Windows zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/quickbrick-windows-x86_64 | Out-Null
+          Copy-Item target/release/quickbrick.exe, target/release/quickbrick-cli.exe dist/quickbrick-windows-x86_64/
+          Compress-Archive -Path dist/quickbrick-windows-x86_64/* -DestinationPath dist/quickbrick-windows-x86_64.zip
+          Remove-Item -Recurse -Force dist/quickbrick-windows-x86_64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x86_64
+          path: dist/*
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-linux, build-macos, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Generate SHA256SUMS
+        run: |
+          cd artifacts
+          sha256sum * > SHA256SUMS.txt
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: artifacts/*
