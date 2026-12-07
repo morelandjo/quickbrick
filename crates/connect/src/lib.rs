@@ -7,6 +7,7 @@ pub mod connector;
 pub mod infer;
 pub mod inherit;
 pub mod overrides;
+pub mod pick;
 pub mod shadow;
 pub mod snap;
 
@@ -15,6 +16,7 @@ pub use connector::{ConnectivitySource, Connector, ConnectorKind, Gender, PartCo
 pub use infer::{infer_connectivity, is_stud_primitive};
 pub use inherit::{MemorySnapResolver, SnapResolver, collect_shadow_connectivity};
 pub use overrides::{ConnectivityOverrides, OverrideMode, OverrideParseError, PartOverride};
+pub use pick::{PickHit, PickTarget, Ray, pick_ray, ray_intersect_obb, ray_intersect_triangle};
 pub use shadow::parse_shadow_connectivity;
 pub use snap::{GridMode, SnapResult, SnapSolver, WorldConnector, world_connectors};
 

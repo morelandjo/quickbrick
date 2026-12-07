@@ -2398,6 +2398,7 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "eframe",
+ "quickbrick-connect",
  "quickbrick-core",
  "quickbrick-ldraw",
  "quickbrick-render",

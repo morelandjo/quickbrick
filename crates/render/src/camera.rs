@@ -133,6 +133,16 @@ impl Camera {
         self.proj_matrix(aspect) * self.view_matrix()
     }
 
+    /// Unproject a normalised screen point `(ndc_x, ndc_y)` in `[-1, 1]` (`+Y` up in NDC)
+    /// into a world-space ray `(origin, unit_direction)` in LDU.
+    pub fn screen_ray(&self, ndc_x: f32, ndc_y: f32, aspect: f32) -> (Vec3, Vec3) {
+        let inv = self.view_proj(aspect).inverse();
+        let near = inv.project_point3(Vec3::new(ndc_x, ndc_y, 0.0));
+        let far = inv.project_point3(Vec3::new(ndc_x, ndc_y, 1.0));
+        let dir = (far - near).normalize_or_zero();
+        (near, dir)
+    }
+
     /// Orbit around `target` by `(delta_yaw, delta_pitch)` radians. Non-finite input is ignored.
     pub fn orbit(&mut self, delta_yaw: f32, delta_pitch: f32) {
         if !delta_yaw.is_finite() || !delta_pitch.is_finite() {
