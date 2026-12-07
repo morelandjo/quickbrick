@@ -123,10 +123,19 @@ jobs:
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [build-linux, build-macos, build-windows]
-    runs-on: ubuntu-latest
+    # Pinned rather than ubuntu-latest so the apt minisign version is known (0.11 on 24.04, which
+    # reads the unencrypted keys `minisign -G -W` writes).
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
+      # Only the committed public key is needed, to check the signature the app will verify.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: src
+          persist-credentials: false
+          sparse-checkout: packaging/minisign.pub
+          sparse-checkout-cone-mode: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: artifacts
@@ -135,6 +144,34 @@ jobs:
         run: |
           cd artifacts
           sha256sum * > SHA256SUMS.txt
+      # The in-app updater only trusts SHA256SUMS.txt with a valid SHA256SUMS.txt.minisig made by
+      # the key in packaging/minisign.pub. Never publish unsigned: an empty secret fails the job.
+      - name: Sign SHA256SUMS with minisign
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${MINISIGN_SECRET_KEY}" ]]; then
+            echo "::error::MINISIGN_SECRET_KEY is empty: refusing to publish an unsigned release"
+            exit 1
+          fi
+          if grep -q PLACEHOLDER src/packaging/minisign.pub; then
+            echo "::error::packaging/minisign.pub is still the placeholder: commit the public key first"
+            exit 1
+          fi
+          sudo apt-get update
+          sudo apt-get install -y minisign
+          minisign -v
+          keyfile="$(umask 077 && mktemp "${RUNNER_TEMP}/minisign-key.XXXXXX")"
+          trap 'rm -f "$keyfile"' EXIT
+          (umask 077 && printf '%s\n' "$MINISIGN_SECRET_KEY" > "$keyfile")
+          cd artifacts
+          minisign -S -s "$keyfile" -m SHA256SUMS.txt
+          rm -f "$keyfile"
+          # Same rules as the app: the committed key, prehashed signatures only.
+          minisign -V -H -p ../src/packaging/minisign.pub -m SHA256SUMS.txt
+          test -s SHA256SUMS.txt.minisig
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
