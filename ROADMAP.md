@@ -52,7 +52,7 @@ These are not yet broken into issues.
 - No dates. We do not promise when a milestone lands.
 - Features are not tied to releases. A feature ships when it is done and its checks pass.
 - Bug fixes are not listed here; see the issue tracker and release notes.
-- There is no release yet. Version `0.0.1` is the scaffold.
+- The first release is `v0.1.0`. Releases follow semver; tags `vX.Y.Z` publish signed builds.
 
 ## How to follow along
 
