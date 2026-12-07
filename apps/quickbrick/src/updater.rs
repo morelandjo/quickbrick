@@ -1251,6 +1251,29 @@ mod tests {
         verify_checksums_signature(&test_key(TEST_PUB_A), TEST_SUMS, TEST_MINISIG).unwrap();
     }
 
+    /// A signature made by the real minisign 0.12 CLI with a throwaway `-G -W` key (secret key
+    /// discarded), exactly as the release workflow signs: `minisign -S -s key -m SHA256SUMS.txt`.
+    #[test]
+    fn updater_signature_from_minisign_cli_passes() {
+        const CLI_PUB: &str = "untrusted comment: minisign public key 4EA34049C2D0619C\n\
+            RWScYdDCSUCjTkE/0Z9ywG0Fh5EkGOrZ7X7J4dpo0EBfKiKH37CmxUWt\n";
+        const CLI_MSG: &[u8] = b"abc  file\n";
+        const CLI_MINISIG: &str = "untrusted comment: signature from minisign secret key\n\
+            RUScYdDCSUCjThHzlHovkldovHKHjl/5vHxW7au0Idj+6WJxqfidC1CHkoR3x30aRzmYgiuMs9iM6G7akYJEkVWJnmpcvxShug4=\n\
+            trusted comment: timestamp:1796682028\tfile:SHA256SUMS.txt\thashed\n\
+            Na/T8XRhY+abgWOT/GuITri9ez5y+GRwY/LCTnh/JVA+XMBW+lkyzkGy4I6p7sTi/tldfBu4zUHD4er8JNKgAA==\n";
+        verify_checksums_signature(&test_key(CLI_PUB), CLI_MSG, CLI_MINISIG).unwrap();
+        assert!(verify_checksums_signature(&test_key(CLI_PUB), b"abd  file\n", CLI_MINISIG).is_err());
+    }
+
+    #[test]
+    fn updater_embedded_key_is_configured() {
+        assert!(
+            embedded_public_key().is_some(),
+            "packaging/minisign.pub must hold a valid key"
+        );
+    }
+
     #[test]
     fn updater_signature_rejects_tampered_sums() {
         let mut tampered = TEST_SUMS.to_vec();
