@@ -17,7 +17,10 @@ pub use harness::{
     render_smoke_triangle_png,
 };
 pub use lines::{ConditionalLineVertex, EdgeVertex, LineRenderer, is_conditional_line_visible};
-pub use lod::{STUD_DIAMETER_LDU, StudLodConfig, StudLodLevel, projected_stud_pixels, select_stud_lod};
+pub use lod::{
+    STUD_DIAMETER_LDU, STUD_LOD_HYSTERESIS, StudLodConfig, StudLodLevel, projected_stud_pixels, select_stud_lod,
+    select_stud_lod_with_hysteresis, stud_lod_for_pixels_with_hysteresis,
+};
 pub use pipeline::{GpuMesh, InstancedRenderer, MeshVertex, RenderInstance};
 pub use thumbnail::{
     DEFAULT_THUMBNAIL_SIZE, THUMBNAIL_RENDER_VERSION, ThumbnailDiskCache, default_thumbnail_cache_dir,

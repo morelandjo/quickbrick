@@ -512,9 +512,9 @@ fn emit_simplified_stud(out: &mut FlattenedMesh, color: ColorId, transform: Affi
         emit_triangle(out, color, bot[i], top[next], top[i], invert, bfc_culled);
     }
 
-    // Top cap fan (4 triangles)
+    // Top cap fan (4 triangles); wound so normals point -Y (LDraw up), matching the outward side faces.
     for i in 1..(SIDES - 1) {
-        emit_triangle(out, color, top[0], top[i + 1], top[i], invert, bfc_culled);
+        emit_triangle(out, color, top[0], top[i], top[i + 1], invert, bfc_culled);
     }
 }
 
@@ -561,5 +561,26 @@ mod tests {
         assert_eq!(full.subfile_refs.len(), 2);
         assert_eq!(simp.subfile_refs.len(), 2);
         assert_eq!(omit.subfile_refs.len(), 2);
+    }
+
+    #[test]
+    fn simplified_stud_cap_faces_up_and_sides_face_outward() {
+        let mut mesh = FlattenedMesh::default();
+        emit_simplified_stud(&mut mesh, ColorId(4), Affine3A::IDENTITY, false, true);
+        assert_eq!(mesh.triangles.len(), 16);
+        let (mut caps, mut sides) = (0, 0);
+        for tri in &mesh.triangles {
+            let ys: Vec<f32> = tri.vertices.iter().map(|v| v.y).collect();
+            if ys.iter().all(|y| (*y + 4.0).abs() < 1e-4) {
+                caps += 1;
+                assert!(tri.normal.y < -0.99, "cap normal {:?}", tri.normal);
+            } else {
+                sides += 1;
+                let centroid = (tri.vertices[0] + tri.vertices[1] + tri.vertices[2]) / 3.0;
+                let radial = Vec3::new(centroid.x, 0.0, centroid.z);
+                assert!(tri.normal.dot(radial) > 0.0, "side normal {:?} not outward", tri.normal);
+            }
+        }
+        assert_eq!((caps, sides), (4, 12));
     }
 }

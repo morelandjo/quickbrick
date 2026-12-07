@@ -68,6 +68,45 @@ pub fn select_stud_lod(
     }
 }
 
+/// Fractional margin a pixel size must cross a threshold by before the LOD tier changes.
+pub const STUD_LOD_HYSTERESIS: f32 = 0.10;
+
+/// Like [`select_stud_lod`], but sticky around the thresholds. `previous` is the level chosen
+/// last frame; a tier change requires the projected size to cross the threshold by
+/// [`STUD_LOD_HYSTERESIS`] (10%) so studs do not flicker at a boundary.
+pub fn select_stud_lod_with_hysteresis(
+    camera: &Camera,
+    world_pos: Vec3,
+    viewport_height_px: f32,
+    config: &StudLodConfig,
+    previous: StudLodLevel,
+) -> StudLodLevel {
+    let px = projected_stud_pixels(camera, world_pos, viewport_height_px);
+    stud_lod_for_pixels_with_hysteresis(px, config, previous)
+}
+
+/// Pixel-size core of [`select_stud_lod_with_hysteresis`].
+pub fn stud_lod_for_pixels_with_hysteresis(px: f32, config: &StudLodConfig, previous: StudLodLevel) -> StudLodLevel {
+    let lo = 1.0 - STUD_LOD_HYSTERESIS;
+    let hi = 1.0 + STUD_LOD_HYSTERESIS;
+    // Effective thresholds depend on which side we were on.
+    let omit = match previous {
+        StudLodLevel::Omitted => config.omit_px * hi,
+        _ => config.omit_px * lo,
+    };
+    let simplified = match previous {
+        StudLodLevel::Full => config.simplified_px * lo,
+        _ => config.simplified_px * hi,
+    };
+    if px < omit {
+        StudLodLevel::Omitted
+    } else if px < simplified {
+        StudLodLevel::Simplified
+    } else {
+        StudLodLevel::Full
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -95,5 +134,43 @@ mod tests {
         // Orthographic zoomed far out -> Omitted
         cam.projection = Projection::Orthographic { half_height: 3000.0 };
         assert_eq!(select_stud_lod(&cam, Vec3::ZERO, 800.0, &cfg), StudLodLevel::Omitted);
+    }
+
+    #[test]
+    fn hysteresis_holds_tier_inside_margin_and_switches_past_it() {
+        use StudLodLevel::*;
+        let cfg = StudLodConfig::default(); // 8.0 / 2.5
+        let f = stud_lod_for_pixels_with_hysteresis;
+        // Full -> Simplified only below 7.2 px.
+        assert_eq!(f(7.9, &cfg, Full), Full);
+        assert_eq!(f(7.3, &cfg, Full), Full);
+        assert_eq!(f(7.1, &cfg, Full), Simplified);
+        // Simplified -> Full only above 8.8 px.
+        assert_eq!(f(8.3, &cfg, Simplified), Simplified);
+        assert_eq!(f(8.7, &cfg, Simplified), Simplified);
+        assert_eq!(f(8.9, &cfg, Simplified), Full);
+        // Simplified -> Omitted only below 2.25 px.
+        assert_eq!(f(2.4, &cfg, Simplified), Simplified);
+        assert_eq!(f(2.2, &cfg, Simplified), Omitted);
+        // Omitted -> Simplified only above 2.75 px.
+        assert_eq!(f(2.6, &cfg, Omitted), Omitted);
+        assert_eq!(f(2.8, &cfg, Omitted), Simplified);
+        // Far from any threshold, previous level is irrelevant.
+        assert_eq!(f(100.0, &cfg, Omitted), Full);
+        assert_eq!(f(0.5, &cfg, Full), Omitted);
+    }
+
+    #[test]
+    fn hysteresis_wrapper_matches_pixel_core() {
+        let cfg = StudLodConfig::default();
+        let cam = Camera {
+            target: Vec3::ZERO,
+            distance: 150.0,
+            ..Camera::default()
+        };
+        assert_eq!(
+            select_stud_lod_with_hysteresis(&cam, Vec3::ZERO, 800.0, &cfg, StudLodLevel::Omitted),
+            StudLodLevel::Full
+        );
     }
 }
