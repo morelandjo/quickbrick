@@ -6,6 +6,7 @@ pub mod camera;
 pub mod ground;
 pub mod harness;
 pub mod lines;
+pub mod lod;
 pub mod pipeline;
 pub mod thumbnail;
 
@@ -16,6 +17,7 @@ pub use harness::{
     render_smoke_triangle_png,
 };
 pub use lines::{ConditionalLineVertex, EdgeVertex, LineRenderer, is_conditional_line_visible};
+pub use lod::{STUD_DIAMETER_LDU, StudLodConfig, StudLodLevel, projected_stud_pixels, select_stud_lod};
 pub use pipeline::{GpuMesh, InstancedRenderer, MeshVertex, RenderInstance};
 pub use thumbnail::{
     DEFAULT_THUMBNAIL_SIZE, THUMBNAIL_RENDER_VERSION, ThumbnailDiskCache, default_thumbnail_cache_dir,

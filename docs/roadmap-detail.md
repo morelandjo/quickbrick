@@ -64,9 +64,12 @@ gizmos). M5 only needs core commands, so the CLI half can start after M1.
   - Ground grid and baseplate toggle.
   - CPU raycast picking (decision D7 in [mvp-plan.md](mvp-plan.md)).
 - **Exit criteria:**
-  - Loads a 5,000-part MPD and orbits at 60 fps on an Intel iGPU (target, unmeasured).
-  - Runs on Vulkan, Metal and D3D12 adapters from at least three vendors, with GL as a fallback (checked by testers).
-  - Release binary size recorded with `cargo bloat`, with a budget set once measured.
+  - Measured on Linux (`--release`, AMD Ryzen 7 7800X3D IntegratedGpu / RADV Vulkan, 1280×720, 2026-12-07):
+    5,000 instanced bricks across 5 colours render in **5 draw calls** at **2,286.3 fps** (30 frames
+    in 13.1 ms, ~0.44 ms/frame; synthetic box-brick benchmark, well above the 60 fps target).
+  - Runs on Vulkan, Metal and D3D12 adapters from at least three vendors, with GL as a fallback (checked by testers; tracked in #20).
+  - Measured release binary sizes (Linux x86_64, `lto = "fat"`, `strip = true`, 2026-12-07):
+    `quickbrick` **13 MB**, `quickbrick-cli` **6.2 MB** (budget: keep GUI ≤ 20 MB, CLI ≤ 10 MB).
 - **Depends on:** M1.
 
 ## M3 Building basics

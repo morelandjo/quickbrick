@@ -1,27 +1,43 @@
 # Keyboard shortcuts
 
-**Planned: tracked in milestone [M3 Building basics](https://github.com/morelandjo/quickbrick/milestone/4).**
-The table below is a proposed default set using common CAD and editor conventions. It is a design
-draft, not implemented, and may change. Shortcuts are intended to be rebindable.
+Default keyboard and mouse shortcuts implemented in the QuickBrick desktop app. (Shortcut
+rebinding is planned after the MVP.)
 
-| Action | Proposed key |
+## Editing & clipboard
+
+| Action | Shortcut |
 |---|---|
-| Undo | Ctrl+Z (Cmd+Z on macOS) |
-| Redo | Ctrl+Shift+Z |
-| Copy, Cut, Paste | Ctrl+C, Ctrl+X, Ctrl+V |
-| Delete selection | Delete |
-| Select all | Ctrl+A |
-| Deselect | Esc |
-| Save | Ctrl+S |
-| Open | Ctrl+O |
-| Orbit | Middle mouse drag |
-| Pan | Shift + middle mouse drag |
-| Zoom | Mouse wheel |
-| Frame selection | F |
-| Front, back, left, right, top, bottom views | Numpad 1, Ctrl+1, 3, Ctrl+3, 7, Ctrl+7 |
-| Toggle orthographic | Numpad 5 |
-| Move tool | G |
-| Rotate tool | R |
-| Cycle grid size | Ctrl+G |
-| Toggle ground grid | Ctrl+B |
-| Nudge selection | Arrow keys |
+| Undo | `Ctrl+Z` (`Cmd+Z` on macOS) |
+| Redo | `Ctrl+Shift+Z` or `Ctrl+Y` |
+| Cut selection | `Ctrl+X` |
+| Copy selection | `Ctrl+C` |
+| Paste | `Ctrl+V` |
+| Clone selection | `Ctrl+D` |
+| Delete selection | `Delete` or `Backspace` |
+| Select all | `Ctrl+A` |
+| Deselect / cancel placement | `Esc` |
+| Save open model | `Ctrl+S` |
+
+## Placement & transform gizmos
+
+| Action | Shortcut |
+|---|---|
+| Move gizmo mode | `G` |
+| Rotate gizmo mode (or rotate ghost part 90°) | `R` |
+| Rotate ghost part / gizmo in 45° increments | `Shift+R` (or hold `Shift` while dragging rotate gizmo) |
+| Nudge selection along X / Z by 1 grid step | `Arrow keys` |
+| Nudge selection up / down (Y) by 1 grid step | `Shift+Up` / `Shift+Down` |
+| Cycle snap grid mode (Coarse / Medium / Medium-Plate / Fine) | `Ctrl+G` |
+| Cycle ground mode (Stud Grid / Baseplate / Hidden) | `Ctrl+B` |
+
+## Selection & viewport navigation
+
+| Action | Shortcut |
+|---|---|
+| Pick / select part | Left click |
+| Add / toggle part in selection | `Shift+Left click` |
+| Box (window) select | `Shift+Left drag` |
+| Orbit camera | Left drag |
+| Pan camera | Right drag or Middle drag |
+| Zoom camera | Mouse wheel |
+| Frame model | `F` |
