@@ -4,9 +4,11 @@
 //! Renders LDraw models through an `egui_wgpu` paint callback (#16) with ground grid/baseplate
 //! toggle (#17) and live file-watch reload for MCP edits (#36, D9).
 
+mod autosave;
 mod clipboard;
 mod color_picker;
 mod gizmo;
+mod hud;
 mod library_setup;
 mod palette;
 mod placement;
@@ -15,14 +17,16 @@ mod thumbnails;
 mod viewport;
 mod watcher;
 
+use autosave::{AutosaveDecision, AutosaveInputs, AutosaveStore, RecoverySnapshot, decide_autosave};
 use clipboard::{
     Clipboard, ClipboardAction, OS_CLIPBOARD_MARKER, clipboard_action, clone_selection, delete_selection,
     nudge_selection, select_all,
 };
-use color_picker::{ActiveTool, ColorPickerState};
+use color_picker::{ActiveTool, ColorCatalogUi, ColorPickerState};
 use eframe::egui;
 use eframe::egui_wgpu;
-use gizmo::{GizmoAxis, GizmoMode, GizmoState, build_gizmo_edges, pick_gizmo_axis};
+use gizmo::{GizmoAxis, GizmoMode, GizmoState, build_gizmo_edges, build_gizmo_meshes, pick_gizmo_axis};
+use hud::{ViewAction, ViewportTool, show_tool_rail, show_view_bar};
 use library_setup::{LibrarySetup, LoadedLibrary};
 use palette::PaletteState;
 use placement::{GhostPlacement, PlacementCommitError};
@@ -32,8 +36,8 @@ use quickbrick_connect::{
 };
 use quickbrick_core::{Affine3A, ColorId, ColorTable, CommandStack, Model, PartId, Vec3};
 use quickbrick_ldraw::{
-    FlattenedMesh, PartIndex, PartResolver, StudDetail, flatten_part_with_lod, line_color_for_placement,
-    locate_library, open_model_bytes, save_model_mpd,
+    FlattenedMesh, PartColorCatalog, PartIndex, PartResolver, StudDetail, download_rebrickable_catalog,
+    flatten_part_with_lod, line_color_for_placement, locate_library, open_model_bytes, save_model_mpd,
 };
 use quickbrick_render::{
     Camera, CameraPreset, ConditionalLineVertex, EdgeVertex, GroundConfig, GroundMode, MeshVertex, RenderInstance,
@@ -42,8 +46,9 @@ use selection::{SelectionMode, SelectionState, build_obb_highlight_edges};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
 use thumbnails::ThumbnailManager;
 use viewport::{LineSet, PartLines, STUD_LOD_TIERS, SceneData, StudLodMode, ViewportCallback, ViewportResources};
 use watcher::FileWatcher;
@@ -55,6 +60,47 @@ enum CameraFit {
     FitToModel,
     /// Keep the current view (live reload of the open file).
     KeepView,
+}
+
+/// How often unsaved changes are written to this session's recovery slot.
+const AUTOSAVE_INTERVAL: Duration = Duration::from_secs(15);
+
+/// A document action that replaces or discards the current model and so must first offer to
+/// save unsaved changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DocAction {
+    New,
+    /// Show the native Open dialog (the file is picked after the save question).
+    Open,
+    /// Load the first pending recovery snapshot.
+    Recover,
+    Quit,
+}
+
+/// The user's answer to "Save changes?".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnsavedChoice {
+    Save,
+    DontSave,
+    Cancel,
+}
+
+/// The user's answer to "overwrite the original of a recovered document?".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OverwriteChoice {
+    Overwrite,
+    SaveAs,
+    Cancel,
+}
+
+/// A modal question waiting for the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DocPrompt {
+    /// "Save changes?" before running `DocAction`.
+    Unsaved(DocAction),
+    /// The document was recovered from an autosave of `path`, which may have changed on disk since:
+    /// confirm before overwriting it, then run `then` if the save succeeded.
+    ConfirmOverwrite { path: PathBuf, then: Option<DocAction> },
 }
 
 /// Flattened part meshes by `(lower-case part name, StudDetail)`, kept across scene rebuilds so
@@ -110,6 +156,7 @@ struct QuickBrickApp {
     selection: SelectionState,
     clipboard: Clipboard,
     gizmo: GizmoState,
+    viewport_tool: ViewportTool,
     window_select_start: Option<egui::Pos2>,
     /// Set when `Esc` cancelled a gizmo drag while the primary button was still held: the rest
     /// of that press is ignored instead of turning into a camera orbit.
@@ -117,6 +164,9 @@ struct QuickBrickApp {
     ghost: Option<GhostPlacement>,
     grid_mode: GridMode,
     color_picker: ColorPickerState,
+    color_catalog: Option<PartColorCatalog>,
+    color_catalog_rx: Option<mpsc::Receiver<Result<PartColorCatalog, String>>>,
+    color_catalog_error: Option<String>,
     palette: PaletteState,
     thumbnails: ThumbnailManager,
     library: Option<PartIndex>,
@@ -132,8 +182,10 @@ struct QuickBrickApp {
     mesh_version: u64,
     /// Part keys in mesh-id order that `scene.mesh_vertices` was built for.
     scene_mesh_keys: Vec<String>,
-    /// Part key -> mesh id for the current scene (includes the ghost's part).
-    scene_part_to_mesh: HashMap<String, usize>,
+    /// Part key -> list of `(sub_color, base_mesh_id)` slots for the current scene (includes the
+    /// ghost's part). `ColorId::MAIN` inherits the placement colour; any other colour is a fixed
+    /// subpart/printed/glass colour (e.g. Trans-Clear `47` on `17454c02.dat`).
+    scene_part_to_mesh: HashMap<String, Vec<(ColorId, usize)>>,
     /// Number of model (non-ghost) instances and edge vertices at the start of the scene.
     scene_base_counts: (usize, usize),
     /// Connectivity and body bounds by lower-case part name, inferred once per session.
@@ -141,11 +193,64 @@ struct QuickBrickApp {
     /// Cached world connectors and collision world; `None` after a model change.
     placement_world: Option<Arc<PlacementWorld>>,
     watcher: Option<FileWatcher>,
-    /// File the current model was loaded from; `Ctrl+S` saves only here (never to whatever is
-    /// typed in the Open path box).
+    /// File the current model was loaded from or last saved to; `None` for an untitled document.
     loaded_path: Option<PathBuf>,
-    open_path_input: String,
+    /// `true` when the model has unsaved edits since the last Save / Open / New.
+    dirty: bool,
+    /// This session's own autosave slot in the OS user data directory (`None` in unit tests).
+    autosave: Option<AutosaveStore>,
+    last_autosave: Instant,
+    /// Bumped on every model change; compared with `autosaved_generation` to skip rewriting an
+    /// unchanged model.
+    edit_generation: u64,
+    /// `edit_generation` last written to this session's slot, or `None` if the slot is empty.
+    autosaved_generation: Option<u64>,
+    /// Unsaved sessions of crashed/killed instances found at startup, offered one at a time via a
+    /// recovery banner until each is recovered or discarded.
+    pending_recovery: Vec<RecoverySnapshot>,
+    /// Modal question currently shown (save changes / confirm overwrite).
+    prompt: Option<DocPrompt>,
+    /// Set when `loaded_path` came from a recovered autosave: the file on disk may have changed
+    /// since, so the first save to it asks before overwriting.
+    recovered_from: Option<PathBuf>,
+    /// The user already answered the save question for quitting; let the next close through.
+    close_confirmed: bool,
+    /// Send `ViewportCommand::Close` on the next frame (a confirmed Quit).
+    close_now: bool,
     status_message: String,
+    /// Open/save-by-path fallback window, for systems where the native file dialog is unavailable.
+    path_prompt: Option<PathPrompt>,
+}
+
+/// State of the "Type a path" fallback window.
+struct PathPrompt {
+    save: bool,
+    text: String,
+}
+
+const NO_DIALOG_RESULT: &str =
+    "No file chosen (cancelled, or no file dialog available: use File -> Open by path / Save to path)";
+
+/// Cache location of the Rebrickable colour catalog: `<data dir>/quickbrick/part_colors.tsv`,
+/// next to `library-path.txt`.
+fn color_catalog_cache_path() -> Option<PathBuf> {
+    let library_dir = quickbrick_ldraw::default_user_library_dir()?;
+    Some(library_dir.parent()?.join("part_colors.tsv"))
+}
+
+impl Drop for QuickBrickApp {
+    fn drop(&mut self) {
+        let Some(store) = self.autosave.take() else {
+            return;
+        };
+        if self.dirty && !self.model.is_empty() {
+            // Unsaved work the user did not discard: keep it in this session's slot (released by
+            // the lock drop, so the next start offers it).
+            let _ = store.write(&self.model, self.loaded_path.as_deref());
+        } else {
+            store.close_clean();
+        }
+    }
 }
 
 impl QuickBrickApp {
@@ -183,6 +288,8 @@ impl QuickBrickApp {
 
         let library_loaded = library.is_some();
         let mut app = Self::with_library(library, colors, cc.egui_ctx.clone());
+        app.autosave = AutosaveStore::default_user();
+        app.color_catalog = color_catalog_cache_path().and_then(|p| PartColorCatalog::load_tsv(&p).ok());
         if library_loaded {
             app.library_setup.set_loaded_path(source_path);
         }
@@ -190,8 +297,11 @@ impl QuickBrickApp {
             app.status_message = format!("Warning: {warning}");
         }
 
+        // Look for crashed sessions even when a file is given on the command line.
+        if let Some(store) = &app.autosave {
+            app.pending_recovery = store.find_orphans();
+        }
         if let Some(path) = initial_file {
-            app.open_path_input = path.display().to_string();
             app.open_file(&path);
         }
 
@@ -208,11 +318,16 @@ impl QuickBrickApp {
             selection: SelectionState::default(),
             clipboard: Clipboard::default(),
             gizmo: GizmoState::default(),
+            viewport_tool: ViewportTool::Select,
             window_select_start: None,
             suppress_primary_drag: false,
             ghost: None,
             grid_mode: GridMode::MediumPlate,
             color_picker: ColorPickerState::default(),
+            color_catalog: None,
+            color_catalog_rx: None,
+            color_catalog_error: None,
+            path_prompt: None,
             palette,
             thumbnails,
             library,
@@ -232,15 +347,367 @@ impl QuickBrickApp {
             placement_world: None,
             watcher: None,
             loaded_path: None,
-            open_path_input: String::new(),
+            dirty: false,
+            autosave: None,
+            last_autosave: Instant::now(),
+            edit_generation: 0,
+            autosaved_generation: None,
+            pending_recovery: Vec::new(),
+            prompt: None,
+            recovered_from: None,
+            close_confirmed: false,
+            close_now: false,
             status_message: "Ready (pick a part from the palette or open an .mpd/.ldr file)".to_owned(),
         }
     }
 
+    /// Switch the active viewport tool, keeping the colour picker and gizmo mode in sync.
+    fn set_tool(&mut self, tool: ViewportTool) {
+        if self.viewport_tool == tool {
+            return;
+        }
+        if self.gizmo.drag.is_some() {
+            self.gizmo.cancel_drag(&mut self.model);
+        }
+        self.gizmo.hovered_axis = None;
+        self.viewport_tool = tool;
+        match tool {
+            ViewportTool::Select => {
+                self.color_picker.tool = ActiveTool::Select;
+            }
+            ViewportTool::Move => {
+                self.color_picker.tool = ActiveTool::Select;
+                self.gizmo.mode = GizmoMode::Move;
+            }
+            ViewportTool::Rotate => {
+                self.color_picker.tool = ActiveTool::Select;
+                self.gizmo.mode = GizmoMode::Rotate;
+            }
+            ViewportTool::Paint => {
+                self.color_picker.tool = ActiveTool::Paint;
+            }
+            ViewportTool::Eyedropper => {
+                self.color_picker.tool = ActiveTool::Eyedropper;
+            }
+        }
+        self.status_message = format!("Tool: {} ({})", tool.label(), tool.shortcut());
+        self.rebuild_scene();
+    }
+
+    /// Whether a transform gizmo (Move or Rotate) should be rendered and pickable.
+    fn gizmo_active(&self) -> bool {
+        matches!(self.viewport_tool, ViewportTool::Move | ViewportTool::Rotate)
+    }
+
+    /// Start downloading Rebrickable's public part-colour catalog in the background.
+    fn start_color_catalog_download(&mut self, egui_ctx: egui::Context) {
+        if self.color_catalog_rx.is_some() {
+            return;
+        }
+        let Some(dest) = color_catalog_cache_path() else {
+            self.color_catalog_error =
+                Some("No user data directory available; colour catalog download disabled".to_owned());
+            return;
+        };
+        let colors = self.colors.clone();
+        let (tx, rx) = mpsc::channel();
+        self.color_catalog_rx = Some(rx);
+        self.color_catalog_error = None;
+        thread::spawn(move || {
+            let res = download_rebrickable_catalog(&dest, &colors);
+            let _ = tx.send(res);
+            egui_ctx.request_repaint();
+        });
+    }
+
+    /// Complete any background Rebrickable part-colour catalog download.
+    fn poll_color_catalog(&mut self) {
+        let Some(rx) = &self.color_catalog_rx else {
+            return;
+        };
+        if let Ok(result) = rx.try_recv() {
+            self.color_catalog_rx = None;
+            match result {
+                Ok(cat) => {
+                    let n = cat.len();
+                    self.color_catalog = Some(cat);
+                    self.color_catalog_error = None;
+                    self.color_picker.official_only = true;
+                    self.status_message = format!("Loaded Rebrickable colour catalog ({n} parts)");
+                }
+                Err(err) => {
+                    self.color_catalog_error = Some(err);
+                }
+            }
+        }
+    }
+
+    /// Run `action`, first asking "Save changes?" if the model has unsaved edits. Ignored while
+    /// another question is open.
+    fn request_doc_action(&mut self, action: DocAction) {
+        if self.prompt.is_some() {
+            return;
+        }
+        if self.dirty {
+            self.prompt = Some(DocPrompt::Unsaved(action));
+        } else {
+            self.perform_doc_action(action);
+        }
+    }
+
+    /// Run `action` now; the user has saved or chosen to discard unsaved edits.
+    fn perform_doc_action(&mut self, action: DocAction) {
+        match action {
+            DocAction::New => self.action_new(),
+            DocAction::Open => self.action_open_dialog(),
+            DocAction::Recover => self.recover_autosave(),
+            DocAction::Quit => {
+                self.close_confirmed = true;
+                self.close_now = true;
+            }
+        }
+    }
+
+    /// Apply the user's answer to "Save changes?" for `action`.
+    fn answer_unsaved(&mut self, action: DocAction, choice: UnsavedChoice) {
+        self.prompt = None;
+        match choice {
+            UnsavedChoice::Cancel => {}
+            UnsavedChoice::DontSave => {
+                self.discard_unsaved_changes();
+                self.perform_doc_action(action);
+            }
+            // Runs `action` only if the save went through; a cancelled Save As cancels it.
+            UnsavedChoice::Save => self.save_then(Some(action)),
+        }
+    }
+
+    /// Apply the user's answer to the overwrite question for a recovered document.
+    fn answer_overwrite(&mut self, path: &Path, then: Option<DocAction>, choice: OverwriteChoice) {
+        self.prompt = None;
+        match choice {
+            OverwriteChoice::Cancel => return,
+            OverwriteChoice::Overwrite => self.save_to_path(path),
+            OverwriteChoice::SaveAs => self.action_save_as(),
+        }
+        self.continue_if_saved(then);
+    }
+
+    /// The user chose not to save: forget the unsaved edits and this session's recovery copy.
+    fn discard_unsaved_changes(&mut self) {
+        self.dirty = false;
+        self.autosaved_generation = None;
+        if let Some(store) = &self.autosave {
+            store.clear();
+        }
+    }
+
+    fn continue_if_saved(&mut self, then: Option<DocAction>) {
+        if !self.dirty
+            && let Some(action) = then
+        {
+            self.perform_doc_action(action);
+        }
+    }
+
+    /// Save (Save As when untitled; ask first when overwriting a recovered document's original),
+    /// then run `then` if the document ended up saved.
+    fn save_then(&mut self, then: Option<DocAction>) {
+        match self.loaded_path.clone() {
+            Some(path) if self.recovered_from.as_deref() == Some(path.as_path()) => {
+                self.prompt = Some(DocPrompt::ConfirmOverwrite { path, then });
+            }
+            Some(path) => {
+                self.save_to_path(&path);
+                self.continue_if_saved(then);
+            }
+            None => {
+                self.action_save_as();
+                self.continue_if_saved(then);
+            }
+        }
+    }
+
+    /// Handle a window close request (title-bar X, Alt+F4, File -> Quit): cancel it and ask
+    /// "Save changes?" while there are unsaved edits.
+    fn handle_close_request(&mut self, ctx: &egui::Context) {
+        if self.close_now {
+            self.close_now = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if ctx.input(|i| i.viewport().close_requested()) && self.dirty && !self.close_confirmed {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if self.prompt.is_none() {
+                self.prompt = Some(DocPrompt::Unsaved(DocAction::Quit));
+            }
+            ctx.request_repaint();
+        }
+    }
+
+    /// Show the open modal question, if any, and apply the answer.
+    fn show_prompt(&mut self, ctx: &egui::Context) {
+        let Some(prompt) = self.prompt.clone() else {
+            return;
+        };
+        match prompt {
+            DocPrompt::Unsaved(action) => {
+                let mut choice = None;
+                let name = self
+                    .loaded_path
+                    .as_deref()
+                    .and_then(Path::file_name)
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Untitled")
+                    .to_owned();
+                let response = egui::Modal::new(egui::Id::unique("unsaved_changes_prompt")).show(ctx, |ui| {
+                    ui.heading("Save changes?");
+                    ui.label(format!("{name} has unsaved changes. Save them first?"));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Save").clicked() {
+                            choice = Some(UnsavedChoice::Save);
+                        }
+                        if ui.button("Don't Save").clicked() {
+                            choice = Some(UnsavedChoice::DontSave);
+                        }
+                        if ui.button("Cancel").clicked() {
+                            choice = Some(UnsavedChoice::Cancel);
+                        }
+                    });
+                });
+                if choice.is_none() && response.should_close() {
+                    choice = Some(UnsavedChoice::Cancel);
+                }
+                if let Some(choice) = choice {
+                    self.answer_unsaved(action, choice);
+                }
+            }
+            DocPrompt::ConfirmOverwrite { path, then } => {
+                let mut choice = None;
+                let response = egui::Modal::new(egui::Id::unique("overwrite_recovered_prompt")).show(ctx, |ui| {
+                    ui.heading("Overwrite original file?");
+                    ui.label(format!(
+                        "This document was recovered from an autosave of {}.\nThe file on disk may have changed since then.",
+                        path.display()
+                    ));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Overwrite").clicked() {
+                            choice = Some(OverwriteChoice::Overwrite);
+                        }
+                        if ui.button("Save As...").clicked() {
+                            choice = Some(OverwriteChoice::SaveAs);
+                        }
+                        if ui.button("Cancel").clicked() {
+                            choice = Some(OverwriteChoice::Cancel);
+                        }
+                    });
+                });
+                if choice.is_none() && response.should_close() {
+                    choice = Some(OverwriteChoice::Cancel);
+                }
+                if let Some(choice) = choice {
+                    self.answer_overwrite(&path, then, choice);
+                }
+            }
+        }
+    }
+
+    /// Start a blank untitled model (File -> New / Ctrl+N). Callers go through
+    /// [`Self::request_doc_action`] so unsaved edits are offered for saving first.
+    fn action_new(&mut self) {
+        self.model = Model::new();
+        self.command_stack.clear();
+        self.selection.clear();
+        self.gizmo.drag = None;
+        self.gizmo.hovered_axis = None;
+        self.ghost = None;
+        self.loaded_path = None;
+        self.recovered_from = None;
+        self.watcher = None;
+        self.dirty = false;
+        // Only this session's own slot; unresolved recoveries of other sessions stay offered.
+        self.autosaved_generation = None;
+        if let Some(store) = &self.autosave {
+            store.clear();
+        }
+        self.placement_world = None;
+        self.rebuild_scene();
+        self.ground.follow_model_bounds(None);
+        self.camera = Camera::default();
+        self.status_message = "New untitled model".to_owned();
+    }
+
+    /// Open a model using the native OS file picker (File -> Open / Ctrl+O).
+    fn action_open_dialog(&mut self) {
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("Open LDraw Model")
+            .add_filter("LDraw Model (*.mpd, *.ldr)", &["mpd", "ldr"]);
+        if let Some(parent) = self.loaded_path.as_deref().and_then(Path::parent) {
+            dialog = dialog.set_directory(parent);
+        }
+        if let Some(path) = dialog.pick_file() {
+            self.open_file(&path);
+        } else {
+            self.status_message = NO_DIALOG_RESULT.to_owned();
+        }
+    }
+
+    /// Recover the first pending autosave snapshot into the current session, replacing the
+    /// current model (callers ask to save it first). The document keeps the original path, but
+    /// the first save to it asks before overwriting, since that file may have changed on disk.
+    fn recover_autosave(&mut self) {
+        if self.pending_recovery.is_empty() {
+            return;
+        }
+        let snap = self.pending_recovery.remove(0);
+        let display_path = snap
+            .meta
+            .source_path
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("recovered.mpd"));
+        let generation_before = self.edit_generation;
+        self.load_model_bytes(&snap.mpd_bytes, &display_path, CameraFit::FitToModel);
+        if self.edit_generation == generation_before {
+            // Parse failure: keep the snapshot on disk so it is offered again next start.
+            return;
+        }
+        // No live-reload watcher for a recovered document: the original file is not ours yet.
+        self.watcher = None;
+        self.loaded_path = snap.meta.source_path.clone();
+        self.recovered_from = snap.meta.source_path.clone();
+        self.dirty = true;
+        // Move the work into this session's own slot before deleting the orphan, so a crash in
+        // between never loses it.
+        let moved = match &self.autosave {
+            Some(store) => store.write(&self.model, self.loaded_path.as_deref()).is_ok(),
+            None => true,
+        };
+        if moved {
+            self.autosaved_generation = Some(self.edit_generation);
+            self.last_autosave = Instant::now();
+            snap.remove();
+        }
+        self.status_message = format!("Recovered unsaved session ({} placement(s))", self.model.len());
+    }
+
+    /// Discard the first pending autosave snapshot (another session's slot) from disk.
+    fn discard_autosave(&mut self) {
+        if self.pending_recovery.is_empty() {
+            return;
+        }
+        self.pending_recovery.remove(0).remove();
+        self.status_message = "Discarded autosave recovery".to_owned();
+    }
+
+    /// Load `path` as the current document. Callers that replace a dirty model go through
+    /// [`Self::request_doc_action`] first. Pending recoveries stay offered.
     fn open_file(&mut self, path: &Path) {
         match fs::read(path) {
             Ok(bytes) => {
                 self.load_model_bytes(&bytes, path, CameraFit::FitToModel);
+                self.dirty = false;
+                self.recovered_from = None;
                 self.watcher = Some(FileWatcher::new(path.to_path_buf(), Duration::from_millis(200)));
             }
             Err(err) => {
@@ -285,10 +752,10 @@ impl QuickBrickApp {
     fn rebuild_scene(&mut self) -> Option<(Vec3, Vec3)> {
         self.scene_version = self.scene_version.wrapping_add(1);
 
-        // Distinct part keys in mesh-id order; each part occupies `STUD_LOD_TIERS` consecutive
-        // mesh slots (`Full`, `Simplified`, `Omitted`). The ghost's part (if any) is appended so
-        // moving the ghost never needs a new mesh.
-        let mut part_to_mesh: HashMap<String, usize> = HashMap::new();
+        // Distinct part keys in deterministic order; each part is split by triangle colour
+        // (`ColorId::MAIN` + any explicit subpart/pattern/glass colours), and each colour group
+        // occupies `STUD_LOD_TIERS` consecutive mesh slots (`Full`, `Simplified`, `Omitted`).
+        let mut seen_parts: HashMap<String, ()> = HashMap::new();
         let mut mesh_keys: Vec<String> = Vec::new();
         let ghost_key = self.ghost.as_ref().map(|g| g.part_id.to_ascii_lowercase());
         for key in self
@@ -298,38 +765,71 @@ impl QuickBrickApp {
             .map(|p| p.part.as_str().to_ascii_lowercase())
             .chain(ghost_key)
         {
-            if !part_to_mesh.contains_key(&key) {
-                part_to_mesh.insert(key.clone(), mesh_keys.len() * STUD_LOD_TIERS);
+            if !seen_parts.contains_key(&key) {
+                seen_parts.insert(key.clone(), ());
                 mesh_keys.push(key);
             }
         }
 
-        let mesh_vertices = if mesh_keys == self.scene_mesh_keys {
-            Arc::clone(&self.scene.mesh_vertices)
+        let (mesh_vertices, part_to_mesh) = if mesh_keys == self.scene_mesh_keys && !self.scene_part_to_mesh.is_empty()
+        {
+            (Arc::clone(&self.scene.mesh_vertices), self.scene_part_to_mesh.clone())
         } else {
             self.mesh_version = self.mesh_version.wrapping_add(1);
             let mut verts: Vec<Vec<MeshVertex>> = Vec::with_capacity(mesh_keys.len() * STUD_LOD_TIERS);
+            let mut map: HashMap<String, Vec<(ColorId, usize)>> = HashMap::with_capacity(mesh_keys.len());
             for key in &mesh_keys {
-                for detail in [StudDetail::Full, StudDetail::Simplified, StudDetail::Omitted] {
-                    let tier_verts = match self.part_meshes.get_lod(key, detail, self.library.as_ref()) {
-                        Some(mesh) => mesh
-                            .triangles
-                            .iter()
-                            .flat_map(|t| {
-                                let n = t.normal.to_array();
-                                t.vertices.map(|v| MeshVertex {
-                                    position: v.to_array(),
-                                    normal: n,
-                                })
-                            })
-                            .collect(),
-                        None => Vec::new(),
-                    };
-                    verts.push(tier_verts);
+                let lod_meshes = [
+                    self.part_meshes.get_lod(key, StudDetail::Full, self.library.as_ref()),
+                    self.part_meshes
+                        .get_lod(key, StudDetail::Simplified, self.library.as_ref()),
+                    self.part_meshes
+                        .get_lod(key, StudDetail::Omitted, self.library.as_ref()),
+                ];
+                let mut sub_colors: Vec<ColorId> = Vec::new();
+                if let Some(full) = &lod_meshes[0] {
+                    for t in &full.triangles {
+                        if !sub_colors.contains(&t.color) {
+                            sub_colors.push(t.color);
+                        }
+                    }
+                }
+                if sub_colors.is_empty() {
+                    // Fallback box slot when the part could not be flattened.
+                    let base = verts.len();
+                    for _ in 0..STUD_LOD_TIERS {
+                        verts.push(Vec::new());
+                    }
+                    map.insert(key.clone(), vec![(ColorId::MAIN, base)]);
+                } else {
+                    let mut groups = Vec::with_capacity(sub_colors.len());
+                    for col in sub_colors {
+                        let base = verts.len();
+                        for mesh_opt in &lod_meshes {
+                            let tier_verts = match mesh_opt {
+                                Some(mesh) => mesh
+                                    .triangles
+                                    .iter()
+                                    .filter(|t| t.color == col)
+                                    .flat_map(|t| {
+                                        let n = t.normal.to_array();
+                                        t.vertices.map(|v| MeshVertex {
+                                            position: v.to_array(),
+                                            normal: n,
+                                        })
+                                    })
+                                    .collect(),
+                                None => Vec::new(),
+                            };
+                            verts.push(tier_verts);
+                        }
+                        groups.push((col, base));
+                    }
+                    map.insert(key.clone(), groups);
                 }
             }
             self.scene_mesh_keys = mesh_keys;
-            Arc::new(verts)
+            (Arc::new(verts), map)
         };
 
         let mut instances: Vec<RenderInstance> = Vec::with_capacity(self.model.len() + 1);
@@ -345,30 +845,42 @@ impl QuickBrickApp {
             let reduced = self
                 .part_meshes
                 .get_lod(&key, StudDetail::Omitted, self.library.as_ref());
-            let mesh_id = part_to_mesh.get(&key).copied().unwrap_or(0);
 
-            let rgba = resolve_rgba(&self.colors, placement.color);
-            instances.push(RenderInstance {
-                mesh_id,
-                color_id: placement.color,
-                rgba,
-                transform: placement.transform,
-            });
-
-            push_part_lines(
-                &mut part_lines.full,
-                flattened.as_deref(),
-                placement.transform,
-                placement.color,
-                &self.colors,
-            );
-            push_part_lines(
-                &mut part_lines.reduced,
-                reduced.as_deref(),
-                placement.transform,
-                placement.color,
-                &self.colors,
-            );
+            if let Some(groups) = part_to_mesh.get(&key) {
+                for (idx, &(sub_color, mesh_id)) in groups.iter().enumerate() {
+                    let effective_color = if sub_color == ColorId::MAIN {
+                        placement.color
+                    } else {
+                        sub_color
+                    };
+                    let rgba = resolve_rgba(&self.colors, effective_color);
+                    instances.push(RenderInstance {
+                        mesh_id,
+                        color_id: effective_color,
+                        rgba,
+                        transform: placement.transform,
+                    });
+                    if idx == 0 {
+                        push_part_lines(
+                            &mut part_lines.full,
+                            flattened.as_deref(),
+                            placement.transform,
+                            placement.color,
+                            &self.colors,
+                        );
+                        push_part_lines(
+                            &mut part_lines.reduced,
+                            reduced.as_deref(),
+                            placement.transform,
+                            placement.color,
+                            &self.colors,
+                        );
+                    } else {
+                        part_lines.full.end_instance();
+                        part_lines.reduced.end_instance();
+                    }
+                }
+            }
 
             if let Some(mesh) = flattened.as_deref() {
                 if let Some((bmin, bmax)) = mesh.bounds {
@@ -408,13 +920,17 @@ impl QuickBrickApp {
             edges.extend(build_obb_highlight_edges(&obb, highlight_color));
         }
 
-        // Move / Rotate gizmo overlay when parts are selected and not placing a ghost (#27).
-        if self.ghost.is_none()
+        // Move / Rotate 3D gizmo overlay when the active tool is Move/Rotate, parts are selected,
+        // and not placing a ghost (#27).
+        let mut overlay_meshes = Vec::new();
+        if self.gizmo_active()
+            && self.ghost.is_none()
             && let Some(center) = GizmoState::selection_center(&self.model, &self.selection)
         {
             let handle_len = self.gizmo_handle_len();
             let active = self.gizmo.drag.as_ref().map(|d| d.axis).or(self.gizmo.hovered_axis);
             edges.extend(build_gizmo_edges(self.gizmo.mode, center, handle_len, active));
+            overlay_meshes = build_gizmo_meshes(self.gizmo.mode, center, handle_len, active);
         }
 
         let center_xz = match model_bounds {
@@ -430,6 +946,7 @@ impl QuickBrickApp {
             mesh_vertices,
             instances,
             edges,
+            overlay_meshes,
             part_lines: Arc::new(part_lines),
             model_center_xz: center_xz,
         };
@@ -458,6 +975,7 @@ impl QuickBrickApp {
             mesh_vertices: Arc::clone(&self.scene.mesh_vertices),
             instances: self.scene.instances[..n_instances.min(self.scene.instances.len())].to_vec(),
             edges: self.scene.edges[..n_edges.min(self.scene.edges.len())].to_vec(),
+            overlay_meshes: self.scene.overlay_meshes.clone(),
             part_lines: Arc::clone(&self.scene.part_lines),
             model_center_xz: self.scene.model_center_xz,
         };
@@ -471,26 +989,33 @@ impl QuickBrickApp {
             return;
         };
         let key = ghost.part_id.to_ascii_lowercase();
-        let Some(&mesh_id) = self.scene_part_to_mesh.get(&key) else {
+        let Some(groups) = self.scene_part_to_mesh.get(&key).cloned() else {
             return;
         };
         let flattened = self.part_meshes.get(&key, self.library.as_ref());
 
-        let mut ghost_rgba = if ghost.colliding {
-            [0.95, 0.15, 0.15, 0.60]
-        } else {
-            let mut c = resolve_rgba(&self.colors, self.color_picker.active_color);
-            c[3] = 0.55;
-            c
-        };
-        ghost_rgba[3] = ghost_rgba[3].min(0.65);
+        for (sub_color, mesh_id) in groups {
+            let effective_color = if sub_color == ColorId::MAIN {
+                self.color_picker.active_color
+            } else {
+                sub_color
+            };
+            let mut ghost_rgba = if ghost.colliding {
+                [0.95, 0.15, 0.15, 0.60]
+            } else {
+                let mut c = resolve_rgba(&self.colors, effective_color);
+                c[3] = c[3].min(0.55);
+                c
+            };
+            ghost_rgba[3] = ghost_rgba[3].min(0.65);
 
-        scene.instances.push(RenderInstance {
-            mesh_id,
-            color_id: self.color_picker.active_color,
-            rgba: ghost_rgba,
-            transform: ghost.transform,
-        });
+            scene.instances.push(RenderInstance {
+                mesh_id,
+                color_id: effective_color,
+                rgba: ghost_rgba,
+                transform: ghost.transform,
+            });
+        }
 
         let (bmin, bmax) = flattened
             .as_ref()
@@ -529,6 +1054,8 @@ impl QuickBrickApp {
     /// Forget everything derived from the model's geometry; call after any model mutation.
     fn mark_model_changed(&mut self) {
         self.placement_world = None;
+        self.dirty = true;
+        self.edit_generation = self.edit_generation.wrapping_add(1);
     }
 
     /// Connectivity and collision body bounds of `part`, inferred once per part per session.
@@ -649,9 +1176,9 @@ impl QuickBrickApp {
         Some(Ray::new(origin, dir))
     }
 
-    /// Gizmo axis under `ray`, if the gizmo is shown (parts selected, no ghost being placed).
+    /// Gizmo axis under `ray`, if the gizmo is shown (Move/Rotate tool, parts selected, no ghost).
     fn gizmo_axis_under(&self, ray: &Ray) -> Option<GizmoAxis> {
-        if self.ghost.is_some() {
+        if !self.gizmo_active() || self.ghost.is_some() {
             return None;
         }
         let center = GizmoState::selection_center(&self.model, &self.selection)?;
@@ -742,6 +1269,7 @@ impl QuickBrickApp {
     /// Swap in a freshly downloaded or user-selected LDraw library and re-flatten the scene.
     fn apply_loaded_library(&mut self, loaded: LoadedLibrary, egui_ctx: &egui::Context) {
         let count = loaded.index.len();
+        let was_dirty = self.dirty;
         self.library = Some(loaded.index);
         self.colors = loaded.colors;
         self.palette = PaletteState::new(self.library.as_ref());
@@ -749,7 +1277,9 @@ impl QuickBrickApp {
         self.part_meshes = PartMeshCache::default();
         self.part_geometry.clear();
         self.scene_mesh_keys.clear();
-        self.mark_model_changed();
+        self.scene_part_to_mesh.clear();
+        self.placement_world = None;
+        self.dirty = was_dirty;
         self.rebuild_scene();
         let mut message = format!(
             "Loaded LDraw library ({count} parts) from {}",
@@ -767,27 +1297,134 @@ impl QuickBrickApp {
         self.library_setup.set_loaded_path(Some(loaded.source_path));
     }
 
-    /// Save the model to the file it was loaded from. Does nothing (beyond a status message) when
-    /// no file is loaded.
+    /// Save the current model to `loaded_path`, or open the native Save As dialog if untitled.
+    /// A recovered document asks before overwriting its original.
     fn action_save(&mut self) {
-        let Some(path) = self.loaded_path.clone() else {
-            self.status_message = "Nothing to save to: open a file first (File -> Open)".to_owned();
+        self.save_then(None);
+    }
+
+    /// Prompt for a destination path via the native OS Save dialog and write the model there.
+    fn action_save_as(&mut self) {
+        let default_name = self
+            .loaded_path
+            .as_deref()
+            .and_then(Path::file_name)
+            .and_then(|s| s.to_str())
+            .unwrap_or("untitled.mpd");
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("Save LDraw Model")
+            .set_file_name(default_name)
+            .add_filter("LDraw MPD (*.mpd)", &["mpd"])
+            .add_filter("LDraw LDR (*.ldr)", &["ldr"]);
+        if let Some(parent) = self.loaded_path.as_deref().and_then(Path::parent) {
+            dialog = dialog.set_directory(parent);
+        }
+        if let Some(mut path) = dialog.save_file() {
+            if path.extension().is_none() {
+                path.set_extension("mpd");
+            }
+            self.save_to_path(&path);
+        } else {
+            self.status_message = NO_DIALOG_RESULT.to_owned();
+        }
+    }
+
+    /// Show the minimal "Type a path" window used when the native dialog is cancelled or missing.
+    fn ui_path_prompt(&mut self, ctx: &egui::Context) {
+        let Some(prompt) = &mut self.path_prompt else {
             return;
         };
+        let mut open = true;
+        let mut submit = false;
+        let title = if prompt.save { "Save to path" } else { "Open path" };
+        egui::Window::new(title)
+            .open(&mut open)
+            .collapsible(false)
+            .show(ctx, |ui| {
+                let resp = ui.text_edit_singleline(&mut prompt.text);
+                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if ui.button(if prompt.save { "Save" } else { "Open" }).clicked() || enter {
+                    submit = true;
+                }
+            });
+        if submit {
+            let text = prompt.text.trim().to_owned();
+            let save = prompt.save;
+            if !text.is_empty() {
+                self.path_prompt = None;
+                let mut path = PathBuf::from(text);
+                if save {
+                    if path.extension().is_none() {
+                        path.set_extension("mpd");
+                    }
+                    self.save_to_path(&path);
+                } else {
+                    self.open_file(&path);
+                }
+            }
+        } else if !open {
+            self.path_prompt = None;
+        }
+    }
+
+    /// Write the model to `path`, update `loaded_path` + watcher, and clear the dirty/autosave state.
+    fn save_to_path(&mut self, path: &Path) {
         let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("model.mpd");
         let text = save_model_mpd(&self.model, name);
-        match fs::write(&path, &text) {
+        match fs::write(path, &text) {
             Ok(()) => {
+                self.loaded_path = Some(path.to_path_buf());
+                self.recovered_from = None;
+                self.dirty = false;
+                // Only this session's own slot; pending recoveries of other sessions stay offered.
+                self.autosaved_generation = None;
+                if let Some(store) = &self.autosave {
+                    store.clear();
+                }
                 // Our own write must not look like an external edit to the live-reload watcher.
                 if let Some(watcher) = &mut self.watcher
                     && watcher.path() == path
                 {
                     watcher.acknowledge_write(text.as_bytes());
+                } else {
+                    let mut watcher = FileWatcher::new(path.to_path_buf(), Duration::from_millis(200));
+                    watcher.acknowledge_write(text.as_bytes());
+                    self.watcher = Some(watcher);
                 }
                 self.status_message = format!("Saved {} ({} placement(s))", path.display(), self.model.len());
             }
             Err(err) => {
                 self.status_message = format!("Failed to save {}: {err}", path.display());
+            }
+        }
+    }
+
+    /// Periodically write this session's autosave snapshot when the model has unsaved edits
+    /// that were not written yet. Returns how long until the next check is due, if one is (egui
+    /// only redraws on input, so the caller schedules a repaint for it).
+    fn maybe_autosave(&mut self) -> Option<Duration> {
+        let store = self.autosave.as_ref()?;
+        let decision = decide_autosave(AutosaveInputs {
+            dirty: self.dirty,
+            model_empty: self.model.is_empty(),
+            generation: self.edit_generation,
+            written_generation: self.autosaved_generation,
+            since_last_write: self.last_autosave.elapsed(),
+            interval: AUTOSAVE_INTERVAL,
+            target_is_unresolved_recovery: self.pending_recovery.iter().any(|snap| snap.occupies(store)),
+        });
+        match decision {
+            AutosaveDecision::Idle => None,
+            AutosaveDecision::WaitFor(remaining) => Some(remaining),
+            AutosaveDecision::WriteNow => {
+                // On failure, retry after a full interval rather than every frame.
+                self.last_autosave = Instant::now();
+                if store.write(&self.model, self.loaded_path.as_deref()).is_ok() {
+                    self.autosaved_generation = Some(self.edit_generation);
+                    None
+                } else {
+                    Some(AUTOSAVE_INTERVAL)
+                }
             }
         }
     }
@@ -853,26 +1490,46 @@ fn resolve_rgba(table: &ColorTable, color: ColorId) -> [f32; 4] {
 
 /// Colour of a flattened edge or conditional line (`color`, `main_color`) in a part placed in
 /// `placement`: 16 is the placement colour, 24 the edge colour of the line's main colour.
+///
+/// Translucent surfaces (like Trans-Clear `47` or Glitter Trans-Clear `117`) have near-white
+/// `EDGE` entries in `LDConfig.ldr`; softening their line alpha avoids harsh white outlines
+/// across glass and patterned subparts.
 fn line_rgba(table: &ColorTable, color: ColorId, main_color: ColorId, placement: ColorId) -> [f32; 4] {
     let (color, parent) = line_color_for_placement(color, main_color, placement);
+    let parent_alpha = table
+        .resolve(parent, parent)
+        .map_or(1.0, |c| f32::from(c.alpha) / 255.0);
+    let alpha = if parent_alpha < 0.99 { 0.28 } else { 1.0 };
+
     if let Some(resolved) = table.resolve(color, parent) {
         let [r, g, b] = resolved.rgb;
-        [f32::from(r) / 255.0, f32::from(g) / 255.0, f32::from(b) / 255.0, 1.0]
+        [f32::from(r) / 255.0, f32::from(g) / 255.0, f32::from(b) / 255.0, alpha]
     } else if color == ColorId::EDGE {
-        [0.12, 0.12, 0.12, 1.0]
+        [0.12, 0.12, 0.12, alpha]
     } else {
         let [r, g, b, _] = resolve_rgba(table, color);
-        [r, g, b, 1.0]
+        [r, g, b, alpha]
     }
 }
 
 impl eframe::App for QuickBrickApp {
+    /// Runs every frame, also while the window is minimized, so close requests and autosave are
+    /// handled even when `ui` is skipped.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.handle_close_request(ctx);
+        // Autosave of unsaved changes into this session's slot; wake up for the next one.
+        if let Some(wait) = self.maybe_autosave() {
+            ctx.request_repaint_after(wait);
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        // Complete any background LDraw library download or load.
+        // Complete any background LDraw library or Rebrickable colour catalog download.
         if let Some(loaded) = self.library_setup.poll() {
             self.apply_loaded_library(loaded, ui.ctx());
             ui.ctx().request_repaint();
         }
+        self.poll_color_catalog();
 
         // Upload any newly rendered background thumbnails (#32).
         if self.thumbnails.poll_ready(ui.ctx()) {
@@ -886,23 +1543,56 @@ impl eframe::App for QuickBrickApp {
                 let path = watcher.path().to_path_buf();
                 // A live reload keeps the user's view; only opening a file frames the model.
                 self.load_model_bytes(&bytes, &path, CameraFit::KeepView);
+                self.dirty = false;
             }
         }
 
         egui::Panel::top("menu_bar").show(ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button("File", |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label("Path:");
-                        ui.text_edit_singleline(&mut self.open_path_input);
-                        if ui.button("Open").clicked() {
-                            let p = PathBuf::from(self.open_path_input.trim());
-                            self.open_file(&p);
-                        }
-                    });
+                    if ui.button("New (Ctrl+N)").clicked() {
+                        self.request_doc_action(DocAction::New);
+                        ui.close();
+                    }
+                    if ui.button("Open... (Ctrl+O)").clicked() {
+                        ui.close();
+                        self.request_doc_action(DocAction::Open);
+                    }
+                    if ui.button("Open by path...").clicked() {
+                        self.path_prompt = Some(PathPrompt {
+                            save: false,
+                            text: self
+                                .loaded_path
+                                .as_ref()
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_default(),
+                        });
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Save (Ctrl+S)").clicked() {
+                        ui.close();
+                        self.action_save();
+                    }
+                    if ui.button("Save As... (Ctrl+Shift+S)").clicked() {
+                        ui.close();
+                        self.action_save_as();
+                    }
+                    if ui.button("Save to path...").clicked() {
+                        self.path_prompt = Some(PathPrompt {
+                            save: true,
+                            text: self
+                                .loaded_path
+                                .as_ref()
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_default(),
+                        });
+                        ui.close();
+                    }
                     ui.separator();
                     if ui.button("LDraw Library...").clicked() {
                         self.library_setup.open_window();
+                        ui.close();
                     }
                     ui.separator();
                     if ui.button("Quit").clicked() {
@@ -948,6 +1638,15 @@ impl eframe::App for QuickBrickApp {
                         self.rebuild_scene();
                     }
                 });
+                ui.menu_button("Tools", |ui| {
+                    for tool in ViewportTool::ALL {
+                        let label = format!("{} ({})", tool.label(), tool.shortcut());
+                        if ui.selectable_label(self.viewport_tool == tool, label).clicked() {
+                            self.set_tool(tool);
+                            ui.close();
+                        }
+                    }
+                });
                 ui.menu_button("View", |ui| {
                     for (label, preset) in [
                         ("Isometric", CameraPreset::Isometric),
@@ -979,9 +1678,57 @@ impl eframe::App for QuickBrickApp {
                     ui.radio_value(&mut self.stud_lod, StudLodMode::ForceOmitted, "Omitted");
                 });
                 ui.separator();
+                let doc_name = self
+                    .loaded_path
+                    .as_deref()
+                    .and_then(Path::file_name)
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Untitled");
+                let dirty_mark = if self.dirty { "*" } else { "" };
+                ui.strong(format!("{doc_name}{dirty_mark}"));
+                ui.separator();
                 ui.label(&self.status_message);
             });
         });
+
+        self.show_prompt(ui.ctx());
+
+        if let Some(snap) = self.pending_recovery.first() {
+            let count = snap.meta.placement_count;
+            let more = match self.pending_recovery.len() {
+                1 => String::new(),
+                n => format!(" (1 of {n})"),
+            };
+            let src = snap
+                .meta
+                .source_path
+                .as_deref()
+                .and_then(Path::file_name)
+                .and_then(|s| s.to_str())
+                .unwrap_or("Untitled")
+                .to_owned();
+            let mut do_recover = false;
+            let mut do_discard = false;
+            egui::Panel::top("recovery_banner").show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(245, 190, 65),
+                        format!("Unsaved session found ({src}, {count} placement(s)){more}."),
+                    );
+                    if ui.button("Recover").clicked() {
+                        do_recover = true;
+                    }
+                    if ui.button("Discard").clicked() {
+                        do_discard = true;
+                    }
+                });
+            });
+            if do_recover {
+                self.request_doc_action(DocAction::Recover);
+            } else if do_discard {
+                self.discard_autosave();
+            }
+        }
 
         egui::Panel::left("parts").show(ui, |ui| {
             if self.library.is_none() {
@@ -994,9 +1741,46 @@ impl eframe::App for QuickBrickApp {
         });
 
         self.library_setup.ui_window(ui.ctx());
+        self.ui_path_prompt(ui.ctx());
 
         egui::Panel::right("properties").show(ui, |ui| {
-            self.color_picker.ui(ui, &self.colors);
+            let prev_picker_tool = self.color_picker.tool;
+            let context_part: Option<String> = self.ghost.as_ref().map(|g| g.part_id.clone()).or_else(|| {
+                self.model
+                    .placements()
+                    .iter()
+                    .find(|p| self.selection.contains(p.id))
+                    .map(|p| p.part.as_str().to_owned())
+            });
+            let allowed_colors: Option<Vec<ColorId>> =
+                if let (Some(cat), Some(part_id)) = (&self.color_catalog, context_part.as_deref()) {
+                    let keywords: &[String] = self
+                        .library
+                        .as_ref()
+                        .and_then(|idx| idx.get(part_id))
+                        .map_or(&[], |e| e.keywords.as_slice());
+                    cat.colors_for_part(part_id, keywords).map(<[ColorId]>::to_vec)
+                } else {
+                    None
+                };
+            let catalog_ui = ColorCatalogUi {
+                loaded: self.color_catalog.is_some(),
+                downloading: self.color_catalog_rx.is_some(),
+                error: self.color_catalog_error.as_deref(),
+                context_part: context_part.as_deref(),
+                allowed_colors: allowed_colors.as_deref(),
+            };
+            let want_catalog_download = self.color_picker.ui(ui, &self.colors, &catalog_ui);
+            if want_catalog_download {
+                self.start_color_catalog_download(ui.ctx().clone());
+            }
+            if self.color_picker.tool != prev_picker_tool {
+                match self.color_picker.tool {
+                    ActiveTool::Select => self.set_tool(ViewportTool::Select),
+                    ActiveTool::Paint => self.set_tool(ViewportTool::Paint),
+                    ActiveTool::Eyedropper => self.set_tool(ViewportTool::Eyedropper),
+                }
+            }
             ui.separator();
             ui.heading("Selection");
             ui.horizontal_wrapped(|ui| {
@@ -1010,16 +1794,12 @@ impl eframe::App for QuickBrickApp {
                 self.selection.len(),
                 self.model.len()
             ));
-            ui.horizontal(|ui| {
-                ui.label("Gizmo:");
-                if ui
-                    .selectable_value(&mut self.gizmo.mode, GizmoMode::Move, "Move (G)")
-                    .changed()
-                    || ui
-                        .selectable_value(&mut self.gizmo.mode, GizmoMode::Rotate, "Rotate (R)")
-                        .changed()
-                {
-                    self.rebuild_scene();
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Tool:");
+                for tool in [ViewportTool::Select, ViewportTool::Move, ViewportTool::Rotate] {
+                    if ui.selectable_label(self.viewport_tool == tool, tool.label()).clicked() {
+                        self.set_tool(tool);
+                    }
                 }
             });
             ui.separator();
@@ -1071,8 +1851,16 @@ impl eframe::App for QuickBrickApp {
             } else if cmd_held && ui.input(|i| i.key_pressed(egui::Key::A)) {
                 select_all(&self.model, &mut self.selection);
                 self.rebuild_scene();
+            } else if !dragging && cmd_held && ui.input(|i| i.key_pressed(egui::Key::N)) {
+                self.request_doc_action(DocAction::New);
+            } else if !dragging && cmd_held && ui.input(|i| i.key_pressed(egui::Key::O)) {
+                self.request_doc_action(DocAction::Open);
             } else if !dragging && cmd_held && ui.input(|i| i.key_pressed(egui::Key::S)) {
-                self.action_save();
+                if shift_held_kb {
+                    self.action_save_as();
+                } else {
+                    self.action_save();
+                }
             } else if cmd_held && ui.input(|i| i.key_pressed(egui::Key::G)) {
                 self.grid_mode = match self.grid_mode {
                     GridMode::Coarse => GridMode::Medium,
@@ -1098,21 +1886,27 @@ impl eframe::App for QuickBrickApp {
                     self.ghost = None;
                     self.status_message = "Cancelled placement".to_owned();
                     self.refresh_ghost();
+                } else if self.viewport_tool != ViewportTool::Select {
+                    self.set_tool(ViewportTool::Select);
                 } else if self.selection.len() > 0 {
                     self.selection.clear();
                     self.rebuild_scene();
                 }
+            } else if ui.input(|i| i.key_pressed(egui::Key::Q)) {
+                self.set_tool(ViewportTool::Select);
             } else if ui.input(|i| i.key_pressed(egui::Key::G)) {
-                self.gizmo.mode = GizmoMode::Move;
-                self.rebuild_scene();
+                self.set_tool(ViewportTool::Move);
             } else if ui.input(|i| i.key_pressed(egui::Key::R)) {
                 if let Some(g) = &mut self.ghost {
                     g.rotate_steps(if shift_held_kb { 1 } else { 2 });
                     self.refresh_ghost();
                 } else {
-                    self.gizmo.mode = GizmoMode::Rotate;
-                    self.rebuild_scene();
+                    self.set_tool(ViewportTool::Rotate);
                 }
+            } else if ui.input(|i| i.key_pressed(egui::Key::B)) {
+                self.set_tool(ViewportTool::Paint);
+            } else if ui.input(|i| i.key_pressed(egui::Key::I)) {
+                self.set_tool(ViewportTool::Eyedropper);
             } else if ui.input(|i| i.key_pressed(egui::Key::F)) {
                 if let Some((min, max)) = self.rebuild_scene() {
                     self.camera.fit_to_bounds(min, max, 16.0 / 10.0);
@@ -1356,6 +2150,54 @@ impl eframe::App for QuickBrickApp {
                 },
             );
             ui.painter().add(cb);
+
+            // Live angle / distance readout badge while dragging a Move or Rotate gizmo.
+            if let Some(drag) = &self.gizmo.drag
+                && let Some(pointer) = ui.input(|i| i.pointer.latest_pos())
+            {
+                let readout = match drag.mode {
+                    GizmoMode::Rotate => format!("{}°", drag.applied_angle_rad.to_degrees().round() as i32),
+                    GizmoMode::Move => format!("{} LDU", drag.applied_delta.length().round() as i32),
+                };
+                let badge_pos = pointer + egui::Vec2::new(18.0, 14.0);
+                let painter = ui.painter();
+                let galley = painter.layout_no_wrap(
+                    readout,
+                    egui::FontId::proportional(14.0),
+                    egui::Color32::from_rgb(255, 168, 60),
+                );
+                let badge_rect = egui::Rect::from_min_size(badge_pos, galley.size() + egui::Vec2::new(12.0, 6.0));
+                painter.rect_filled(
+                    badge_rect,
+                    egui::CornerRadius::same(6),
+                    egui::Color32::from_rgba_premultiplied(20, 24, 32, 220),
+                );
+                painter.galley(badge_pos + egui::Vec2::new(6.0, 3.0), galley, egui::Color32::WHITE);
+            }
+
+            // Translucent Blender-style Tool rail (left edge) & View bar (top right).
+            if let Some(tool) = show_tool_rail(ui.ctx(), rect, self.viewport_tool) {
+                self.set_tool(tool);
+            }
+            if let Some(view_act) = show_view_bar(ui.ctx(), rect, &self.camera, self.ground.mode) {
+                match view_act {
+                    ViewAction::Preset(preset) => self.camera.set_preset(preset),
+                    ViewAction::ToggleOrtho => self.camera.toggle_orthographic(),
+                    ViewAction::CycleGround => {
+                        self.ground.mode = match self.ground.mode {
+                            GroundMode::Grid => GroundMode::Baseplate,
+                            GroundMode::Baseplate => GroundMode::Hidden,
+                            GroundMode::Hidden => GroundMode::Grid,
+                        };
+                    }
+                    ViewAction::FitToModel => {
+                        if let Some((min, max)) = self.rebuild_scene() {
+                            self.camera
+                                .fit_to_bounds(min, max, rect.width() / rect.height().max(1.0));
+                        }
+                    }
+                }
+            }
         });
     }
 }
@@ -1501,28 +2343,42 @@ mod tests {
     }
 
     #[test]
-    fn save_writes_only_the_loaded_file_and_does_not_trigger_a_reload() {
+    fn save_writes_to_path_clears_dirty_and_does_not_trigger_a_reload() {
         let dir = std::env::temp_dir().join(format!("quickbrick-app-save-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("model.ldr");
-        let other = dir.join("typed-but-not-opened.ldr");
+        let untitled_dest = dir.join("from-untitled.mpd");
         fs::write(&path, ONE_BRICK).unwrap();
 
         let mut app = QuickBrickApp::with_library(None, ColorTable::default(), egui::Context::default());
+        app.autosave = Some(AutosaveStore::open(dir.join("autosave"), "save-test").unwrap());
 
-        // Nothing loaded: Ctrl+S writes nothing, even with a path typed in the Open box.
-        app.open_path_input = other.display().to_string();
-        app.action_save();
-        assert!(!other.exists());
+        // Untitled document can be saved directly to a chosen path without opening a file first.
+        app.model
+            .insert(PartId::new("3001.dat"), ColorId(4), Affine3A::IDENTITY);
+        app.mark_model_changed();
+        assert!(app.dirty);
+        app.save_to_path(&untitled_dest);
+        assert!(untitled_dest.exists());
+        assert!(!app.dirty);
+        assert_eq!(app.loaded_path.as_deref(), Some(untitled_dest.as_path()));
 
+        // File -> New resets to a clean blank scene without needing a path.
+        app.action_new();
+        assert!(app.model.is_empty());
+        assert!(app.loaded_path.is_none());
+        assert!(!app.dirty);
+
+        // Open, edit, and Save back to the loaded file without triggering live reload.
         app.open_file(&path);
-        app.open_path_input = other.display().to_string();
+        assert!(!app.dirty);
         app.selection.select_single(app.model.placements()[0].id, false);
         app.action_clone();
+        assert!(app.dirty);
         assert!(app.command_stack.can_undo());
         app.action_save();
+        assert!(!app.dirty);
 
-        assert!(!other.exists(), "save must not follow the Open path box");
         let saved = fs::read_to_string(&path).unwrap();
         assert_eq!(saved.matches("3001.dat").count(), 2);
         assert!(
@@ -1532,6 +2388,249 @@ mod tests {
         assert!(app.command_stack.can_undo(), "undo history survives a save");
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn app_with_store(dir: &Path, session: &str) -> QuickBrickApp {
+        let mut app = QuickBrickApp::with_library(None, ColorTable::default(), egui::Context::default());
+        app.autosave = Some(AutosaveStore::open(dir.to_path_buf(), session).unwrap());
+        app
+    }
+
+    fn add_brick(app: &mut QuickBrickApp) {
+        app.model
+            .insert(PartId::new("3001.dat"), ColorId(4), Affine3A::IDENTITY);
+        app.mark_model_changed();
+    }
+
+    /// Make the next `maybe_autosave` due now.
+    fn autosave_due(app: &mut QuickBrickApp) {
+        app.last_autosave = Instant::now().checked_sub(AUTOSAVE_INTERVAL * 2).unwrap();
+    }
+
+    #[test]
+    fn new_and_quit_ask_before_discarding_unsaved_work() {
+        let dir = std::env::temp_dir().join(format!("quickbrick-app-prompt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let own_slot = autosave::slot_paths(&dir, "flow").mpd;
+        let mut app = app_with_store(&dir, "flow");
+
+        // A clean document is replaced without a question.
+        app.request_doc_action(DocAction::New);
+        assert!(app.prompt.is_none());
+
+        add_brick(&mut app);
+        autosave_due(&mut app);
+        assert_eq!(app.maybe_autosave(), None);
+        assert!(own_slot.exists());
+
+        // New on a dirty model asks first and touches nothing until answered.
+        app.request_doc_action(DocAction::New);
+        assert_eq!(app.prompt, Some(DocPrompt::Unsaved(DocAction::New)));
+        assert_eq!(app.model.len(), 1);
+        assert!(
+            own_slot.exists(),
+            "New must not clear the recovery copy before the user chose"
+        );
+        // A second request while the question is open is ignored.
+        app.request_doc_action(DocAction::Quit);
+        assert_eq!(app.prompt, Some(DocPrompt::Unsaved(DocAction::New)));
+
+        app.answer_unsaved(DocAction::New, UnsavedChoice::Cancel);
+        assert!(app.prompt.is_none());
+        assert_eq!(app.model.len(), 1);
+        assert!(app.dirty);
+        assert!(own_slot.exists());
+
+        app.request_doc_action(DocAction::New);
+        app.answer_unsaved(DocAction::New, UnsavedChoice::DontSave);
+        assert!(app.model.is_empty());
+        assert!(!app.dirty);
+        assert!(!own_slot.exists());
+
+        // Save on a titled document saves, then runs the action.
+        let path = dir.join("model.ldr");
+        fs::write(&path, ONE_BRICK).unwrap();
+        app.open_file(&path);
+        add_brick(&mut app);
+        app.request_doc_action(DocAction::New);
+        app.answer_unsaved(DocAction::New, UnsavedChoice::Save);
+        assert_eq!(fs::read_to_string(&path).unwrap().matches("3001.dat").count(), 2);
+        assert!(app.model.is_empty() && app.loaded_path.is_none());
+
+        // Quit on a dirty model asks; Don't Save lets the close through and forgets the slot.
+        add_brick(&mut app);
+        app.request_doc_action(DocAction::Quit);
+        assert!(!app.close_now);
+        app.answer_unsaved(DocAction::Quit, UnsavedChoice::DontSave);
+        assert!(app.close_now && app.close_confirmed);
+        assert!(!app.dirty);
+
+        drop(app);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Run one egui frame of close handling and return its output (texture deltas discarded).
+    fn run_frame(ctx: &egui::Context, app: &mut QuickBrickApp, input: egui::RawInput) -> egui::FullOutput {
+        let mut out = ctx.run_ui(input, |ui| app.handle_close_request(ui.ctx()));
+        out.textures_delta.clear();
+        out
+    }
+
+    #[test]
+    fn window_close_with_unsaved_work_is_cancelled_and_asks() {
+        let mut app = QuickBrickApp::with_library(None, ColorTable::default(), egui::Context::default());
+        let ctx = egui::Context::default();
+        let close_input = || {
+            let mut input = egui::RawInput::default();
+            input
+                .viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .events
+                .push(egui::ViewportEvent::Close);
+            input
+        };
+        let cancelled = |out: &egui::FullOutput| {
+            out.viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .is_some_and(|v| v.commands.contains(&egui::ViewportCommand::CancelClose))
+        };
+
+        // Clean: the close goes through.
+        let out = run_frame(&ctx, &mut app, close_input());
+        assert!(!cancelled(&out));
+
+        // Dirty: cancelled, and the save question is shown.
+        add_brick(&mut app);
+        let out = run_frame(&ctx, &mut app, close_input());
+        assert!(cancelled(&out));
+        assert_eq!(app.prompt, Some(DocPrompt::Unsaved(DocAction::Quit)));
+
+        // After "Don't Save" the next frame closes and the close is not cancelled again.
+        app.answer_unsaved(DocAction::Quit, UnsavedChoice::DontSave);
+        let out = run_frame(&ctx, &mut app, egui::RawInput::default());
+        assert!(
+            out.viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .is_some_and(|v| v.commands.contains(&egui::ViewportCommand::Close))
+        );
+        let out = run_frame(&ctx, &mut app, close_input());
+        assert!(!cancelled(&out));
+    }
+
+    #[test]
+    fn recovery_survives_open_and_recovered_documents_ask_before_overwriting() {
+        let dir = std::env::temp_dir().join(format!("quickbrick-app-recover-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let original = dir.join("ship.ldr");
+        fs::write(&original, ONE_BRICK).unwrap();
+
+        // A crashed session left two bricks for ship.ldr.
+        {
+            let crashed = AutosaveStore::open(dir.join("autosave"), "crashed").unwrap();
+            let mut model = Model::new();
+            model.insert(PartId::new("3001.dat"), ColorId(4), Affine3A::IDENTITY);
+            model.insert(PartId::new("3001.dat"), ColorId(4), Affine3A::IDENTITY);
+            crashed.write(&model, Some(&original)).unwrap();
+        }
+        let orphan_slot = autosave::slot_paths(&dir.join("autosave"), "crashed").mpd;
+
+        let mut app = app_with_store(&dir.join("autosave"), "me");
+        app.pending_recovery = app.autosave.as_ref().unwrap().find_orphans();
+        assert_eq!(app.pending_recovery.len(), 1);
+
+        // Opening a file keeps the recovery offered.
+        app.open_file(&original);
+        assert_eq!(app.pending_recovery.len(), 1);
+
+        // Editing and autosaving goes to this session's slot, not the orphan.
+        add_brick(&mut app);
+        autosave_due(&mut app);
+        app.maybe_autosave();
+        assert!(autosave::slot_paths(&dir.join("autosave"), "me").mpd.exists());
+        assert!(orphan_slot.exists());
+
+        // Recover on a dirty model asks first.
+        app.request_doc_action(DocAction::Recover);
+        assert_eq!(app.prompt, Some(DocPrompt::Unsaved(DocAction::Recover)));
+        app.answer_unsaved(DocAction::Recover, UnsavedChoice::DontSave);
+        assert!(app.pending_recovery.is_empty());
+        assert_eq!(app.model.len(), 2);
+        assert!(app.dirty);
+        assert!(!orphan_slot.exists(), "recovered work moved into this session's slot");
+        assert!(autosave::slot_paths(&dir.join("autosave"), "me").mpd.exists());
+
+        // Ctrl+S on the recovered document asks before overwriting the original.
+        app.action_save();
+        assert_eq!(
+            app.prompt,
+            Some(DocPrompt::ConfirmOverwrite {
+                path: original.clone(),
+                then: None
+            })
+        );
+        assert_eq!(fs::read_to_string(&original).unwrap(), ONE_BRICK);
+        app.answer_overwrite(&original, None, OverwriteChoice::Cancel);
+        assert_eq!(fs::read_to_string(&original).unwrap(), ONE_BRICK);
+        assert!(app.dirty);
+        app.action_save();
+        app.answer_overwrite(&original, None, OverwriteChoice::Overwrite);
+        assert!(!app.dirty);
+        assert_eq!(fs::read_to_string(&original).unwrap().matches("3001.dat").count(), 2);
+        // Later saves go straight through.
+        add_brick(&mut app);
+        app.action_save();
+        assert!(app.prompt.is_none() && !app.dirty);
+
+        drop(app);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn idle_autosave_schedules_a_wakeup_and_skips_unchanged_models() {
+        let dir = std::env::temp_dir().join(format!("quickbrick-app-idle-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut app = app_with_store(&dir, "idle");
+        let slot = autosave::slot_paths(&dir, "idle").mpd;
+
+        assert_eq!(app.maybe_autosave(), None, "clean: nothing to schedule");
+        add_brick(&mut app);
+        let wait = app.maybe_autosave().expect("dirty model schedules a wake-up");
+        assert!(wait <= AUTOSAVE_INTERVAL && !slot.exists());
+
+        autosave_due(&mut app);
+        assert_eq!(app.maybe_autosave(), None);
+        assert!(slot.exists());
+        fs::remove_file(&slot).unwrap();
+
+        // Unchanged since the last write: no rewrite and no wake-up.
+        autosave_due(&mut app);
+        assert_eq!(app.maybe_autosave(), None);
+        assert!(!slot.exists());
+
+        drop(app);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn switching_tools_controls_gizmo_visibility_and_picker_mode() {
+        let mut app = QuickBrickApp::with_library(None, ColorTable::default(), egui::Context::default());
+        assert_eq!(app.viewport_tool, ViewportTool::Select);
+        assert!(!app.gizmo_active());
+
+        app.set_tool(ViewportTool::Rotate);
+        assert!(app.gizmo_active());
+        assert_eq!(app.gizmo.mode, GizmoMode::Rotate);
+        assert_eq!(app.color_picker.tool, ActiveTool::Select);
+
+        app.set_tool(ViewportTool::Select);
+        assert!(!app.gizmo_active());
+
+        app.set_tool(ViewportTool::Paint);
+        assert!(!app.gizmo_active());
+        assert_eq!(app.color_picker.tool, ActiveTool::Paint);
     }
 
     #[test]

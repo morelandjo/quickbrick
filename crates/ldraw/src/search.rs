@@ -44,11 +44,18 @@ impl PartSearchIndex {
             *cat_counts.entry(cat_name.clone()).or_insert(0) += 1;
             let category_lower = cat_name.to_ascii_lowercase();
 
-            let mut haystack =
-                String::with_capacity(id_lower.len() + entry.description.len() + category_lower.len() + 32);
+            let desc_lower = entry.description.to_ascii_lowercase();
+            let desc_compact = normalize_dimensions(&desc_lower);
+            let mut haystack = String::with_capacity(
+                id_lower.len() + desc_lower.len() + desc_compact.len() + category_lower.len() + 32,
+            );
             haystack.push_str(&id_lower);
             haystack.push(' ');
-            haystack.push_str(&entry.description.to_ascii_lowercase());
+            haystack.push_str(&desc_lower);
+            if desc_compact != desc_lower {
+                haystack.push(' ');
+                haystack.push_str(&desc_compact);
+            }
             haystack.push(' ');
             haystack.push_str(&category_lower);
             for kw in &entry.keywords {
@@ -100,7 +107,8 @@ impl PartSearchIndex {
             return Vec::new();
         }
         let cat_filter = category.map(str::to_ascii_lowercase);
-        let terms: Vec<String> = query.split_whitespace().map(str::to_ascii_lowercase).collect();
+        let normalized_query = normalize_dimensions(&query.to_ascii_lowercase());
+        let terms: Vec<String> = normalized_query.split_whitespace().map(str::to_owned).collect();
 
         let entries = index.entries();
 
@@ -164,6 +172,33 @@ fn contains_word_prefix(haystack: &str, needle: &str) -> bool {
     false
 }
 
+/// Collapse spaced LDraw dimensions (`"2 x 4"`, `"2 x 6 x 2"`) into compact tokens (`"2x4"`, `"2x6x2"`).
+fn normalize_dimensions(lower: &str) -> String {
+    let tokens: Vec<&str> = lower.split_whitespace().collect();
+    let mut out = String::with_capacity(lower.len());
+    let mut i = 0;
+    while i < tokens.len() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        let mut combined = tokens[i].to_owned();
+        if starts_with_digit(&combined) {
+            while i + 2 < tokens.len() && tokens[i + 1] == "x" && starts_with_digit(tokens[i + 2]) {
+                combined.push('x');
+                combined.push_str(tokens[i + 2]);
+                i += 2;
+            }
+        }
+        out.push_str(&combined);
+        i += 1;
+    }
+    out
+}
+
+fn starts_with_digit(s: &str) -> bool {
+    s.as_bytes().first().is_some_and(u8::is_ascii_digit)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -211,10 +246,14 @@ mod tests {
         assert_eq!(by_num[0].id.as_str(), "3001.dat");
         assert_eq!(by_num[1].id.as_str(), "30010.dat");
 
-        // Multi-term description search.
+        // Multi-term description search (both spaced `2 x 4` and compact `2x4`).
         let by_desc = search.search(&part_index, "brick 2 x 4", None, 10);
         assert_eq!(by_desc.len(), 1);
         assert_eq!(by_desc[0].id.as_str(), "3001.dat");
+
+        let by_compact = search.search(&part_index, "brick 2x4", None, 10);
+        assert_eq!(by_compact.len(), 1);
+        assert_eq!(by_compact[0].id.as_str(), "3001.dat");
 
         // Keyword + category filter.
         let by_kw = search.search(&part_index, "basic", Some("Plate"), 10);

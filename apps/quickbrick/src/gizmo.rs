@@ -3,7 +3,7 @@
 use crate::selection::SelectionState;
 use quickbrick_connect::{GridMode, Ray};
 use quickbrick_core::{Affine3A, Command, CommandError, CommandStack, Mat3A, Model, PlacementId, Vec3, Vec3A};
-use quickbrick_render::EdgeVertex;
+use quickbrick_render::{EdgeVertex, MeshVertex};
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, TAU};
 
 /// Active transform gizmo mode.
@@ -17,8 +17,14 @@ pub enum GizmoMode {
 /// The three gizmo axes in draw/pick order.
 const AXES: [GizmoAxis; 3] = [GizmoAxis::X, GizmoAxis::Y, GizmoAxis::Z];
 
-/// Segments in each drawn rotate ring.
-const RING_SEGMENTS: usize = 24;
+/// Segments in each drawn rotate ring (smooth circle).
+const RING_SEGMENTS: usize = 72;
+
+/// Cross-section sides on the 3D torus ring tube.
+const TUBE_SIDES: usize = 8;
+
+/// Sides on 3D gizmo cones and shafts.
+const CONE_SIDES: usize = 12;
 
 /// Below this `|cos|` between a pick ray and a ring's axis the ring is seen nearly edge-on, so
 /// the ray/plane hit is ill-conditioned and picking measures distance to the drawn ring instead.
@@ -27,6 +33,12 @@ const EDGE_ON_COS: f32 = 0.2;
 /// Rotate ring radius for a gizmo of handle length `handle_len`.
 pub fn ring_radius(handle_len: f32) -> f32 {
     handle_len * 0.85
+}
+
+/// Length from the gizmo centre to the drawn Move arrow tip for handle length `handle_len`.
+/// Drawing and picking both use it, so a click on the arrowhead picks the axis.
+fn move_arrow_len(handle_len: f32) -> f32 {
+    handle_len * 1.06
 }
 
 /// Pick tolerance (LDU) for a gizmo of handle length `handle_len`.
@@ -278,12 +290,14 @@ pub fn pick_gizmo_axis(mode: GizmoMode, ray: &Ray, center: Vec3, handle_len: f32
     }
 }
 
-/// Closest straight axis handle within the pick tolerance of `ray`.
+/// Closest straight axis handle (shaft and arrowhead, up to the drawn tip) within the pick
+/// tolerance of `ray`.
 fn pick_move_handle(ray: &Ray, center: Vec3, handle_len: f32) -> Option<GizmoAxis> {
     let threshold = pick_tolerance(handle_len);
+    let arrow_len = move_arrow_len(handle_len);
     let mut best: Option<(f32, GizmoAxis)> = None;
     for axis in AXES {
-        let end = center + axis.direction() * handle_len;
+        let end = center + axis.direction() * arrow_len;
         let (dist, _) = ray_segment_closest(ray, center, end);
         if dist <= threshold && best.is_none_or(|(b, _)| dist < b) {
             best = Some((dist, axis));
@@ -292,19 +306,51 @@ fn pick_move_handle(ray: &Ray, center: Vec3, handle_len: f32) -> Option<GizmoAxi
     best.map(|(_, a)| a)
 }
 
-/// Rotate ring hit by `ray`: the ray meets the ring's plane (through `center`, normal = axis)
-/// within the pick tolerance of the ring radius. Among several rings the hit nearest along the
-/// ray wins. A ring seen nearly edge-on is matched by distance to its drawn polyline instead.
+/// Position of the Orca-style grab handle (cube + opposing cones) on `axis`'s rotate ring.
+fn rotate_handle_pos(axis: GizmoAxis, center: Vec3, radius: f32) -> (Vec3, Vec3, Vec3) {
+    let (u, v) = ring_basis(axis);
+    // Spread the three grab handles across distinct quadrants so they never overlap each other
+    // or the cardinal ring intersections.
+    let angle = match axis {
+        GizmoAxis::X => FRAC_PI_4,
+        GizmoAxis::Y => -FRAC_PI_4,
+        GizmoAxis::Z => 3.0 * FRAC_PI_4,
+    };
+    let (s, c) = angle.sin_cos();
+    let radial = (u * c + v * s).normalize();
+    let tangent = (-u * s + v * c).normalize();
+    (center + radial * radius, radial, tangent)
+}
+
+/// Rotate ring hit by `ray`: checks the Orca-style grab handle first, then the smooth ring itself.
+/// Among several rings, a closer hit along the ray wins unless two candidates are at nearly the
+/// same depth (within `tol`), in which case the smaller perpendicular distance to the ring wins.
 fn pick_rotate_ring(ray: &Ray, center: Vec3, handle_len: f32) -> Option<GizmoAxis> {
     let radius = ring_radius(handle_len);
     let tol = pick_tolerance(handle_len);
-    let mut best: Option<(f32, GizmoAxis)> = None;
+    let handle_tol = (handle_len * 0.11).max(4.0);
+    // (ray_t, dist_to_ring, axis)
+    let mut best: Option<(f32, f32, GizmoAxis)> = None;
+    let mut consider = |t: f32, dist: f32, axis: GizmoAxis| {
+        if rotate_candidate_wins((t, dist), best.map(|(bt, bdist, _)| (bt, bdist)), tol) {
+            best = Some((t, dist, axis));
+        }
+    };
+
     for axis in AXES {
+        let (hpos, _, tangent) = rotate_handle_pos(axis, center, radius);
+        let h_span = handle_len * 0.18;
+        let (h_dist, h_t) = ray_segment_closest(ray, hpos - tangent * h_span, hpos + tangent * h_span);
+        if h_dist <= handle_tol {
+            consider(h_t, h_dist, axis);
+        }
+
         let normal = axis.direction();
-        let hit_t = if ray.direction.dot(normal).abs() >= EDGE_ON_COS {
-            ray_plane_hit(ray, center, normal)
-                .filter(|&(_, hit)| ((hit - center).length() - radius).abs() <= tol)
-                .map(|(t, _)| t)
+        let hit = if ray.direction.dot(normal).abs() >= EDGE_ON_COS {
+            ray_plane_hit(ray, center, normal).and_then(|(t, hit)| {
+                let dist = ((hit - center).length() - radius).abs();
+                (dist <= tol).then_some((t, dist))
+            })
         } else {
             let points = ring_points(axis, center, radius);
             points
@@ -312,16 +358,26 @@ fn pick_rotate_ring(ray: &Ray, center: Vec3, handle_len: f32) -> Option<GizmoAxi
                 .zip(points.iter().cycle().skip(1))
                 .map(|(&a, &b)| ray_segment_closest(ray, a, b))
                 .filter(|&(dist, _)| dist <= tol)
-                .map(|(_, t)| t)
-                .min_by(f32::total_cmp)
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .map(|(dist, t)| (t, dist))
         };
-        if let Some(t) = hit_t
-            && best.is_none_or(|(b, _)| t < b)
-        {
-            best = Some((t, axis));
+        if let Some((t, dist)) = hit {
+            consider(t, dist, axis);
         }
     }
-    best.map(|(_, a)| a)
+    best.map(|(_, _, a)| a)
+}
+
+/// Rotate-pick tie-break: whether candidate `(ray_t, dist)` beats the current `best`. A hit
+/// nearer along the ray wins, unless both are within `tol` in depth, in which case the smaller
+/// perpendicular distance wins.
+fn rotate_candidate_wins(candidate: (f32, f32), best: Option<(f32, f32)>, tol: f32) -> bool {
+    let (t, dist) = candidate;
+    match best {
+        None => true,
+        Some((bt, bdist)) if (t - bt).abs() <= tol => dist < bdist,
+        Some((bt, _)) => t < bt,
+    }
 }
 
 /// Two orthonormal vectors spanning the plane of `axis`'s rotate ring.
@@ -342,7 +398,7 @@ fn ring_points(axis: GizmoAxis, center: Vec3, radius: f32) -> [Vec3; RING_SEGMEN
     })
 }
 
-/// Generate viewport [`EdgeVertex`] geometry for the Move or Rotate gizmo at `center`.
+/// Generate subtle guide [`EdgeVertex`] lines for the active gizmo (such as radial spokes).
 pub fn build_gizmo_edges(
     mode: GizmoMode,
     center: Vec3,
@@ -350,55 +406,193 @@ pub fn build_gizmo_edges(
     active_axis: Option<GizmoAxis>,
 ) -> Vec<EdgeVertex> {
     let mut verts = Vec::new();
+    if mode == GizmoMode::Rotate {
+        let radius = ring_radius(handle_len);
+        let spoke_col = [0.78, 0.82, 0.88, 0.55];
+        for axis in AXES {
+            let (hpos, _, _) = rotate_handle_pos(axis, center, radius);
+            let col = if active_axis == Some(axis) {
+                axis.color(true)
+            } else {
+                spoke_col
+            };
+            verts.push(EdgeVertex {
+                position: center.to_array(),
+                color: col,
+            });
+            verts.push(EdgeVertex {
+                position: hpos.to_array(),
+                color: col,
+            });
+        }
+    }
+    verts
+}
+
+/// Generate solid 3D shaded gizmo meshes (Orca Slicer-style thick smooth rings + double-cone
+/// cube grab handles for Rotate; 3D shafts + arrowheads for Move).
+pub fn build_gizmo_meshes(
+    mode: GizmoMode,
+    center: Vec3,
+    handle_len: f32,
+    active_axis: Option<GizmoAxis>,
+) -> Vec<(Vec<MeshVertex>, [f32; 4])> {
+    let mut out = Vec::with_capacity(3);
     match mode {
         GizmoMode::Move => {
             for axis in AXES {
-                let col = axis.color(active_axis == Some(axis));
+                let active = active_axis == Some(axis);
+                let col = axis.color(active);
                 let dir = axis.direction();
-                let tip = center + dir * handle_len;
-                verts.push(EdgeVertex {
-                    position: center.to_array(),
-                    color: col,
-                });
-                verts.push(EdgeVertex {
-                    position: tip.to_array(),
-                    color: col,
-                });
-                // Small arrowhead barbs
-                let perp = if dir.x.abs() < 0.5 { Vec3::X } else { Vec3::Z };
-                let head = handle_len * 0.18;
-                for sign in [-1.0_f32, 1.0] {
-                    let barb = tip - dir * head + perp * (head * 0.5 * sign);
-                    verts.push(EdgeVertex {
-                        position: tip.to_array(),
-                        color: col,
-                    });
-                    verts.push(EdgeVertex {
-                        position: barb.to_array(),
-                        color: col,
-                    });
-                }
+                let (u, v) = ring_basis(axis);
+                let shaft_r = handle_len * if active { 0.032 } else { 0.024 };
+                let shaft_end = center + dir * (handle_len * 0.82);
+                let head_r = handle_len * if active { 0.088 } else { 0.072 };
+                let head_tip = center + dir * move_arrow_len(handle_len);
+
+                let mut verts = Vec::new();
+                push_cylinder(&mut verts, center, shaft_end, u, v, shaft_r, CONE_SIDES);
+                push_cone(&mut verts, shaft_end, head_tip, u, v, head_r, CONE_SIDES);
+                out.push((verts, col));
             }
         }
         GizmoMode::Rotate => {
             let radius = ring_radius(handle_len);
             for axis in AXES {
-                let col = axis.color(active_axis == Some(axis));
-                let points = ring_points(axis, center, radius);
-                for (&p0, &p1) in points.iter().zip(points.iter().cycle().skip(1)) {
-                    verts.push(EdgeVertex {
-                        position: p0.to_array(),
-                        color: col,
-                    });
-                    verts.push(EdgeVertex {
-                        position: p1.to_array(),
-                        color: col,
-                    });
+                let active = active_axis == Some(axis);
+                let col = axis.color(active);
+                let normal = axis.direction();
+                let (u, v) = ring_basis(axis);
+                let tube_r = handle_len * if active { 0.026 } else { 0.019 };
+
+                let mut verts = Vec::new();
+                // 1. Smooth thick 3D torus ring (72 segments)
+                push_torus(&mut verts, center, u, v, normal, radius, tube_r);
+
+                // 2. Orca Slicer-style grab handle: center cube + two opposing tangent cones
+                let (hpos, radial, tangent) = rotate_handle_pos(axis, center, radius);
+                let cube_half = handle_len * if active { 0.072 } else { 0.060 };
+                let cone_r = handle_len * if active { 0.074 } else { 0.062 };
+                let cone_gap = cube_half * 1.35;
+                let cone_len = handle_len * if active { 0.16 } else { 0.135 };
+
+                push_oriented_box(&mut verts, hpos, radial, tangent, normal, cube_half);
+                for sign in [-1.0_f32, 1.0] {
+                    let base = hpos + tangent * (cone_gap * sign);
+                    let tip = base + tangent * (cone_len * sign);
+                    push_cone(&mut verts, base, tip, radial, normal, cone_r, CONE_SIDES);
                 }
+
+                out.push((verts, col));
             }
         }
     }
-    verts
+    out
+}
+
+fn push_tri(verts: &mut Vec<MeshVertex>, a: Vec3, b: Vec3, c: Vec3) {
+    let n = (b - a).cross(c - a).normalize_or_zero().to_array();
+    verts.push(MeshVertex {
+        position: a.to_array(),
+        normal: n,
+    });
+    verts.push(MeshVertex {
+        position: b.to_array(),
+        normal: n,
+    });
+    verts.push(MeshVertex {
+        position: c.to_array(),
+        normal: n,
+    });
+}
+
+fn push_torus(verts: &mut Vec<MeshVertex>, center: Vec3, u: Vec3, v: Vec3, normal: Vec3, radius: f32, tube_r: f32) {
+    let pt = |i: usize, j: usize| -> Vec3 {
+        let theta = (i % RING_SEGMENTS) as f32 / RING_SEGMENTS as f32 * TAU;
+        let phi = (j % TUBE_SIDES) as f32 / TUBE_SIDES as f32 * TAU;
+        let (st, ct) = theta.sin_cos();
+        let (sp, cp) = phi.sin_cos();
+        let radial = u * ct + v * st;
+        center + radial * (radius + tube_r * cp) + normal * (tube_r * sp)
+    };
+    for i in 0..RING_SEGMENTS {
+        for j in 0..TUBE_SIDES {
+            let p00 = pt(i, j);
+            let p10 = pt(i + 1, j);
+            let p11 = pt(i + 1, j + 1);
+            let p01 = pt(i, j + 1);
+            push_tri(verts, p00, p10, p11);
+            push_tri(verts, p00, p11, p01);
+        }
+    }
+}
+
+fn push_cylinder(verts: &mut Vec<MeshVertex>, a: Vec3, b: Vec3, u: Vec3, v: Vec3, r: f32, sides: usize) {
+    for i in 0..sides {
+        let a0 = (i as f32 / sides as f32) * TAU;
+        let a1 = (((i + 1) % sides) as f32 / sides as f32) * TAU;
+        let o0 = (u * a0.cos() + v * a0.sin()) * r;
+        let o1 = (u * a1.cos() + v * a1.sin()) * r;
+        push_tri(verts, a + o0, a + o1, b + o1);
+        push_tri(verts, a + o0, b + o1, b + o0);
+    }
+}
+
+fn push_cone(verts: &mut Vec<MeshVertex>, base: Vec3, tip: Vec3, u: Vec3, v: Vec3, r: f32, sides: usize) {
+    for i in 0..sides {
+        let a0 = (i as f32 / sides as f32) * TAU;
+        let a1 = (((i + 1) % sides) as f32 / sides as f32) * TAU;
+        let p0 = base + (u * a0.cos() + v * a0.sin()) * r;
+        let p1 = base + (u * a1.cos() + v * a1.sin()) * r;
+        push_tri(verts, p0, p1, tip);
+        push_tri(verts, base, p1, p0);
+    }
+}
+
+fn push_oriented_box(verts: &mut Vec<MeshVertex>, center: Vec3, x: Vec3, y: Vec3, z: Vec3, h: f32) {
+    let corners = |sx: f32, sy: f32, sz: f32| center + x * (sx * h) + y * (sy * h) + z * (sz * h);
+    let faces = [
+        (
+            corners(1., -1., -1.),
+            corners(1., 1., -1.),
+            corners(1., 1., 1.),
+            corners(1., -1., 1.),
+        ),
+        (
+            corners(-1., -1., 1.),
+            corners(-1., 1., 1.),
+            corners(-1., 1., -1.),
+            corners(-1., -1., -1.),
+        ),
+        (
+            corners(-1., 1., -1.),
+            corners(-1., 1., 1.),
+            corners(1., 1., 1.),
+            corners(1., 1., -1.),
+        ),
+        (
+            corners(-1., -1., 1.),
+            corners(-1., -1., -1.),
+            corners(1., -1., -1.),
+            corners(1., -1., 1.),
+        ),
+        (
+            corners(-1., -1., 1.),
+            corners(1., -1., 1.),
+            corners(1., 1., 1.),
+            corners(-1., 1., 1.),
+        ),
+        (
+            corners(1., -1., -1.),
+            corners(-1., -1., -1.),
+            corners(-1., 1., -1.),
+            corners(1., 1., -1.),
+        ),
+    ];
+    for (p0, p1, p2, p3) in faces {
+        push_tri(verts, p0, p1, p2);
+        push_tri(verts, p0, p2, p3);
+    }
 }
 
 /// Parameter `s` of the closest point on the line `origin + s * axis_dir` to `ray`.
@@ -626,5 +820,118 @@ mod tests {
         assert!(gizmo.drag.is_none());
         assert_eq!(model.get(id1).unwrap().transform, start[0]);
         assert_eq!(model.get(id2).unwrap().transform, start[1]);
+    }
+
+    /// Farthest extent of the drawn Move arrow for `axis` along that axis.
+    fn drawn_arrow_extent(axis: GizmoAxis, handle_len: f32) -> f32 {
+        let meshes = build_gizmo_meshes(GizmoMode::Move, Vec3::ZERO, handle_len, None);
+        let idx = AXES.iter().position(|&a| a == axis).unwrap();
+        meshes[idx]
+            .0
+            .iter()
+            .map(|v| Vec3::from_array(v.position).dot(axis.direction()))
+            .fold(f32::MIN, f32::max)
+    }
+
+    #[test]
+    fn move_pick_length_matches_the_drawn_arrow_tip() {
+        let handle_len = 60.0;
+        let tol = pick_tolerance(handle_len);
+        for axis in AXES {
+            let tip = drawn_arrow_extent(axis, handle_len);
+            assert!((tip - move_arrow_len(handle_len)).abs() < 1e-3, "{axis:?} tip {tip}");
+            // Camera looking along a direction perpendicular to the axis.
+            let view = if axis == GizmoAxis::Z { Vec3::NEG_X } else { Vec3::NEG_Z };
+            let ray_at = |along: f32| {
+                let p = axis.direction() * along;
+                Ray::new(p - view * 400.0, view)
+            };
+            // On the drawn tip, and just beyond it within the pick tolerance.
+            assert_eq!(
+                pick_gizmo_axis(GizmoMode::Move, &ray_at(tip), Vec3::ZERO, handle_len),
+                Some(axis)
+            );
+            // 0.9 * tol past the tip is more than tol past `handle_len`, so the old pick length
+            // (`handle_len`) missed this click.
+            let near = tip + 0.9 * tol;
+            assert!(near - handle_len > tol);
+            assert_eq!(
+                pick_gizmo_axis(GizmoMode::Move, &ray_at(near), Vec3::ZERO, handle_len),
+                Some(axis)
+            );
+            // Beyond the tolerance past the drawn tip: no pick.
+            assert_eq!(
+                pick_gizmo_axis(GizmoMode::Move, &ray_at(tip + 1.1 * tol), Vec3::ZERO, handle_len),
+                None
+            );
+        }
+    }
+
+    /// Ray through `on_axis_side + axis * offset` that crosses `axis`'s ring plane obliquely,
+    /// travelling outward along `radial` (`|cos|` to the ring normal of 0.25, above
+    /// `EDGE_ON_COS`), so its plane hit lands outside the ring's pick band.
+    fn oblique_ray_past(point: Vec3, axis: GizmoAxis, radial: Vec3, offset: f32) -> Ray {
+        let n = axis.direction();
+        let dir = (-n * 0.25 + radial * 0.25_f32.mul_add(-0.25, 1.0).sqrt()).normalize();
+        let through = point + n * offset;
+        Ray::new(through - dir * 400.0, dir)
+    }
+
+    #[test]
+    fn rotate_grab_handle_is_pickable_where_the_ring_alone_misses() {
+        let handle_len = 60.0;
+        let radius = ring_radius(handle_len);
+        for axis in AXES {
+            let (hpos, radial, _) = rotate_handle_pos(axis, Vec3::ZERO, radius);
+            // 5 LDU off the ring plane at the handle: within the handle tolerance (6.6 LDU here),
+            // while the oblique ray's plane hit is about 19 LDU outside the ring.
+            let ray = oblique_ray_past(hpos, axis, radial, 5.0);
+            assert_eq!(
+                pick_gizmo_axis(GizmoMode::Rotate, &ray, Vec3::ZERO, handle_len),
+                Some(axis),
+                "{axis:?} handle"
+            );
+            // The same construction on the opposite side of the ring, where there is no handle,
+            // picks nothing: the handle, not the ring, made the pick above.
+            let opposite = oblique_ray_past(-hpos, axis, -radial, 5.0);
+            assert_eq!(
+                pick_gizmo_axis(GizmoMode::Rotate, &opposite, Vec3::ZERO, handle_len),
+                None,
+                "{axis:?} no handle"
+            );
+        }
+    }
+
+    #[test]
+    fn rotate_handle_click_on_its_centre_picks_its_axis() {
+        let handle_len = 60.0;
+        let radius = ring_radius(handle_len);
+        for axis in AXES {
+            let (hpos, _, _) = rotate_handle_pos(axis, Vec3::ZERO, radius);
+            // Look at the handle along its ring's normal (face-on to that ring).
+            let dir = -axis.direction();
+            let ray = Ray::new(hpos - dir * 400.0, dir);
+            assert_eq!(
+                pick_gizmo_axis(GizmoMode::Rotate, &ray, Vec3::ZERO, handle_len),
+                Some(axis)
+            );
+        }
+    }
+
+    #[test]
+    fn rotate_pick_tie_break_prefers_nearer_then_closer_to_ring() {
+        let tol = 9.6;
+        // First candidate always wins.
+        assert!(rotate_candidate_wins((100.0, 5.0), None, tol));
+        // Clearly nearer along the ray wins even when farther from its ring.
+        assert!(rotate_candidate_wins((80.0, 8.0), Some((100.0, 1.0)), tol));
+        assert!(!rotate_candidate_wins((120.0, 1.0), Some((100.0, 8.0)), tol));
+        // Within `tol` in depth: the smaller perpendicular distance wins, either way round.
+        assert!(rotate_candidate_wins((105.0, 2.0), Some((100.0, 6.0)), tol));
+        assert!(!rotate_candidate_wins((95.0, 6.0), Some((100.0, 2.0)), tol));
+        // Depth difference exactly at `tol` still counts as a tie.
+        assert!(rotate_candidate_wins((100.0 + tol, 2.0), Some((100.0, 6.0)), tol));
+        // Equal distance at the same depth keeps the existing best.
+        assert!(!rotate_candidate_wins((100.0, 3.0), Some((100.0, 3.0)), tol));
     }
 }

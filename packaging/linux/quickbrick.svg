@@ -1,14 +1,14 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
-  <rect width="128" height="128" rx="24" fill="#1c2128"/>
-  <polygon points="64,34 110,56 64,78 18,56" fill="#e6392e"/>
-  <polygon points="18,56 64,78 64,108 18,86" fill="#b8231a"/>
-  <polygon points="110,56 64,78 64,108 110,86" fill="#8f1912"/>
-  <ellipse cx="64" cy="45" rx="10" ry="5.5" fill="#c92a20"/>
-  <ellipse cx="64" cy="41" rx="10" ry="5.5" fill="#ff5a4f"/>
-  <ellipse cx="44" cy="55" rx="10" ry="5.5" fill="#c92a20"/>
-  <ellipse cx="44" cy="51" rx="10" ry="5.5" fill="#ff5a4f"/>
-  <ellipse cx="84" cy="55" rx="10" ry="5.5" fill="#c92a20"/>
-  <ellipse cx="84" cy="51" rx="10" ry="5.5" fill="#ff5a4f"/>
-  <ellipse cx="64" cy="65" rx="10" ry="5.5" fill="#c92a20"/>
-  <ellipse cx="64" cy="61" rx="10" ry="5.5" fill="#ff5a4f"/>
+  <rect width="128" height="128" rx="26" fill="#181c24"/>
+  <!-- Minimalist interlocking isometric geometric blocks (non-LEGO architectural mark) -->
+  <!-- Top coral-red diamond/cap block -->
+  <polygon points="64,22 102,44 64,66 26,44" fill="#e84a3c"/>
+  <!-- Left amber vertical L-block -->
+  <polygon points="26,48 60,68 60,106 26,86" fill="#f4a236"/>
+  <polygon points="26,48 44,58 44,96 26,86" fill="#d9871f"/>
+  <!-- Right cyan interlocking block -->
+  <polygon points="102,48 68,68 68,106 102,86" fill="#38bdf8"/>
+  <polygon points="102,48 84,58 84,96 102,86" fill="#0ea5e9"/>
+  <!-- Subtle geometric centre notch -->
+  <polygon points="64,54 78,62 64,70 50,62" fill="#181c24"/>
 </svg>

@@ -2,7 +2,7 @@
 
 use eframe::egui_wgpu;
 use eframe::wgpu;
-use quickbrick_core::Vec3;
+use quickbrick_core::{Affine3A, ColorId, Vec3};
 use quickbrick_render::{
     Camera, ConditionalLineVertex, EdgeVertex, GpuMesh, GroundConfig, GroundMode, InstancedRenderer, LineRenderer,
     MeshVertex, RenderInstance, StudLodConfig, StudLodLevel, build_baseplate, build_ground_grid_vertices,
@@ -99,8 +99,10 @@ pub struct SceneData {
     pub mesh_vertices: Arc<Vec<Vec<MeshVertex>>>,
     /// Part instances whose `mesh_id` is the `Full` base index (`part_index * STUD_LOD_TIERS`).
     pub instances: Vec<RenderInstance>,
-    /// Overlay lines (selection highlight, gizmo, ghost outline), drawn at every LOD tier.
+    /// Overlay lines (selection highlight, gizmo spokes, ghost outline), drawn at every LOD tier.
     pub edges: Vec<EdgeVertex>,
+    /// Shaded 3D overlay meshes (e.g. Move/Rotate gizmos), drawn without Stud LOD offsetting.
+    pub overlay_meshes: Vec<(Vec<MeshVertex>, [f32; 4])>,
     /// Lines of the first `part_lines.full.ends.len()` part instances, chosen per LOD tier.
     pub part_lines: Arc<PartLines>,
     pub model_center_xz: (f32, f32),
@@ -370,6 +372,20 @@ impl ViewportResources {
             let (mesh, instance) = build_baseplate(device, ground, cx, cz, self.gpu_meshes.len());
             self.gpu_meshes.push(mesh);
             self.instances.push(instance);
+        }
+        for (i, (verts, rgba)) in scene.overlay_meshes.iter().enumerate() {
+            if verts.is_empty() {
+                continue;
+            }
+            let mesh_id = self.gpu_meshes.len();
+            self.gpu_meshes
+                .push(GpuMesh::from_vertices(device, &format!("overlay-mesh-{i}"), verts));
+            self.instances.push(RenderInstance {
+                mesh_id,
+                color_id: ColorId(0),
+                rgba: *rgba,
+                transform: Affine3A::IDENTITY,
+            });
         }
 
         self.uploaded = Some(key);
