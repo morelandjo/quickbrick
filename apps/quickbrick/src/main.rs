@@ -4,25 +4,36 @@
 //! toggle (#17) and live file-watch reload for MCP edits (#36, D9).
 
 mod color_picker;
+mod palette;
+mod placement;
+mod selection;
+mod thumbnails;
 mod viewport;
 mod watcher;
 
 use color_picker::{ActiveTool, ColorPickerState};
 use eframe::egui;
 use eframe::egui_wgpu;
-use quickbrick_connect::{Obb, PickTarget, Ray, pick_ray};
-use quickbrick_core::{ColorId, ColorTable, CommandStack, Model, PlacementId, Vec3};
+use palette::PaletteState;
+use placement::{GhostPlacement, PlacementCommitError};
+use quickbrick_connect::{
+    CollisionWorld, DEFAULT_INWARD_TOLERANCE, GridMode, Obb, PartConnectivity, PickHit, PickTarget, Ray,
+    WorldConnector, body_bounds, infer_connectivity, pick_ray, world_connectors,
+};
+use quickbrick_core::{Affine3A, ColorId, ColorTable, CommandStack, Model, PartId, Vec3};
 use quickbrick_ldraw::{
     FlattenedMesh, PartIndex, PartResolver, flatten_part, line_color_for_placement, locate_library, open_model_bytes,
 };
 use quickbrick_render::{
     Camera, CameraPreset, ConditionalLineVertex, EdgeVertex, GroundConfig, GroundMode, MeshVertex, RenderInstance,
 };
+use selection::{SelectionMode, SelectionState, build_obb_highlight_edges};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+use thumbnails::ThumbnailManager;
 use viewport::{SceneData, ViewportCallback, ViewportResources};
 use watcher::FileWatcher;
 
@@ -62,8 +73,13 @@ impl PartMeshCache {
 struct QuickBrickApp {
     model: Model,
     command_stack: CommandStack,
-    selected: Option<PlacementId>,
+    selection: SelectionState,
+    window_select_start: Option<egui::Pos2>,
+    ghost: Option<GhostPlacement>,
+    grid_mode: GridMode,
     color_picker: ColorPickerState,
+    palette: PaletteState,
+    thumbnails: ThumbnailManager,
     library: Option<PartIndex>,
     part_meshes: PartMeshCache,
     colors: ColorTable,
@@ -101,11 +117,18 @@ impl QuickBrickApp {
 
     /// App state with no model loaded and no GPU resources.
     fn with_library(library: Option<PartIndex>, colors: ColorTable) -> Self {
+        let palette = PaletteState::new(library.as_ref());
+        let thumbnails = ThumbnailManager::new(library.clone());
         Self {
             model: Model::new(),
             command_stack: CommandStack::new(),
-            selected: None,
+            selection: SelectionState::default(),
+            window_select_start: None,
+            ghost: None,
+            grid_mode: GridMode::MediumPlate,
             color_picker: ColorPickerState::default(),
+            palette,
+            thumbnails,
             library,
             part_meshes: PartMeshCache::default(),
             colors,
@@ -115,7 +138,7 @@ impl QuickBrickApp {
             scene_version: 0,
             watcher: None,
             open_path_input: String::new(),
-            status_message: "Ready (pass an .mpd/.ldr path or open one from File)".to_owned(),
+            status_message: "Ready (pick a part from the palette or open an .mpd/.ldr file)".to_owned(),
         }
     }
 
@@ -139,7 +162,7 @@ impl QuickBrickApp {
                 // Placement IDs restart at 1 in a loaded model, so old undo entries and the
                 // selection would refer to unrelated parts.
                 self.command_stack.clear();
-                self.selected = None;
+                self.selection.clear();
                 let bounds = self.rebuild_scene();
                 self.ground.follow_model_bounds(bounds);
                 if fit == CameraFit::FitToModel
@@ -244,6 +267,78 @@ impl QuickBrickApp {
             }
         }
 
+        // Selection wireframe highlight (#26).
+        let highlight_color = [0.15, 0.90, 1.0, 1.0];
+        for placement in self.model.placements() {
+            if !self.selection.contains(placement.id) {
+                continue;
+            }
+            let key = placement.part.as_str().to_ascii_lowercase();
+            let mesh = self.part_meshes.get(&key, self.library.as_ref());
+            let (bmin, bmax) = mesh
+                .as_ref()
+                .and_then(|m| m.bounds)
+                .unwrap_or((Vec3::new(-40.0, 0.0, -20.0), Vec3::new(40.0, 24.0, 20.0)));
+            let obb = Obb::from_local_bounds(bmin, bmax, placement.transform, 0.0);
+            edges.extend(build_obb_highlight_edges(&obb, highlight_color));
+        }
+
+        // Translucent ghost preview when placing a part (#25).
+        if let Some(ghost) = self.ghost.clone() {
+            let key = ghost.part_id.to_ascii_lowercase();
+            let flattened = self.part_meshes.get(&key, self.library.as_ref());
+            let mesh_id = if let Some(&id) = part_to_mesh.get(&key) {
+                id
+            } else {
+                let id = mesh_vertices.len();
+                let verts: Vec<MeshVertex> = match &flattened {
+                    Some(mesh) => mesh
+                        .triangles
+                        .iter()
+                        .flat_map(|t| {
+                            let n = t.normal.to_array();
+                            t.vertices.map(|v| MeshVertex {
+                                position: v.to_array(),
+                                normal: n,
+                            })
+                        })
+                        .collect(),
+                    None => Vec::new(),
+                };
+                mesh_vertices.push(verts);
+                part_to_mesh.insert(key, id);
+                id
+            };
+
+            let mut ghost_rgba = if ghost.colliding {
+                [0.95, 0.15, 0.15, 0.60]
+            } else {
+                let mut c = resolve_rgba(&self.colors, self.color_picker.active_color);
+                c[3] = 0.55;
+                c
+            };
+            ghost_rgba[3] = ghost_rgba[3].min(0.65);
+
+            instances.push(RenderInstance {
+                mesh_id,
+                color_id: self.color_picker.active_color,
+                rgba: ghost_rgba,
+                transform: ghost.transform,
+            });
+
+            let (bmin, bmax) = flattened
+                .as_ref()
+                .and_then(|m| m.bounds)
+                .unwrap_or((Vec3::new(-40.0, 0.0, -20.0), Vec3::new(40.0, 24.0, 20.0)));
+            let obb = Obb::from_local_bounds(bmin, bmax, ghost.transform, 0.0);
+            let outline = if ghost.colliding {
+                [1.0, 0.2, 0.2, 1.0]
+            } else {
+                [0.2, 1.0, 0.45, 1.0]
+            };
+            edges.extend(build_obb_highlight_edges(&obb, outline));
+        }
+
         let center_xz = match model_bounds {
             Some((min, max)) => ((min.x + max.x) * 0.5, (min.z + max.z) * 0.5),
             None => (0.0, 0.0),
@@ -261,12 +356,66 @@ impl QuickBrickApp {
         model_bounds
     }
 
+    fn connectivity_and_body_bounds(&mut self, part: &str) -> (PartConnectivity, (Vec3, Vec3)) {
+        let key = part.to_ascii_lowercase();
+        if let Some(mesh) = self.part_meshes.get(&key, self.library.as_ref()) {
+            let refs: Vec<(PartId, Affine3A)> = mesh
+                .subfile_refs
+                .iter()
+                .map(|r| (r.part.clone(), r.transform))
+                .collect();
+            let conn = infer_connectivity(PartId::new(key), &refs, mesh.bounds);
+            let bounds = mesh
+                .bounds
+                .map(|(lo, hi)| body_bounds(lo, hi, &conn))
+                .unwrap_or((Vec3::new(-20.0, 0.0, -20.0), Vec3::new(20.0, 24.0, 20.0)));
+            (conn, bounds)
+        } else {
+            let bounds = (Vec3::new(-40.0, 0.0, -20.0), Vec3::new(40.0, 24.0, 20.0));
+            let stud_refs: Vec<(PartId, Affine3A)> = [-30.0, -10.0, 10.0, 30.0]
+                .into_iter()
+                .flat_map(|x| {
+                    [-10.0, 10.0].into_iter().map(move |z| {
+                        (
+                            PartId::from("stud.dat"),
+                            Affine3A::from_translation(Vec3::new(x, 0.0, z)),
+                        )
+                    })
+                })
+                .collect();
+            let conn = infer_connectivity(PartId::new(key), &stud_refs, Some(bounds));
+            (conn, bounds)
+        }
+    }
+
+    fn scene_world_connectors(&mut self) -> Vec<WorldConnector> {
+        let placements = self.model.placements().to_vec();
+        let mut out = Vec::new();
+        for p in placements {
+            let (conn, _) = self.connectivity_and_body_bounds(p.part.as_str());
+            out.extend(world_connectors(p.id, &conn, p.transform));
+        }
+        out
+    }
+
+    fn scene_collision_world(&mut self) -> CollisionWorld {
+        let placements = self.model.placements().to_vec();
+        let mut world = CollisionWorld::new();
+        for p in placements {
+            let (_, (bmin, bmax)) = self.connectivity_and_body_bounds(p.part.as_str());
+            world.insert(
+                p.id,
+                Obb::from_local_bounds(bmin, bmax, p.transform, DEFAULT_INWARD_TOLERANCE),
+            );
+        }
+        world
+    }
+
     /// Cast a screen-space pick ray from `(ndc_x, ndc_y)` into the current model.
-    fn pick_at_ndc(&mut self, ndc_x: f32, ndc_y: f32, aspect: f32) -> Option<PlacementId> {
+    fn pick_hit_at_ndc(&mut self, ndc_x: f32, ndc_y: f32, aspect: f32) -> (Ray, Option<PickHit>) {
         let (origin, dir) = self.camera.screen_ray(ndc_x, ndc_y, aspect);
         let ray = Ray::new(origin, dir);
 
-        // Pre-fetch triangles & bounds for every placement so PickTarget borrows cleanly.
         let mut owned_tris: Vec<Vec<[Vec3; 3]>> = Vec::with_capacity(self.model.len());
         let mut obbs: Vec<Obb> = Vec::with_capacity(self.model.len());
 
@@ -297,7 +446,8 @@ impl QuickBrickApp {
             })
             .collect();
 
-        pick_ray(&ray, &targets).map(|hit| hit.placement_id)
+        let hit = pick_ray(&ray, &targets);
+        (ray, hit)
     }
 
     fn undo(&mut self) {
@@ -357,6 +507,11 @@ fn line_rgba(table: &ColorTable, color: ColorId, main_color: ColorId, placement:
 
 impl eframe::App for QuickBrickApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // Upload any newly rendered background thumbnails (#32).
+        if self.thumbnails.poll_ready(ui.ctx()) {
+            ui.ctx().request_repaint();
+        }
+
         // Poll the open file for live MCP edits (D9, #36).
         if let Some(watcher) = &mut self.watcher {
             ui.ctx().request_repaint_after(Duration::from_millis(200));
@@ -426,29 +581,42 @@ impl eframe::App for QuickBrickApp {
         });
 
         egui::Panel::left("parts").show(ui, |ui| {
-            ui.heading("Model");
-            ui.label(format!("Placements: {}", self.model.len()));
-            ui.label(if self.library.is_some() {
-                "LDraw library: loaded"
-            } else {
-                "LDraw library: not found (box fallback)"
-            });
+            if let Some(picked_part) = self.palette.ui(ui, self.library.as_ref(), &mut self.thumbnails) {
+                self.ghost = Some(GhostPlacement::new(picked_part.clone(), self.grid_mode));
+                self.status_message = format!("Placing {picked_part} (R: rotate 90°, Esc: cancel)");
+                self.rebuild_scene();
+            }
         });
 
         egui::Panel::right("properties").show(ui, |ui| {
             self.color_picker.ui(ui, &self.colors);
             ui.separator();
-            ui.heading("Camera");
+            ui.heading("Selection");
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(&mut self.selection.mode, SelectionMode::Single, "Click");
+                ui.selectable_value(&mut self.selection.mode, SelectionMode::ByColour, "Colour");
+                ui.selectable_value(&mut self.selection.mode, SelectionMode::ByType, "Type");
+                ui.selectable_value(&mut self.selection.mode, SelectionMode::ByConnected, "Connected");
+            });
+            ui.label(format!(
+                "Selected: {} of {} placement(s)",
+                self.selection.len(),
+                self.model.len()
+            ));
+            ui.separator();
+            ui.heading("Grid & Camera");
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(&mut self.grid_mode, GridMode::Coarse, "Coarse");
+                ui.selectable_value(&mut self.grid_mode, GridMode::Medium, "Med");
+                ui.selectable_value(&mut self.grid_mode, GridMode::MediumPlate, "Plate");
+                ui.selectable_value(&mut self.grid_mode, GridMode::Fine, "Fine");
+            });
             ui.label(format!("Distance: {:.0} LDU", self.camera.distance));
-            ui.label("Left-drag: orbit | Click: pick/paint");
+            ui.label("Left-drag: orbit | Shift-drag: box select");
             ui.label("Right-drag: pan | Scroll: zoom");
-            if let Some(sel) = self.selected {
-                ui.separator();
-                ui.label(format!("Selected: #{sel}"));
-            }
         });
 
-        // Keyboard shortcuts for Undo / Redo.
+        // Keyboard shortcuts: Undo/Redo and ghost placement Rotate/Cancel.
         let typing = ui.ctx().egui_wants_keyboard_input();
         if typing {
             // Let text fields handle Ctrl+Z / Ctrl+Y themselves.
@@ -461,47 +629,154 @@ impl eframe::App for QuickBrickApp {
         } else if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Y)) {
             self.redo();
         }
+        if self.ghost.is_some() {
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.ghost = None;
+                self.status_message = "Cancelled placement".to_owned();
+                self.rebuild_scene();
+            } else if ui.input(|i| i.key_pressed(egui::Key::R)) {
+                let step = if ui.input(|i| i.modifiers.shift) { 1 } else { 2 };
+                if let Some(g) = &mut self.ghost {
+                    g.rotate_steps(step);
+                }
+                self.rebuild_scene();
+            }
+        }
 
         egui::CentralPanel::default().show(ui, |ui| {
             let avail = ui.available_size();
             let (rect, response) = ui.allocate_exact_size(avail, egui::Sense::click_and_drag());
+            let shift_held = ui.input(|i| i.modifiers.shift);
 
-            if response.clicked_by(egui::PointerButton::Primary)
-                && let Some(pos) = response.interact_pointer_pos()
+            // Live ghost part preview following the cursor (#25).
+            if self.ghost.is_some()
+                && response.hovered()
+                && let Some(pos) = ui.input(|i| i.pointer.hover_pos())
                 && rect.width() > 0.0
                 && rect.height() > 0.0
             {
                 let ndc_x = ((pos.x - rect.left()) / rect.width()) * 2.0 - 1.0;
                 let ndc_y = 1.0 - ((pos.y - rect.top()) / rect.height()) * 2.0;
                 let aspect = rect.width() / rect.height();
-                if let Some(hit_id) = self.pick_at_ndc(ndc_x, ndc_y, aspect) {
-                    match self.color_picker.tool {
-                        ActiveTool::Select => {
-                            self.selected = Some(hit_id);
-                            self.status_message = format!("Selected placement #{hit_id}");
-                        }
-                        ActiveTool::Paint => {
-                            if let Ok(true) =
-                                self.color_picker
-                                    .paint_placement(&mut self.model, &mut self.command_stack, hit_id)
-                            {
-                                self.rebuild_scene();
-                                self.status_message =
-                                    format!("Painted #{hit_id} with colour {}", self.color_picker.active_color.0);
-                            }
-                        }
-                        ActiveTool::Eyedropper => {
-                            if let Some(col) = self.color_picker.eyedrop_placement(&self.model, hit_id) {
-                                self.status_message = format!("Picked colour {} from #{hit_id}", col.0);
-                            }
-                        }
+                let (ray, hit) = self.pick_hit_at_ndc(ndc_x, ndc_y, aspect);
+                if let Some(part_id) = self.ghost.as_ref().map(|g| g.part_id.clone()) {
+                    let (inc_conn, inc_bounds) = self.connectivity_and_body_bounds(&part_id);
+                    let scene_conns = self.scene_world_connectors();
+                    let coll_world = self.scene_collision_world();
+                    if let Some(g) = &mut self.ghost {
+                        g.grid_mode = self.grid_mode;
+                        g.update_from_ray(
+                            &ray,
+                            hit,
+                            self.ground.y_level,
+                            &inc_conn,
+                            inc_bounds,
+                            &scene_conns,
+                            &coll_world,
+                        );
                     }
-                } else if self.color_picker.tool == ActiveTool::Select {
-                    self.selected = None;
+                    self.rebuild_scene();
                 }
             }
 
-            if response.dragged_by(egui::PointerButton::Primary) {
+            if response.clicked_by(egui::PointerButton::Primary)
+                && let Some(pos) = response.interact_pointer_pos()
+                && rect.width() > 0.0
+                && rect.height() > 0.0
+            {
+                if let Some(ghost) = self.ghost.clone() {
+                    match ghost.commit(&mut self.model, &mut self.command_stack, self.color_picker.active_color) {
+                        Ok(new_id) => {
+                            self.status_message = format!("Placed {} (#{new_id})", ghost.part_id);
+                            self.rebuild_scene();
+                        }
+                        Err(PlacementCommitError::Colliding) => {
+                            self.status_message = "Placement refused: collides with existing part".to_owned();
+                        }
+                        Err(PlacementCommitError::Command(err)) => {
+                            self.status_message = format!("Placement failed: {err}");
+                        }
+                    }
+                } else {
+                    let ndc_x = ((pos.x - rect.left()) / rect.width()) * 2.0 - 1.0;
+                    let ndc_y = 1.0 - ((pos.y - rect.top()) / rect.height()) * 2.0;
+                    let aspect = rect.width() / rect.height();
+                    let (_ray, hit) = self.pick_hit_at_ndc(ndc_x, ndc_y, aspect);
+                    if let Some(hit_id) = hit.map(|h| h.placement_id) {
+                        match self.color_picker.tool {
+                            ActiveTool::Select => {
+                                match self.selection.mode {
+                                    SelectionMode::Single => {
+                                        self.selection.select_single(hit_id, shift_held);
+                                    }
+                                    SelectionMode::ByColour => {
+                                        self.selection.select_by_colour(&self.model, hit_id, shift_held);
+                                    }
+                                    SelectionMode::ByType => {
+                                        self.selection.select_by_type(&self.model, hit_id, shift_held);
+                                    }
+                                    SelectionMode::ByConnected => {
+                                        let conns = self.scene_world_connectors();
+                                        self.selection.select_by_connected(hit_id, &conns, shift_held);
+                                    }
+                                }
+                                self.status_message = format!("Selected {} placement(s)", self.selection.len());
+                                self.rebuild_scene();
+                            }
+                            ActiveTool::Paint => {
+                                if let Ok(true) =
+                                    self.color_picker
+                                        .paint_placement(&mut self.model, &mut self.command_stack, hit_id)
+                                {
+                                    self.rebuild_scene();
+                                    self.status_message =
+                                        format!("Painted #{hit_id} with colour {}", self.color_picker.active_color.0);
+                                }
+                            }
+                            ActiveTool::Eyedropper => {
+                                if let Some(col) = self.color_picker.eyedrop_placement(&self.model, hit_id) {
+                                    self.status_message = format!("Picked colour {} from #{hit_id}", col.0);
+                                }
+                            }
+                        }
+                    } else if self.color_picker.tool == ActiveTool::Select && !shift_held {
+                        self.selection.clear();
+                        self.rebuild_scene();
+                    }
+                }
+            }
+
+            // Shift + primary drag performs window (box) selection (#26); normal primary drag orbits.
+            if response.drag_started_by(egui::PointerButton::Primary) && shift_held {
+                self.window_select_start = response.interact_pointer_pos();
+            }
+            if let Some(start) = self.window_select_start {
+                if response.drag_stopped() {
+                    if let Some(end) = response.interact_pointer_pos()
+                        && rect.width() > 0.0
+                        && rect.height() > 0.0
+                    {
+                        let to_ndc = |p: egui::Pos2| {
+                            (
+                                ((p.x - rect.left()) / rect.width()) * 2.0 - 1.0,
+                                1.0 - ((p.y - rect.top()) / rect.height()) * 2.0,
+                            )
+                        };
+                        let aspect = rect.width() / rect.height();
+                        self.selection.select_window(
+                            &self.model,
+                            &self.camera,
+                            aspect,
+                            to_ndc(start),
+                            to_ndc(end),
+                            false,
+                        );
+                        self.status_message = format!("Window selected {} placement(s)", self.selection.len());
+                        self.rebuild_scene();
+                    }
+                    self.window_select_start = None;
+                }
+            } else if response.dragged_by(egui::PointerButton::Primary) {
                 let d = response.drag_delta();
                 self.camera.orbit(-d.x * 0.008, d.y * 0.008);
             }
