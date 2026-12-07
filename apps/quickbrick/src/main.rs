@@ -1800,13 +1800,35 @@ impl eframe::App for QuickBrickApp {
 
         egui::Panel::right("properties").show(ui, |ui| {
             let prev_picker_tool = self.color_picker.tool;
-            let context_part: Option<String> = self.ghost.as_ref().map(|g| g.part_id.clone()).or_else(|| {
+            // Parts in the current context: the ghost, else the selection in model order.
+            let context_parts: Vec<String> = if let Some(g) = self.ghost.as_ref() {
+                vec![g.part_id.clone()]
+            } else {
                 self.model
                     .placements()
                     .iter()
-                    .find(|p| self.selection.contains(p.id))
+                    .filter(|p| self.selection.contains(p.id))
                     .map(|p| p.part.as_str().to_owned())
-            });
+                    .collect()
+            };
+            let mut fixed_flags: HashMap<String, bool> = HashMap::new();
+            for part in &context_parts {
+                if !fixed_flags.contains_key(part) {
+                    let fixed = !self.is_part_recolourable(part);
+                    fixed_flags.insert(part.clone(), fixed);
+                }
+            }
+            let fixed_count = context_parts
+                .iter()
+                .filter(|p| fixed_flags.get(*p).copied().unwrap_or(false))
+                .count();
+            let context_count = context_parts.len();
+            // Catalogue context prefers the first recolourable part so a sticker does not hide it.
+            let context_part: Option<String> = context_parts
+                .iter()
+                .find(|p| !fixed_flags.get(*p).copied().unwrap_or(false))
+                .or_else(|| context_parts.first())
+                .cloned();
             let allowed_colors: Option<Vec<ColorId>> =
                 if let (Some(cat), Some(part_id)) = (&self.color_catalog, context_part.as_deref()) {
                     let keywords: &[String] = self
@@ -1818,13 +1840,13 @@ impl eframe::App for QuickBrickApp {
                 } else {
                     None
                 };
-            let context_fixed_color = context_part.as_deref().is_some_and(|p| !self.is_part_recolourable(p));
             let catalog_ui = ColorCatalogUi {
                 loaded: self.color_catalog.is_some(),
                 downloading: self.color_catalog_rx.is_some(),
                 error: self.color_catalog_error.as_deref(),
                 context_part: context_part.as_deref(),
-                context_fixed_color,
+                fixed_count,
+                context_count,
                 allowed_colors: allowed_colors.as_deref(),
             };
             let want_catalog_download = self.color_picker.ui(ui, &self.colors, &catalog_ui);
