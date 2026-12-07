@@ -60,7 +60,7 @@ const BTN_ACTIVE: Color32 = Color32::from_rgba_premultiplied(56, 189, 248, 210);
 const ICON_IDLE: Color32 = Color32::from_rgb(225, 232, 240);
 const ICON_ACTIVE: Color32 = Color32::from_rgb(15, 23, 34);
 
-/// Cached GPU textures for the Nano Banana toolbar & selection-pullout icons.
+/// Cached GPU textures for the AI-generated line icons used by the toolbar and selection pullout.
 #[derive(Clone)]
 struct ToolIconTextures {
     rotate: Option<egui::TextureHandle>,
@@ -130,21 +130,71 @@ impl ToolIconTextures {
     }
 }
 
-fn load_icon_texture(ctx: &egui::Context, name: &str, png_bytes: &[u8]) -> Option<egui::TextureHandle> {
+/// Decode an embedded PNG to `(width, height, RGBA bytes)`; `None` if it is malformed or not RGB(A).
+fn decode_icon_png(png_bytes: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info().ok()?;
     let mut buf = vec![0; reader.output_buffer_size()?];
     let info = reader.next_frame(&mut buf).ok()?;
     let bytes = &buf[..info.buffer_size()];
-    let image = match info.color_type {
-        png::ColorType::Rgba => {
-            egui::ColorImage::from_rgba_unmultiplied([info.width as usize, info.height as usize], bytes)
+    let (w, h) = (info.width as usize, info.height as usize);
+    match info.color_type {
+        png::ColorType::Rgba => Some((w, h, bytes.to_vec())),
+        png::ColorType::Rgb => {
+            let mut rgba = Vec::with_capacity(w * h * 4);
+            for px in bytes.as_chunks::<3>().0 {
+                rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+            Some((w, h, rgba))
         }
-        png::ColorType::Rgb => egui::ColorImage::from_rgb([info.width as usize, info.height as usize], bytes),
-        _ => return None,
-    };
+        _ => None,
+    }
+}
+
+fn load_icon_texture(ctx: &egui::Context, name: &str, png_bytes: &[u8]) -> Option<egui::TextureHandle> {
+    let (w, h, rgba) = decode_icon_png(png_bytes)?;
+    let image = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
     Some(ctx.load_texture(name, image, egui::TextureOptions::LINEAR))
+}
+
+/// Left offset of the selection pullout from the viewport edge (12 + 44 + 6).
+const PULLOUT_LEFT: f32 = 62.0;
+/// Top offset of the pullout from the viewport edge.
+const PULLOUT_TOP: f32 = 12.0;
+/// Width of the pullout: 4 buttons (32 px), 3 gaps (4 px), 6 px margins and a 1 px stroke each side.
+const PULLOUT_WIDTH: f32 = 4.0 * 32.0 + 3.0 * 4.0 + 12.0 + 2.0;
+/// Height of the pullout: one 32 px button row plus margins and stroke.
+const PULLOUT_HEIGHT: f32 = 32.0 + 12.0 + 2.0;
+/// Clear space kept between the pullout and the viewport's far edges.
+const PULLOUT_MARGIN: f32 = 12.0;
+
+/// Whether the selection pullout fits in the viewport; hidden otherwise so it never spills over
+/// the side panels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PulloutLayout {
+    Shown,
+    Hidden,
+}
+
+fn pullout_layout(viewport: Vec2) -> PulloutLayout {
+    if viewport.x < PULLOUT_LEFT + PULLOUT_WIDTH + PULLOUT_MARGIN
+        || viewport.y < PULLOUT_TOP + PULLOUT_HEIGHT + PULLOUT_MARGIN
+    {
+        PulloutLayout::Hidden
+    } else {
+        PulloutLayout::Shown
+    }
+}
+
+/// Simple glyph shown when a selection-mode PNG icon failed to decode.
+fn selection_mode_fallback_glyph(mode: SelectionMode) -> &'static str {
+    match mode {
+        SelectionMode::Single => "1",
+        SelectionMode::ByColour => "C",
+        SelectionMode::ByType => "T",
+        SelectionMode::ByConnected => "A",
+    }
 }
 
 /// Render the Blender-style vertical Tool rail anchored at the top-left of `viewport_rect`,
@@ -189,7 +239,7 @@ pub fn show_tool_rail(
             });
         });
 
-    if active == ViewportTool::Select {
+    if active == ViewportTool::Select && pullout_layout(viewport_rect.size()) == PulloutLayout::Shown {
         let pullout_frame = egui::Frame::NONE
             .fill(HUD_BG)
             .stroke(Stroke::new(1.0, HUD_BORDER))
@@ -197,7 +247,7 @@ pub fn show_tool_rail(
             .inner_margin(egui::Margin::same(6));
         // Docked horizontally right beside the top Select button (12 + 44 + 6 = 62px from left).
         egui::Area::new(egui::Id::unique("viewport_select_pullout"))
-            .fixed_pos(viewport_rect.left_top() + Vec2::new(62.0, 12.0))
+            .fixed_pos(viewport_rect.left_top() + Vec2::new(PULLOUT_LEFT, PULLOUT_TOP))
             .order(egui::Order::Middle)
             .interactable(true)
             .show(ctx, |ui| {
@@ -215,6 +265,14 @@ pub fn show_tool_rail(
                                 if let Some(tex) = icons.for_selection_mode(mode) {
                                     let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
                                     p.image(tex.id(), r.expand(1.5), uv, c);
+                                } else {
+                                    p.text(
+                                        r.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        selection_mode_fallback_glyph(mode),
+                                        egui::FontId::proportional(16.0),
+                                        c,
+                                    );
                                 }
                             }) {
                                 clicked_sel = Some(mode);
@@ -613,5 +671,33 @@ mod tests {
         assert_eq!(view_bar_layout(Vec2::new(1200.0, 800.0)), ViewBarLayout::Full);
         assert_eq!(view_bar_layout(Vec2::new(300.0, 800.0)), ViewBarLayout::Compact);
         assert_eq!(view_bar_layout(Vec2::new(1200.0, 200.0)), ViewBarLayout::Hidden);
+    }
+
+    #[test]
+    fn pullout_layout_hides_when_viewport_too_small() {
+        assert_eq!(pullout_layout(Vec2::new(1200.0, 800.0)), PulloutLayout::Shown);
+        assert_eq!(
+            pullout_layout(Vec2::new(PULLOUT_LEFT + PULLOUT_WIDTH + PULLOUT_MARGIN, 300.0)),
+            PulloutLayout::Shown
+        );
+        assert_eq!(pullout_layout(Vec2::new(200.0, 800.0)), PulloutLayout::Hidden);
+        assert_eq!(pullout_layout(Vec2::new(1200.0, 40.0)), PulloutLayout::Hidden);
+    }
+
+    #[test]
+    fn embedded_icons_decode_to_64x64_rgba() {
+        let icons: [&[u8]; 7] = [
+            include_bytes!("../assets/icon_rotate.png"),
+            include_bytes!("../assets/icon_paint.png"),
+            include_bytes!("../assets/icon_eyedropper.png"),
+            include_bytes!("../assets/icon_select_click.png"),
+            include_bytes!("../assets/icon_select_colour.png"),
+            include_bytes!("../assets/icon_select_type.png"),
+            include_bytes!("../assets/icon_select_connected.png"),
+        ];
+        for bytes in icons {
+            let decoded = decode_icon_png(bytes);
+            assert!(matches!(&decoded, Some((64, 64, rgba)) if rgba.len() == 64 * 64 * 4));
+        }
     }
 }

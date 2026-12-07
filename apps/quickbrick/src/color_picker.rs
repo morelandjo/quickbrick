@@ -225,6 +225,9 @@ impl ColorPickerState {
                         if resp.clicked() {
                             self.select_color(*id);
                         }
+                        if resp.secondary_clicked() {
+                            self.toggle_favorite(*id);
+                        }
                     }
                 });
             });
@@ -282,6 +285,9 @@ impl ColorPickerState {
                     if resp.clicked() {
                         self.select_color(color);
                     }
+                    if resp.secondary_clicked() {
+                        self.toggle_favorite(color);
+                    }
                 }
             });
         }
@@ -300,6 +306,9 @@ impl ColorPickerState {
                         .on_hover_text(format!("{name} (#{})", color.0));
                     if resp.clicked() {
                         self.select_color(color);
+                    }
+                    if resp.secondary_clicked() {
+                        self.toggle_favorite(color);
                     }
                 }
             });

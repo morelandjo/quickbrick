@@ -2382,7 +2382,9 @@ fn main() -> anyhow::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("QuickBrick")
         .with_app_id("quickbrick")
-        .with_inner_size([1280.0, 800.0]);
+        .with_inner_size([1280.0, 800.0])
+        // Left (200) + right (240) panel minimums plus room for the viewport HUD overlays.
+        .with_min_inner_size([760.0, 480.0]);
     if let Some(icon) = load_app_icon() {
         viewport = viewport.with_icon(icon);
     }
