@@ -91,6 +91,11 @@ pub fn show_tool_rail(ctx: &egui::Context, viewport_rect: Rect, active: Viewport
     clicked
 }
 
+/// Estimated view-bar width: 4 icon buttons (28 px) + 6 text pills (26 px), 3 px gaps between the
+/// 10 buttons plus the separator, frame margins, separator width and a right-edge margin.
+const VIEW_BAR_BUTTONS: f32 = 10.0;
+const VIEW_BAR_WIDTH: f32 = 28.0 * 4.0 + 26.0 * 6.0 + 3.0 * (VIEW_BAR_BUTTONS + 1.0) + 12.0 + 12.0 + 16.0;
+
 /// Render the translucent floating View bar anchored at the top-right of `viewport_rect`.
 pub fn show_view_bar(
     ctx: &egui::Context,
@@ -110,7 +115,7 @@ pub fn show_view_bar(
     egui::Area::new(egui::Id::unique("viewport_view_bar"))
         .anchor(Align2::LEFT_TOP, Vec2::ZERO)
         .fixed_pos(Pos2::new(
-            (viewport_rect.right() - 368.0).max(viewport_rect.left() + 58.0),
+            (viewport_rect.right() - VIEW_BAR_WIDTH).max(viewport_rect.left() + 58.0),
             viewport_rect.top() + 12.0,
         ))
         .order(egui::Order::Foreground)

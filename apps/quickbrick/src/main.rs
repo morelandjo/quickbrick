@@ -36,9 +36,8 @@ use quickbrick_connect::{
 };
 use quickbrick_core::{Affine3A, ColorId, ColorTable, CommandStack, Model, PartId, Vec3};
 use quickbrick_ldraw::{
-    FlattenedMesh, PartColorCatalog, PartIndex, PartResolver, StudDetail, default_color_catalog_path,
-    download_rebrickable_catalog, flatten_part_with_lod, line_color_for_placement, locate_library, open_model_bytes,
-    save_model_mpd,
+    FlattenedMesh, PartColorCatalog, PartIndex, PartResolver, StudDetail, download_rebrickable_catalog,
+    flatten_part_with_lod, line_color_for_placement, locate_library, open_model_bytes, save_model_mpd,
 };
 use quickbrick_render::{
     Camera, CameraPreset, ConditionalLineVertex, EdgeVertex, GroundConfig, GroundMode, MeshVertex, RenderInstance,
@@ -163,6 +162,24 @@ struct QuickBrickApp {
     /// Unsaved session found at startup, offered via a recovery banner until recovered/discarded.
     pending_recovery: Option<RecoverySnapshot>,
     status_message: String,
+    /// Open/save-by-path fallback window, for systems where the native file dialog is unavailable.
+    path_prompt: Option<PathPrompt>,
+}
+
+/// State of the "Type a path" fallback window.
+struct PathPrompt {
+    save: bool,
+    text: String,
+}
+
+const NO_DIALOG_RESULT: &str =
+    "No file chosen (cancelled, or no file dialog available: use File -> Open by path / Save to path)";
+
+/// Cache location of the Rebrickable colour catalog: `<data dir>/quickbrick/part_colors.tsv`,
+/// next to `library-path.txt`.
+fn color_catalog_cache_path() -> Option<PathBuf> {
+    let library_dir = quickbrick_ldraw::default_user_library_dir()?;
+    Some(library_dir.parent()?.join("part_colors.tsv"))
 }
 
 impl Drop for QuickBrickApp {
@@ -212,7 +229,7 @@ impl QuickBrickApp {
         let library_loaded = library.is_some();
         let mut app = Self::with_library(library, colors, cc.egui_ctx.clone());
         app.autosave = AutosaveStore::default_user();
-        app.color_catalog = default_color_catalog_path().and_then(|p| PartColorCatalog::load_tsv(&p).ok());
+        app.color_catalog = color_catalog_cache_path().and_then(|p| PartColorCatalog::load_tsv(&p).ok());
         if library_loaded {
             app.library_setup.set_loaded_path(source_path);
         }
@@ -248,6 +265,7 @@ impl QuickBrickApp {
             color_catalog: None,
             color_catalog_rx: None,
             color_catalog_error: None,
+            path_prompt: None,
             palette,
             thumbnails,
             library,
@@ -318,7 +336,11 @@ impl QuickBrickApp {
         if self.color_catalog_rx.is_some() {
             return;
         }
-        let dest = default_color_catalog_path().unwrap_or_else(|| PathBuf::from("ldraw/part_colors.tsv"));
+        let Some(dest) = color_catalog_cache_path() else {
+            self.color_catalog_error =
+                Some("No user data directory available; colour catalog download disabled".to_owned());
+            return;
+        };
         let colors = self.colors.clone();
         let (tx, rx) = mpsc::channel();
         self.color_catalog_rx = Some(rx);
@@ -384,6 +406,8 @@ impl QuickBrickApp {
         }
         if let Some(path) = dialog.pick_file() {
             self.open_file(&path);
+        } else {
+            self.status_message = NO_DIALOG_RESULT.to_owned();
         }
     }
 
@@ -1036,6 +1060,46 @@ impl QuickBrickApp {
                 path.set_extension("mpd");
             }
             self.save_to_path(&path);
+        } else {
+            self.status_message = NO_DIALOG_RESULT.to_owned();
+        }
+    }
+
+    /// Show the minimal "Type a path" window used when the native dialog is cancelled or missing.
+    fn ui_path_prompt(&mut self, ctx: &egui::Context) {
+        let Some(prompt) = &mut self.path_prompt else {
+            return;
+        };
+        let mut open = true;
+        let mut submit = false;
+        let title = if prompt.save { "Save to path" } else { "Open path" };
+        egui::Window::new(title)
+            .open(&mut open)
+            .collapsible(false)
+            .show(ctx, |ui| {
+                let resp = ui.text_edit_singleline(&mut prompt.text);
+                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if ui.button(if prompt.save { "Save" } else { "Open" }).clicked() || enter {
+                    submit = true;
+                }
+            });
+        if submit {
+            let text = prompt.text.trim().to_owned();
+            let save = prompt.save;
+            if !text.is_empty() {
+                self.path_prompt = None;
+                let mut path = PathBuf::from(text);
+                if save {
+                    if path.extension().is_none() {
+                        path.set_extension("mpd");
+                    }
+                    self.save_to_path(&path);
+                } else {
+                    self.open_file(&path);
+                }
+            }
+        } else if !open {
+            self.path_prompt = None;
         }
     }
 
@@ -1204,6 +1268,17 @@ impl eframe::App for QuickBrickApp {
                         ui.close();
                         self.action_open_dialog();
                     }
+                    if ui.button("Open by path...").clicked() {
+                        self.path_prompt = Some(PathPrompt {
+                            save: false,
+                            text: self
+                                .loaded_path
+                                .as_ref()
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_default(),
+                        });
+                        ui.close();
+                    }
                     ui.separator();
                     if ui.button("Save (Ctrl+S)").clicked() {
                         ui.close();
@@ -1212,6 +1287,17 @@ impl eframe::App for QuickBrickApp {
                     if ui.button("Save As... (Ctrl+Shift+S)").clicked() {
                         ui.close();
                         self.action_save_as();
+                    }
+                    if ui.button("Save to path...").clicked() {
+                        self.path_prompt = Some(PathPrompt {
+                            save: true,
+                            text: self
+                                .loaded_path
+                                .as_ref()
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_default(),
+                        });
+                        ui.close();
                     }
                     ui.separator();
                     if ui.button("LDraw Library...").clicked() {
@@ -1359,6 +1445,7 @@ impl eframe::App for QuickBrickApp {
         });
 
         self.library_setup.ui_window(ui.ctx());
+        self.ui_path_prompt(ui.ctx());
 
         egui::Panel::right("properties").show(ui, |ui| {
             let prev_picker_tool = self.color_picker.tool;

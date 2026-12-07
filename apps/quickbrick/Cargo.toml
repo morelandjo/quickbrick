@@ -26,6 +26,7 @@ maintainer = "QuickBrick Contributors"
 section = "graphics"
 priority = "optional"
 depends = "$auto"
+recommends = "xdg-desktop-portal"
 extended-description = """\
 QuickBrick is an open-source LEGO-compatible brick designer built in Rust \
 with wgpu rendering, LDraw part support, and an MCP server for agent workflows."""
