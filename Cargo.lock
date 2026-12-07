@@ -2579,6 +2579,7 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "eframe",
+ "png",
  "quickbrick-connect",
  "quickbrick-core",
  "quickbrick-ldraw",
@@ -2586,6 +2587,7 @@ dependencies = [
  "rfd",
  "serde",
  "serde_json",
+ "ureq",
 ]
 
 [[package]]

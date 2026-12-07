@@ -8,4 +8,4 @@ Terminal=false
 Categories=Graphics;3DGraphics;
 MimeType=application/x-ldraw;
 Keywords=lego;brick;ldraw;cad;3d;
-StartupWMClass=QuickBrick
+StartupWMClass=quickbrick

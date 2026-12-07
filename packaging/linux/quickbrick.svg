@@ -1,14 +1,11 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
-  <rect width="128" height="128" rx="26" fill="#181c24"/>
-  <!-- Minimalist interlocking isometric geometric blocks (non-LEGO architectural mark) -->
-  <!-- Top coral-red diamond/cap block -->
-  <polygon points="64,22 102,44 64,66 26,44" fill="#e84a3c"/>
-  <!-- Left amber vertical L-block -->
-  <polygon points="26,48 60,68 60,106 26,86" fill="#f4a236"/>
-  <polygon points="26,48 44,58 44,96 26,86" fill="#d9871f"/>
-  <!-- Right cyan interlocking block -->
-  <polygon points="102,48 68,68 68,106 102,86" fill="#38bdf8"/>
-  <polygon points="102,48 84,58 84,96 102,86" fill="#0ea5e9"/>
-  <!-- Subtle geometric centre notch -->
-  <polygon points="64,54 78,62 64,70 50,62" fill="#181c24"/>
+  <rect width="128" height="128" rx="28" fill="#181c24"/>
+  <!-- Upper coral-red isometric block -->
+  <polygon points="62,22 86,36 46,60 22,46" fill="#ff5442"/>
+  <polygon points="22,46 46,60 46,78 22,64" fill="#df3d2e"/>
+  <polygon points="46,60 86,36 86,54 46,78" fill="#c93022"/>
+  <!-- Lower sky-blue isometric block -->
+  <polygon points="82,50 106,64 66,88 42,74" fill="#4cc3ff"/>
+  <polygon points="42,74 66,88 66,106 42,92" fill="#2ea8e6"/>
+  <polygon points="66,88 106,64 106,82 66,106" fill="#1d8bc7"/>
 </svg>

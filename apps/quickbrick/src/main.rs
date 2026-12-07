@@ -14,6 +14,7 @@ mod palette;
 mod placement;
 mod selection;
 mod thumbnails;
+mod updater;
 mod viewport;
 mod watcher;
 
@@ -50,6 +51,7 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 use thumbnails::ThumbnailManager;
+use updater::UpdaterState;
 use viewport::{LineSet, PartLines, STUD_LOD_TIERS, SceneData, StudLodMode, ViewportCallback, ViewportResources};
 use watcher::FileWatcher;
 
@@ -171,6 +173,7 @@ struct QuickBrickApp {
     thumbnails: ThumbnailManager,
     library: Option<PartIndex>,
     library_setup: LibrarySetup,
+    updater: UpdaterState,
     part_meshes: PartMeshCache,
     colors: ColorTable,
     camera: Camera,
@@ -290,6 +293,7 @@ impl QuickBrickApp {
         let mut app = Self::with_library(library, colors, cc.egui_ctx.clone());
         app.autosave = AutosaveStore::default_user();
         app.color_catalog = color_catalog_cache_path().and_then(|p| PartColorCatalog::load_tsv(&p).ok());
+        app.updater.start_check(true, cc.egui_ctx.clone());
         if library_loaded {
             app.library_setup.set_loaded_path(source_path);
         }
@@ -332,6 +336,7 @@ impl QuickBrickApp {
             thumbnails,
             library,
             library_setup: LibrarySetup::default(),
+            updater: UpdaterState::default(),
             part_meshes: PartMeshCache::default(),
             colors,
             camera: Camera::default(),
@@ -849,7 +854,11 @@ impl QuickBrickApp {
             if let Some(groups) = part_to_mesh.get(&key) {
                 for (idx, &(sub_color, mesh_id)) in groups.iter().enumerate() {
                     let effective_color = if sub_color == ColorId::MAIN {
-                        placement.color
+                        if placement.color == ColorId::MAIN {
+                            ColorId(15)
+                        } else {
+                            placement.color
+                        }
                     } else {
                         sub_color
                     };
@@ -983,6 +992,29 @@ impl QuickBrickApp {
         self.scene = Arc::new(scene);
     }
 
+    /// Whether `part_id` can be recoloured by the user.
+    ///
+    /// Stickers (LDraw category `Sticker`) and fixed-colour assemblies whose flattened triangles
+    /// never reference `ColorId::MAIN` (16) have fixed artwork/colours and cannot be painted.
+    fn is_part_recolourable(&mut self, part_id: &str) -> bool {
+        if let Some(entry) = self.library.as_ref().and_then(|idx| idx.get(part_id))
+            && entry
+                .category
+                .as_deref()
+                .is_some_and(|c| c.eq_ignore_ascii_case("Sticker"))
+        {
+            return false;
+        }
+        let key = part_id.to_ascii_lowercase();
+        if let Some(mesh) = self.part_meshes.get(&key, self.library.as_ref())
+            && !mesh.triangles.is_empty()
+            && !mesh.triangles.iter().any(|t| t.color == ColorId::MAIN)
+        {
+            return false;
+        }
+        true
+    }
+
     /// Append the translucent ghost preview instance and its outline to `scene` (#25).
     fn push_ghost_overlay(&mut self, scene: &mut SceneData) {
         let Some(ghost) = self.ghost.clone() else {
@@ -992,11 +1024,16 @@ impl QuickBrickApp {
         let Some(groups) = self.scene_part_to_mesh.get(&key).cloned() else {
             return;
         };
+        let recolourable = self.is_part_recolourable(&ghost.part_id);
         let flattened = self.part_meshes.get(&key, self.library.as_ref());
 
         for (sub_color, mesh_id) in groups {
             let effective_color = if sub_color == ColorId::MAIN {
-                self.color_picker.active_color
+                if recolourable {
+                    self.color_picker.active_color
+                } else {
+                    ColorId(15)
+                }
             } else {
                 sub_color
             };
@@ -1031,12 +1068,17 @@ impl QuickBrickApp {
     }
 
     /// Commit the ghost at its last checked (snapped) transform in the colour picker's active
-    /// colour; refused while it collides.
+    /// colour (or `ColorId::MAIN` for fixed-colour/sticker parts); refused while it collides.
     fn commit_ghost(&mut self) {
         let Some(ghost) = self.ghost.clone() else {
             return;
         };
-        match ghost.commit(&mut self.model, &mut self.command_stack, self.color_picker.active_color) {
+        let place_color = if self.is_part_recolourable(&ghost.part_id) {
+            self.color_picker.active_color
+        } else {
+            ColorId::MAIN
+        };
+        match ghost.commit(&mut self.model, &mut self.command_stack, place_color) {
             Ok(new_id) => {
                 self.status_message = format!("Placed {} (#{new_id})", ghost.part_id);
                 self.mark_model_changed();
@@ -1530,6 +1572,7 @@ impl eframe::App for QuickBrickApp {
             ui.ctx().request_repaint();
         }
         self.poll_color_catalog();
+        self.updater.poll();
 
         // Upload any newly rendered background thumbnails (#32).
         if self.thumbnails.poll_ready(ui.ctx()) {
@@ -1677,6 +1720,16 @@ impl eframe::App for QuickBrickApp {
                     ui.radio_value(&mut self.stud_lod, StudLodMode::ForceSimplified, "Simplified");
                     ui.radio_value(&mut self.stud_lod, StudLodMode::ForceOmitted, "Omitted");
                 });
+                ui.menu_button("Help", |ui| {
+                    if ui.button("Check for Updates...").clicked() {
+                        self.updater.open_window(ui.ctx().clone());
+                        ui.close();
+                    }
+                    if ui.button("About QuickBrick").clicked() {
+                        self.updater.open_about();
+                        ui.close();
+                    }
+                });
                 ui.separator();
                 let doc_name = self
                     .loaded_path
@@ -1692,6 +1745,7 @@ impl eframe::App for QuickBrickApp {
         });
 
         self.show_prompt(ui.ctx());
+        self.updater.ui_banner(ui);
 
         if let Some(snap) = self.pending_recovery.first() {
             let count = snap.meta.placement_count;
@@ -1741,6 +1795,7 @@ impl eframe::App for QuickBrickApp {
         });
 
         self.library_setup.ui_window(ui.ctx());
+        self.updater.ui_windows(ui.ctx());
         self.ui_path_prompt(ui.ctx());
 
         egui::Panel::right("properties").show(ui, |ui| {
@@ -1763,11 +1818,13 @@ impl eframe::App for QuickBrickApp {
                 } else {
                     None
                 };
+            let context_fixed_color = context_part.as_deref().is_some_and(|p| !self.is_part_recolourable(p));
             let catalog_ui = ColorCatalogUi {
                 loaded: self.color_catalog.is_some(),
                 downloading: self.color_catalog_rx.is_some(),
                 error: self.color_catalog_error.as_deref(),
                 context_part: context_part.as_deref(),
+                context_fixed_color,
                 allowed_colors: allowed_colors.as_deref(),
             };
             let want_catalog_download = self.color_picker.ui(ui, &self.colors, &catalog_ui);
@@ -1794,14 +1851,6 @@ impl eframe::App for QuickBrickApp {
                 self.selection.len(),
                 self.model.len()
             ));
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Tool:");
-                for tool in [ViewportTool::Select, ViewportTool::Move, ViewportTool::Rotate] {
-                    if ui.selectable_label(self.viewport_tool == tool, tool.label()).clicked() {
-                        self.set_tool(tool);
-                    }
-                }
-            });
             ui.separator();
             ui.heading("Grid & Camera");
             ui.horizontal_wrapped(|ui| {
@@ -2000,7 +2049,24 @@ impl eframe::App for QuickBrickApp {
                                         self.selection.select_single(hit_id, shift_held);
                                     }
                                     SelectionMode::ByColour => {
-                                        self.selection.select_by_colour(&self.model, hit_id, shift_held);
+                                        let distinct_parts: Vec<String> = self
+                                            .model
+                                            .placements()
+                                            .iter()
+                                            .map(|p| p.part.as_str().to_owned())
+                                            .collect();
+                                        let mut recolourable_map: HashMap<String, bool> = HashMap::new();
+                                        for part in distinct_parts {
+                                            recolourable_map
+                                                .entry(part.clone())
+                                                .or_insert_with(|| self.is_part_recolourable(&part));
+                                        }
+                                        self.selection.select_by_colour_filtered(
+                                            &self.model,
+                                            hit_id,
+                                            shift_held,
+                                            |part| recolourable_map.get(part).copied().unwrap_or(true),
+                                        );
                                     }
                                     SelectionMode::ByType => {
                                         self.selection.select_by_type(&self.model, hit_id, shift_held);
@@ -2015,7 +2081,13 @@ impl eframe::App for QuickBrickApp {
                                 self.rebuild_scene();
                             }
                             ActiveTool::Paint => {
-                                if let Ok(true) =
+                                let part_name = self.model.get(hit_id).map(|p| p.part.as_str().to_owned());
+                                if let Some(part) = part_name.as_deref()
+                                    && !self.is_part_recolourable(part)
+                                {
+                                    self.status_message =
+                                        format!("Cannot recolour {part} (fixed-colour / sticker part)");
+                                } else if let Ok(true) =
                                     self.color_picker
                                         .paint_placement(&mut self.model, &mut self.command_stack, hit_id)
                                 {
@@ -2026,7 +2098,12 @@ impl eframe::App for QuickBrickApp {
                                 }
                             }
                             ActiveTool::Eyedropper => {
-                                if let Some(col) = self.color_picker.eyedrop_placement(&self.model, hit_id) {
+                                let part_name = self.model.get(hit_id).map(|p| p.part.as_str().to_owned());
+                                if let Some(part) = part_name.as_deref()
+                                    && !self.is_part_recolourable(part)
+                                {
+                                    self.status_message = format!("{part} has fixed colours");
+                                } else if let Some(col) = self.color_picker.eyedrop_placement(&self.model, hit_id) {
                                     self.status_message = format!("Picked colour {} from #{hit_id}", col.0);
                                 }
                             }
@@ -2202,12 +2279,42 @@ impl eframe::App for QuickBrickApp {
     }
 }
 
+fn load_app_icon() -> Option<egui::IconData> {
+    const ICON_PNG: &[u8] = include_bytes!("../../../packaging/linux/quickbrick-64.png");
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(ICON_PNG));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let bytes = &buf[..info.buffer_size()];
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => bytes.to_vec(),
+        png::ColorType::Rgb => bytes
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|&[r, g, b]| [r, g, b, 255])
+            .collect(),
+        _ => return None,
+    };
+    Some(egui::IconData {
+        rgba,
+        width: info.width,
+        height: info.height,
+    })
+}
+
 fn main() -> anyhow::Result<()> {
     let initial_file = std::env::args().nth(1).map(PathBuf::from);
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("QuickBrick")
+        .with_app_id("quickbrick")
+        .with_inner_size([1280.0, 800.0]);
+    if let Some(icon) = load_app_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("QuickBrick")
-            .with_inner_size([1280.0, 800.0]),
+        viewport,
         ..Default::default()
     };
     let result = eframe::run_native(

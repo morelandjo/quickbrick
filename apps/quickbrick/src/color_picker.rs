@@ -23,6 +23,8 @@ pub struct ColorCatalogUi<'a> {
     pub error: Option<&'a str>,
     /// Part currently being placed (ghost) or selected, if any.
     pub context_part: Option<&'a str>,
+    /// True when `context_part` is a sticker or fixed-colour part that cannot be recoloured.
+    pub context_fixed_color: bool,
     /// Produced LDraw colours for `context_part` when known by the catalog.
     pub allowed_colors: Option<&'a [ColorId]>,
 }
@@ -129,13 +131,14 @@ impl ColorPickerState {
         let mut request_download = false;
         ui.heading("Colours");
 
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.tool, ActiveTool::Select, "Select");
-            ui.selectable_value(&mut self.tool, ActiveTool::Paint, "Paint");
-            ui.selectable_value(&mut self.tool, ActiveTool::Eyedropper, "Eyedrop");
-        });
-
-        ui.separator();
+        if catalog.context_fixed_color {
+            let label = catalog.context_part.unwrap_or("This part");
+            ui.colored_label(
+                egui::Color32::from_rgb(245, 190, 65),
+                format!("{label} has fixed colours and cannot be recoloured."),
+            );
+            return false;
+        }
 
         // Active / initial colour preview + favourite toggle.
         let active = self.active_color;
