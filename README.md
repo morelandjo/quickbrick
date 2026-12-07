@@ -66,6 +66,21 @@ sudo apt install build-essential pkg-config libxkbcommon-dev libwayland-dev libx
 
 Fedora and Arch equivalents are listed in [CONTRIBUTING.md](CONTRIBUTING.md#get-it-running-about-10-minutes).
 
+## Updates
+
+By default the app checks for a newer release once at startup. The check sends one HTTPS request
+to GitHub's API (`api.github.com/repos/morelandjo/quickbrick/releases/latest`). Nothing else is
+sent. To turn it off:
+
+- untick **Check for updates automatically** under **Help -> Check for Updates...** or **About**
+  (saved in `<data dir>/quickbrick/update-check.txt`), or
+- set `QUICKBRICK_NO_UPDATE_CHECK=1`.
+
+**Help -> Check for Updates...** still works when the automatic check is off. On Linux, when you
+installed with `install-user.sh` and run that installed binary, the app can download the release
+from GitHub over HTTPS, verify its SHA-256 checksum and reinstall itself. Every other install
+opens the release page instead.
+
 ## AI agents (MCP)
 
 This is a planned design, not a working feature (milestone [M5](ROADMAP.md)).

@@ -293,7 +293,7 @@ impl QuickBrickApp {
         let mut app = Self::with_library(library, colors, cc.egui_ctx.clone());
         app.autosave = AutosaveStore::default_user();
         app.color_catalog = color_catalog_cache_path().and_then(|p| PartColorCatalog::load_tsv(&p).ok());
-        app.updater.start_check(true, cc.egui_ctx.clone());
+        app.updater.startup_check(cc.egui_ctx.clone());
         if library_loaded {
             app.library_setup.set_loaded_path(source_path);
         }
