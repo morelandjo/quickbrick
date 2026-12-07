@@ -1,0 +1,630 @@
+//! Move and rotate viewport gizmos with grid-step and 90°/45° snapping increments (issue #27).
+
+use crate::selection::SelectionState;
+use quickbrick_connect::{GridMode, Ray};
+use quickbrick_core::{Affine3A, Command, CommandError, CommandStack, Mat3A, Model, PlacementId, Vec3, Vec3A};
+use quickbrick_render::EdgeVertex;
+use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, TAU};
+
+/// Active transform gizmo mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GizmoMode {
+    #[default]
+    Move,
+    Rotate,
+}
+
+/// The three gizmo axes in draw/pick order.
+const AXES: [GizmoAxis; 3] = [GizmoAxis::X, GizmoAxis::Y, GizmoAxis::Z];
+
+/// Segments in each drawn rotate ring.
+const RING_SEGMENTS: usize = 24;
+
+/// Below this `|cos|` between a pick ray and a ring's axis the ring is seen nearly edge-on, so
+/// the ray/plane hit is ill-conditioned and picking measures distance to the drawn ring instead.
+const EDGE_ON_COS: f32 = 0.2;
+
+/// Rotate ring radius for a gizmo of handle length `handle_len`.
+pub fn ring_radius(handle_len: f32) -> f32 {
+    handle_len * 0.85
+}
+
+/// Pick tolerance (LDU) for a gizmo of handle length `handle_len`.
+fn pick_tolerance(handle_len: f32) -> f32 {
+    (handle_len * 0.16).max(4.0)
+}
+
+/// Principal world axis for a gizmo handle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GizmoAxis {
+    X,
+    Y,
+    Z,
+}
+
+impl GizmoAxis {
+    /// Unit direction vector in LDraw coordinates (`+X` right, `-Y` up, `+Z` front).
+    pub const fn direction(self) -> Vec3 {
+        match self {
+            Self::X => Vec3::X,
+            Self::Y => Vec3::NEG_Y,
+            Self::Z => Vec3::Z,
+        }
+    }
+
+    pub const fn color(self, active: bool) -> [f32; 4] {
+        if active {
+            return [1.0, 0.95, 0.25, 1.0];
+        }
+        match self {
+            Self::X => [0.95, 0.22, 0.22, 1.0],
+            Self::Y => [0.22, 0.88, 0.30, 1.0],
+            Self::Z => [0.24, 0.50, 0.98, 1.0],
+        }
+    }
+}
+
+/// Active gizmo drag operation.
+#[derive(Debug, Clone)]
+pub struct GizmoDrag {
+    pub mode: GizmoMode,
+    pub axis: GizmoAxis,
+    pub center: Vec3,
+    /// Move mode: parameter along the axis line of the ray's closest point at drag start.
+    pub start_param: f32,
+    /// Rotate mode: `start_hit - center` on the plane perpendicular to the axis, or `None`
+    /// until a ray first hits that plane (the press ray may be parallel to it).
+    pub start_vec: Option<Vec3>,
+    pub start_transforms: Vec<(PlacementId, Affine3A)>,
+    pub applied_delta: Vec3,
+    pub applied_angle_rad: f32,
+}
+
+/// Persistent gizmo state for the desktop viewport.
+#[derive(Debug, Clone, Default)]
+pub struct GizmoState {
+    pub mode: GizmoMode,
+    pub hovered_axis: Option<GizmoAxis>,
+    pub drag: Option<GizmoDrag>,
+}
+
+impl GizmoState {
+    /// Compute the world-space centroid of the current selection (returns `None` if empty).
+    pub fn selection_center(model: &Model, selection: &SelectionState) -> Option<Vec3> {
+        let mut sum = Vec3::ZERO;
+        let mut count = 0usize;
+        for p in model.placements() {
+            if selection.contains(p.id) {
+                sum += Vec3::from(p.transform.translation);
+                count += 1;
+            }
+        }
+        (count > 0).then(|| sum / (count as f32))
+    }
+
+    /// Begin dragging `axis` from `ray` on the currently selected placements.
+    pub fn begin_drag(&mut self, model: &Model, selection: &SelectionState, axis: GizmoAxis, ray: &Ray) -> bool {
+        let Some(center) = Self::selection_center(model, selection) else {
+            return false;
+        };
+        let start_transforms: Vec<(PlacementId, Affine3A)> = model
+            .placements()
+            .iter()
+            .filter(|p| selection.contains(p.id))
+            .map(|p| (p.id, p.transform))
+            .collect();
+        if start_transforms.is_empty() {
+            return false;
+        }
+        let start_param = ray_axis_param(ray, center, axis.direction());
+        let start_vec = rotation_plane_vec(ray, center, axis);
+        self.drag = Some(GizmoDrag {
+            mode: self.mode,
+            axis,
+            center,
+            start_param,
+            start_vec,
+            start_transforms,
+            applied_delta: Vec3::ZERO,
+            applied_angle_rad: 0.0,
+        });
+        true
+    }
+
+    /// Update the live preview transforms of selected placements during a gizmo drag.
+    ///
+    /// - In `Move` mode, snaps movement along the active axis to `grid_mode` steps.
+    /// - In `Rotate` mode, intersects `ray` with the plane through the pivot perpendicular to the
+    ///   axis and uses the signed angle swept from the drag-start hit, snapped to 90° (or 45° when
+    ///   `fine_45` is `true`). A ray parallel to that plane keeps the last angle.
+    pub fn update_drag(&mut self, model: &mut Model, ray: &Ray, grid_mode: GridMode, fine_45: bool) -> bool {
+        let Some(drag) = &mut self.drag else {
+            return false;
+        };
+
+        match drag.mode {
+            GizmoMode::Move => {
+                let cur_param = ray_axis_param(ray, drag.center, drag.axis.direction());
+                let raw_delta = cur_param - drag.start_param;
+                let snapped = snap_move_delta(drag.axis, raw_delta, grid_mode);
+                if (snapped - drag.applied_delta).length_squared() < 1e-6 {
+                    return false;
+                }
+                drag.applied_delta = snapped;
+                let offset = Affine3A::from_translation(snapped);
+                for &(id, start_tf) in &drag.start_transforms {
+                    if let Some(p) = model.get_mut(id) {
+                        p.transform = offset * start_tf;
+                    }
+                }
+                true
+            }
+            GizmoMode::Rotate => {
+                let Some(cur_vec) = rotation_plane_vec(ray, drag.center, drag.axis) else {
+                    return false;
+                };
+                let Some(start_vec) = drag.start_vec else {
+                    drag.start_vec = Some(cur_vec);
+                    return false;
+                };
+                let raw_angle = signed_angle_about(drag.axis.direction(), start_vec, cur_vec);
+                let snapped_angle = snap_rotate_angle(raw_angle, fine_45);
+                if (snapped_angle - drag.applied_angle_rad).abs() < 1e-6 {
+                    return false;
+                }
+                drag.applied_angle_rad = snapped_angle;
+                let rot = rotation_around_point(drag.center, drag.axis, snapped_angle);
+                for &(id, start_tf) in &drag.start_transforms {
+                    if let Some(p) = model.get_mut(id) {
+                        p.transform = rot * start_tf;
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    /// Finish the active drag, committing a single undoable [`Command::Batch`] through `stack`.
+    /// Returns `Ok(true)` if any placement actually moved or rotated.
+    pub fn finish_drag(&mut self, model: &mut Model, stack: &mut CommandStack) -> Result<bool, CommandError> {
+        let Some(drag) = self.drag.take() else {
+            return Ok(false);
+        };
+
+        let mut cmds = Vec::new();
+        for &(id, start_tf) in &drag.start_transforms {
+            if let Some(p) = model.get_mut(id) {
+                let end_tf = p.transform;
+                // Restore original transform first so `CommandStack::execute` applies cleanly.
+                p.transform = start_tf;
+                if end_tf != start_tf {
+                    cmds.push(Command::Transform {
+                        id,
+                        from: start_tf,
+                        to: end_tf,
+                    });
+                }
+            }
+        }
+
+        if cmds.is_empty() {
+            return Ok(false);
+        }
+        let cmd = if cmds.len() == 1 {
+            cmds.remove(0)
+        } else {
+            Command::Batch(cmds)
+        };
+        stack.execute(model, cmd)?;
+        Ok(true)
+    }
+
+    /// Cancel an active drag and restore original transforms without touching the undo stack.
+    pub fn cancel_drag(&mut self, model: &mut Model) {
+        if let Some(drag) = self.drag.take() {
+            for &(id, start_tf) in &drag.start_transforms {
+                if let Some(p) = model.get_mut(id) {
+                    p.transform = start_tf;
+                }
+            }
+        }
+    }
+}
+
+/// Quantize a scalar offset along `axis` to the active [`GridMode`] step.
+pub fn snap_move_delta(axis: GizmoAxis, raw_delta: f32, grid_mode: GridMode) -> Vec3 {
+    let (h, v) = grid_mode.steps();
+    let step = match axis {
+        GizmoAxis::X | GizmoAxis::Z => h,
+        GizmoAxis::Y => v,
+    };
+    let snapped = (raw_delta / step).round() * step;
+    axis.direction() * snapped
+}
+
+/// Quantize an angle in radians to 90° (`FRAC_PI_2`) or 45° (`FRAC_PI_4`) increments.
+pub fn snap_rotate_angle(raw_rad: f32, fine_45: bool) -> f32 {
+    let inc = if fine_45 { FRAC_PI_4 } else { FRAC_PI_2 };
+    (raw_rad / inc).round() * inc
+}
+
+/// Build an affine rotation around `center` by `angle_rad` about `axis.direction()` (right-handed).
+///
+/// Sines and cosines within 1e-6 of 0 or ±1 are rounded, so 90° steps give exact matrices and
+/// repeated quarter turns do not accumulate float drift.
+pub fn rotation_around_point(center: Vec3, axis: GizmoAxis, angle_rad: f32) -> Affine3A {
+    fn clean(x: f32) -> f32 {
+        let r = x.round();
+        if (x - r).abs() < 1e-6 { r } else { x }
+    }
+    let (s, c) = angle_rad.sin_cos();
+    let (s, c) = (clean(s), clean(c));
+    let a = Vec3A::from(axis.direction());
+    // Rodrigues' formula applied to each basis vector.
+    let rotate = |e: Vec3A| e * c + a.cross(e) * s + a * (a.dot(e) * (1.0 - c));
+    let rot = Affine3A {
+        matrix3: Mat3A::from_cols(rotate(Vec3A::X), rotate(Vec3A::Y), rotate(Vec3A::Z)),
+        translation: Vec3A::ZERO,
+    };
+    Affine3A::from_translation(center) * rot * Affine3A::from_translation(-center)
+}
+
+/// Pick the gizmo axis under `ray` for `mode`: the nearest axis handle segment in `Move` mode,
+/// the rotate ring hit nearest along the ray in `Rotate` mode.
+pub fn pick_gizmo_axis(mode: GizmoMode, ray: &Ray, center: Vec3, handle_len: f32) -> Option<GizmoAxis> {
+    match mode {
+        GizmoMode::Move => pick_move_handle(ray, center, handle_len),
+        GizmoMode::Rotate => pick_rotate_ring(ray, center, handle_len),
+    }
+}
+
+/// Closest straight axis handle within the pick tolerance of `ray`.
+fn pick_move_handle(ray: &Ray, center: Vec3, handle_len: f32) -> Option<GizmoAxis> {
+    let threshold = pick_tolerance(handle_len);
+    let mut best: Option<(f32, GizmoAxis)> = None;
+    for axis in AXES {
+        let end = center + axis.direction() * handle_len;
+        let (dist, _) = ray_segment_closest(ray, center, end);
+        if dist <= threshold && best.is_none_or(|(b, _)| dist < b) {
+            best = Some((dist, axis));
+        }
+    }
+    best.map(|(_, a)| a)
+}
+
+/// Rotate ring hit by `ray`: the ray meets the ring's plane (through `center`, normal = axis)
+/// within the pick tolerance of the ring radius. Among several rings the hit nearest along the
+/// ray wins. A ring seen nearly edge-on is matched by distance to its drawn polyline instead.
+fn pick_rotate_ring(ray: &Ray, center: Vec3, handle_len: f32) -> Option<GizmoAxis> {
+    let radius = ring_radius(handle_len);
+    let tol = pick_tolerance(handle_len);
+    let mut best: Option<(f32, GizmoAxis)> = None;
+    for axis in AXES {
+        let normal = axis.direction();
+        let hit_t = if ray.direction.dot(normal).abs() >= EDGE_ON_COS {
+            ray_plane_hit(ray, center, normal)
+                .filter(|&(_, hit)| ((hit - center).length() - radius).abs() <= tol)
+                .map(|(t, _)| t)
+        } else {
+            let points = ring_points(axis, center, radius);
+            points
+                .iter()
+                .zip(points.iter().cycle().skip(1))
+                .map(|(&a, &b)| ray_segment_closest(ray, a, b))
+                .filter(|&(dist, _)| dist <= tol)
+                .map(|(_, t)| t)
+                .min_by(f32::total_cmp)
+        };
+        if let Some(t) = hit_t
+            && best.is_none_or(|(b, _)| t < b)
+        {
+            best = Some((t, axis));
+        }
+    }
+    best.map(|(_, a)| a)
+}
+
+/// Two orthonormal vectors spanning the plane of `axis`'s rotate ring.
+fn ring_basis(axis: GizmoAxis) -> (Vec3, Vec3) {
+    match axis {
+        GizmoAxis::X => (Vec3::Y, Vec3::Z),
+        GizmoAxis::Y => (Vec3::X, Vec3::Z),
+        GizmoAxis::Z => (Vec3::X, Vec3::Y),
+    }
+}
+
+/// The `RING_SEGMENTS` vertices of `axis`'s rotate ring, as drawn.
+fn ring_points(axis: GizmoAxis, center: Vec3, radius: f32) -> [Vec3; RING_SEGMENTS] {
+    let (u, v) = ring_basis(axis);
+    std::array::from_fn(|i| {
+        let a = (i as f32 / RING_SEGMENTS as f32) * TAU;
+        center + (u * a.cos() + v * a.sin()) * radius
+    })
+}
+
+/// Generate viewport [`EdgeVertex`] geometry for the Move or Rotate gizmo at `center`.
+pub fn build_gizmo_edges(
+    mode: GizmoMode,
+    center: Vec3,
+    handle_len: f32,
+    active_axis: Option<GizmoAxis>,
+) -> Vec<EdgeVertex> {
+    let mut verts = Vec::new();
+    match mode {
+        GizmoMode::Move => {
+            for axis in AXES {
+                let col = axis.color(active_axis == Some(axis));
+                let dir = axis.direction();
+                let tip = center + dir * handle_len;
+                verts.push(EdgeVertex {
+                    position: center.to_array(),
+                    color: col,
+                });
+                verts.push(EdgeVertex {
+                    position: tip.to_array(),
+                    color: col,
+                });
+                // Small arrowhead barbs
+                let perp = if dir.x.abs() < 0.5 { Vec3::X } else { Vec3::Z };
+                let head = handle_len * 0.18;
+                for sign in [-1.0_f32, 1.0] {
+                    let barb = tip - dir * head + perp * (head * 0.5 * sign);
+                    verts.push(EdgeVertex {
+                        position: tip.to_array(),
+                        color: col,
+                    });
+                    verts.push(EdgeVertex {
+                        position: barb.to_array(),
+                        color: col,
+                    });
+                }
+            }
+        }
+        GizmoMode::Rotate => {
+            let radius = ring_radius(handle_len);
+            for axis in AXES {
+                let col = axis.color(active_axis == Some(axis));
+                let points = ring_points(axis, center, radius);
+                for (&p0, &p1) in points.iter().zip(points.iter().cycle().skip(1)) {
+                    verts.push(EdgeVertex {
+                        position: p0.to_array(),
+                        color: col,
+                    });
+                    verts.push(EdgeVertex {
+                        position: p1.to_array(),
+                        color: col,
+                    });
+                }
+            }
+        }
+    }
+    verts
+}
+
+/// Parameter `s` of the closest point on the line `origin + s * axis_dir` to `ray`.
+fn ray_axis_param(ray: &Ray, line_origin: Vec3, axis_dir: Vec3) -> f32 {
+    let w0 = line_origin - ray.origin;
+    let a = axis_dir.dot(axis_dir);
+    let b = axis_dir.dot(ray.direction);
+    let c = ray.direction.dot(ray.direction);
+    let d = axis_dir.dot(w0);
+    let e = ray.direction.dot(w0);
+    let denom = a * c - b * b;
+    if denom.abs() < 1e-6 {
+        return 0.0;
+    }
+    (b * e - c * d) / denom
+}
+
+/// Shortest distance between `ray` (`t >= 0`) and segment `[seg_a, seg_b]`, with the ray
+/// parameter `t` of the closest ray point.
+fn ray_segment_closest(ray: &Ray, seg_a: Vec3, seg_b: Vec3) -> (f32, f32) {
+    let seg = seg_b - seg_a;
+    let seg_len_sq = seg.length_squared();
+    if seg_len_sq < 1e-6 {
+        let t = (seg_a - ray.origin).dot(ray.direction).max(0.0);
+        return (ray.point_at(t).distance(seg_a), t);
+    }
+    let axis_dir = seg / seg_len_sq.sqrt();
+    let s = ray_axis_param(ray, seg_a, axis_dir).clamp(0.0, seg_len_sq.sqrt());
+    let pt_on_seg = seg_a + axis_dir * s;
+    let t = (pt_on_seg - ray.origin).dot(ray.direction).max(0.0);
+    (ray.point_at(t).distance(pt_on_seg), t)
+}
+
+/// Ray parameter and point where `ray` (`t >= 0`) meets the plane through `point` with
+/// `normal`; `None` if the ray is parallel to the plane or points away from it.
+fn ray_plane_hit(ray: &Ray, point: Vec3, normal: Vec3) -> Option<(f32, Vec3)> {
+    let denom = ray.direction.dot(normal);
+    if denom.abs() < 1e-4 {
+        return None;
+    }
+    let t = (point - ray.origin).dot(normal) / denom;
+    (t >= 0.0).then(|| (t, ray.point_at(t)))
+}
+
+/// `hit - center` where `ray` meets the rotation plane of `axis` through `center`; `None` when
+/// the ray misses the plane or hits (almost) exactly at the pivot, where no angle is defined.
+fn rotation_plane_vec(ray: &Ray, center: Vec3, axis: GizmoAxis) -> Option<Vec3> {
+    let (_, hit) = ray_plane_hit(ray, center, axis.direction())?;
+    let v = hit - center;
+    (v.length_squared() > 1e-6).then_some(v)
+}
+
+/// Signed angle (radians, right-handed about `axis`) that turns `from` onto `to`.
+fn signed_angle_about(axis: Vec3, from: Vec3, to: Vec3) -> f32 {
+    axis.dot(from.cross(to)).atan2(from.dot(to))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quickbrick_core::{ColorId, PartId};
+
+    #[test]
+    fn move_gizmo_snaps_by_grid_steps_and_undoes_as_one_batch() {
+        let mut model = Model::new();
+        let mut stack = CommandStack::new();
+        let id1 = model.insert(PartId::from("3001.dat"), ColorId(4), Affine3A::IDENTITY);
+        let id2 = model.insert(
+            PartId::from("3001.dat"),
+            ColorId(14),
+            Affine3A::from_translation(Vec3::new(0.0, -24.0, 0.0)),
+        );
+        let mut sel = SelectionState::default();
+        sel.select_single(id1, false);
+        sel.select_single(id2, true);
+
+        let mut gizmo = GizmoState {
+            mode: GizmoMode::Move,
+            ..GizmoState::default()
+        };
+
+        // Drag ~37 LDU along +X in MediumPlate (20 LDU horizontal step) -> snaps to +40 LDU!
+        let r_start = Ray::new(Vec3::new(0.0, -12.0, 200.0), Vec3::NEG_Z);
+        let r_end = Ray::new(Vec3::new(37.0, -12.0, 200.0), Vec3::NEG_Z);
+        assert!(gizmo.begin_drag(&model, &sel, GizmoAxis::X, &r_start));
+        assert!(gizmo.update_drag(&mut model, &r_end, GridMode::MediumPlate, false));
+        assert!(gizmo.finish_drag(&mut model, &mut stack).unwrap());
+
+        assert_eq!(
+            Vec3::from(model.get(id1).unwrap().transform.translation),
+            Vec3::new(40.0, 0.0, 0.0)
+        );
+        assert_eq!(
+            Vec3::from(model.get(id2).unwrap().transform.translation),
+            Vec3::new(40.0, -24.0, 0.0)
+        );
+
+        // Single undo restores both bricks!
+        assert!(stack.undo(&mut model).unwrap());
+        assert_eq!(Vec3::from(model.get(id1).unwrap().transform.translation), Vec3::ZERO);
+        assert_eq!(
+            Vec3::from(model.get(id2).unwrap().transform.translation),
+            Vec3::new(0.0, -24.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn rotate_gizmo_snaps_to_90_and_45_degrees_and_move_picks_handles() {
+        assert!((snap_rotate_angle(1.3, false) - FRAC_PI_2).abs() < 1e-5);
+        assert!((snap_rotate_angle(0.7, true) - FRAC_PI_4).abs() < 1e-5);
+
+        let ray_x = Ray::new(Vec3::new(30.0, 0.0, 200.0), Vec3::NEG_Z);
+        assert_eq!(
+            pick_gizmo_axis(GizmoMode::Move, &ray_x, Vec3::ZERO, 60.0),
+            Some(GizmoAxis::X)
+        );
+
+        let ray_y = Ray::new(Vec3::new(0.0, -30.0, 200.0), Vec3::NEG_Z);
+        assert_eq!(
+            pick_gizmo_axis(GizmoMode::Move, &ray_y, Vec3::ZERO, 60.0),
+            Some(GizmoAxis::Y)
+        );
+    }
+
+    #[test]
+    fn rotate_mode_picks_the_ring_not_the_straight_handle() {
+        let handle_len = 60.0;
+        let radius = ring_radius(handle_len);
+        // A point on the X ring (YZ plane) near its top (-Y), within the pick tolerance of the
+        // straight Y handle, seen from an oblique camera.
+        let a = 8.0_f32.to_radians();
+        let on_x_ring = Vec3::new(0.0, -radius * a.cos(), radius * a.sin());
+        let dir = Vec3::new(-1.0, 0.3, -0.1).normalize();
+        let ray = Ray::new(on_x_ring - dir * 400.0, dir);
+
+        assert_eq!(
+            pick_gizmo_axis(GizmoMode::Rotate, &ray, Vec3::ZERO, handle_len),
+            Some(GizmoAxis::X)
+        );
+        // The same ray picks the straight Y handle in Move mode (the old Rotate behaviour).
+        assert_eq!(
+            pick_gizmo_axis(GizmoMode::Move, &ray, Vec3::ZERO, handle_len),
+            Some(GizmoAxis::Y)
+        );
+
+        // Looking straight down, the Y ring is picked on its rim (away from where the X and Z
+        // rings cross it) but not inside it. (Straight down the centre would hit the X and Z
+        // rings at their tops, which lie on that ray.)
+        let down = |x: f32, z: f32| Ray::new(Vec3::new(x, -500.0, z), Vec3::Y);
+        let rim = radius * std::f32::consts::FRAC_1_SQRT_2;
+        assert_eq!(
+            pick_gizmo_axis(GizmoMode::Rotate, &down(rim, rim), Vec3::ZERO, handle_len),
+            Some(GizmoAxis::Y)
+        );
+        assert_eq!(
+            pick_gizmo_axis(
+                GizmoMode::Rotate,
+                &down(radius * 0.4, radius * 0.4),
+                Vec3::ZERO,
+                handle_len
+            ),
+            None
+        );
+    }
+
+    /// Ray looking straight down (+Y in LDraw, camera above) through `(x, z)`.
+    fn down_ray(x: f32, z: f32) -> Ray {
+        Ray::new(Vec3::new(x, -500.0, z), Vec3::Y)
+    }
+
+    fn assert_vec_eq(a: Vec3, b: Vec3) {
+        assert!((a - b).length() < 1e-4, "{a} != {b}");
+    }
+
+    #[test]
+    fn rotate_drag_uses_the_angle_swept_on_the_rotation_plane() {
+        let mut model = Model::new();
+        let id1 = model.insert(
+            PartId::from("3001.dat"),
+            ColorId(4),
+            Affine3A::from_translation(Vec3::new(20.0, 0.0, 0.0)),
+        );
+        let id2 = model.insert(
+            PartId::from("3001.dat"),
+            ColorId(4),
+            Affine3A::from_translation(Vec3::new(-20.0, 0.0, 0.0)),
+        );
+        let start = [model.get(id1).unwrap().transform, model.get(id2).unwrap().transform];
+        let mut sel = SelectionState::default();
+        sel.select_single(id1, false);
+        sel.select_single(id2, true);
+        let mut gizmo = GizmoState {
+            mode: GizmoMode::Rotate,
+            ..GizmoState::default()
+        };
+
+        // Looking straight down the axis: the old axis projection gave zero here.
+        assert!(gizmo.begin_drag(&model, &sel, GizmoAxis::Y, &down_ray(50.0, 0.0)));
+        // Shift held at 45 degrees: one 45 degree step.
+        assert!(gizmo.update_drag(&mut model, &down_ray(35.0, 35.0), GridMode::MediumPlate, true));
+        let applied = gizmo.drag.as_ref().unwrap().applied_angle_rad;
+        assert!((applied - FRAC_PI_4).abs() < 1e-5);
+
+        // A quarter circle from +X to +Z: 90 degrees about the Y gizmo axis.
+        assert!(gizmo.update_drag(&mut model, &down_ray(0.0, 50.0), GridMode::MediumPlate, false));
+        let applied = gizmo.drag.as_ref().unwrap().applied_angle_rad;
+        assert!((applied - FRAC_PI_2).abs() < 1e-5);
+
+        // Both parts orbit the selection centroid (the origin) and turn with the mouse.
+        let t1 = model.get(id1).unwrap().transform;
+        let t2 = model.get(id2).unwrap().transform;
+        assert_vec_eq(Vec3::from(t1.translation), Vec3::new(0.0, 0.0, 20.0));
+        assert_vec_eq(Vec3::from(t2.translation), Vec3::new(0.0, 0.0, -20.0));
+        assert_vec_eq(t1.transform_vector3(Vec3::X), Vec3::Z);
+        assert_eq!(t1.transform_vector3(Vec3::X), Vec3::Z, "90 degree steps are exact");
+
+        // A ray parallel to the rotation plane keeps the last angle.
+        let parallel = Ray::new(Vec3::new(0.0, -100.0, 300.0), Vec3::NEG_Z);
+        assert!(!gizmo.update_drag(&mut model, &parallel, GridMode::MediumPlate, false));
+        assert!((gizmo.drag.as_ref().unwrap().applied_angle_rad - FRAC_PI_2).abs() < 1e-5);
+        assert_eq!(model.get(id1).unwrap().transform, t1);
+
+        // Cancel restores the start transforms.
+        gizmo.cancel_drag(&mut model);
+        assert!(gizmo.drag.is_none());
+        assert_eq!(model.get(id1).unwrap().transform, start[0]);
+        assert_eq!(model.get(id2).unwrap().transform, start[1]);
+    }
+}

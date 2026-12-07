@@ -3,7 +3,9 @@
 //! Renders LDraw models through an `egui_wgpu` paint callback (#16) with ground grid/baseplate
 //! toggle (#17) and live file-watch reload for MCP edits (#36, D9).
 
+mod clipboard;
 mod color_picker;
+mod gizmo;
 mod palette;
 mod placement;
 mod selection;
@@ -11,9 +13,14 @@ mod thumbnails;
 mod viewport;
 mod watcher;
 
+use clipboard::{
+    Clipboard, ClipboardAction, OS_CLIPBOARD_MARKER, clipboard_action, clone_selection, delete_selection,
+    nudge_selection, select_all,
+};
 use color_picker::{ActiveTool, ColorPickerState};
 use eframe::egui;
 use eframe::egui_wgpu;
+use gizmo::{GizmoAxis, GizmoMode, GizmoState, build_gizmo_edges, pick_gizmo_axis};
 use palette::PaletteState;
 use placement::{GhostPlacement, PlacementCommitError};
 use quickbrick_connect::{
@@ -22,7 +29,8 @@ use quickbrick_connect::{
 };
 use quickbrick_core::{Affine3A, ColorId, ColorTable, CommandStack, Model, PartId, Vec3};
 use quickbrick_ldraw::{
-    FlattenedMesh, PartIndex, PartResolver, flatten_part, line_color_for_placement, locate_library, open_model_bytes,
+    FlattenedMesh, PartIndex, PartResolver, StudDetail, flatten_part_with_lod, line_color_for_placement,
+    locate_library, open_model_bytes, save_model_mpd,
 };
 use quickbrick_render::{
     Camera, CameraPreset, ConditionalLineVertex, EdgeVertex, GroundConfig, GroundMode, MeshVertex, RenderInstance,
@@ -34,7 +42,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use thumbnails::ThumbnailManager;
-use viewport::{SceneData, ViewportCallback, ViewportResources};
+use viewport::{LineSet, PartLines, STUD_LOD_TIERS, SceneData, StudLodMode, ViewportCallback, ViewportResources};
 use watcher::FileWatcher;
 
 /// Whether loading a model reframes the camera.
@@ -46,26 +54,39 @@ enum CameraFit {
     KeepView,
 }
 
-/// Flattened part meshes by lower-case part name, kept across scene rebuilds so each part is
-/// flattened once per session rather than once per placement on every load or reload.
+/// Flattened part meshes by `(lower-case part name, StudDetail)`, kept across scene rebuilds so
+/// each part/LOD tier is flattened once per session rather than once per placement on every load.
 #[derive(Default)]
 struct PartMeshCache {
     /// `None` records a part that could not be flattened, so it is not retried.
-    meshes: HashMap<String, Option<Arc<FlattenedMesh>>>,
+    meshes: HashMap<(String, StudDetail), Option<Arc<FlattenedMesh>>>,
     /// Number of times a part was actually flattened.
     flatten_count: usize,
 }
 
 impl PartMeshCache {
-    /// The flattened mesh for `key`, flattening it through `resolver` on first use.
+    /// The full-detail flattened mesh for `key`, flattening it through `resolver` on first use.
     fn get<R: PartResolver>(&mut self, key: &str, resolver: Option<&R>) -> Option<Arc<FlattenedMesh>> {
-        if let Some(mesh) = self.meshes.get(key) {
+        self.get_lod(key, StudDetail::Full, resolver)
+    }
+
+    /// The flattened mesh for `key` at `detail`, flattening it through `resolver` on first use.
+    fn get_lod<R: PartResolver>(
+        &mut self,
+        key: &str,
+        detail: StudDetail,
+        resolver: Option<&R>,
+    ) -> Option<Arc<FlattenedMesh>> {
+        let cache_key = (key.to_owned(), detail);
+        if let Some(mesh) = self.meshes.get(&cache_key) {
             return mesh.clone();
         }
         let resolver = resolver?;
         self.flatten_count += 1;
-        let mesh = flatten_part(key, ColorId::MAIN, resolver).ok().map(Arc::new);
-        self.meshes.insert(key.to_owned(), mesh.clone());
+        let mesh = flatten_part_with_lod(key, ColorId::MAIN, resolver, detail)
+            .ok()
+            .map(Arc::new);
+        self.meshes.insert(cache_key, mesh.clone());
         mesh
     }
 }
@@ -84,7 +105,12 @@ struct QuickBrickApp {
     model: Model,
     command_stack: CommandStack,
     selection: SelectionState,
+    clipboard: Clipboard,
+    gizmo: GizmoState,
     window_select_start: Option<egui::Pos2>,
+    /// Set when `Esc` cancelled a gizmo drag while the primary button was still held: the rest
+    /// of that press is ignored instead of turning into a camera orbit.
+    suppress_primary_drag: bool,
     ghost: Option<GhostPlacement>,
     grid_mode: GridMode,
     color_picker: ColorPickerState,
@@ -95,6 +121,7 @@ struct QuickBrickApp {
     colors: ColorTable,
     camera: Camera,
     ground: GroundConfig,
+    stud_lod: StudLodMode,
     scene: Arc<SceneData>,
     scene_version: u64,
     /// Version of `scene.mesh_vertices`; bumped only when the set of distinct parts changes.
@@ -110,6 +137,9 @@ struct QuickBrickApp {
     /// Cached world connectors and collision world; `None` after a model change.
     placement_world: Option<Arc<PlacementWorld>>,
     watcher: Option<FileWatcher>,
+    /// File the current model was loaded from; `Ctrl+S` saves only here (never to whatever is
+    /// typed in the Open path box).
+    loaded_path: Option<PathBuf>,
     open_path_input: String,
     status_message: String,
 }
@@ -145,7 +175,10 @@ impl QuickBrickApp {
             model: Model::new(),
             command_stack: CommandStack::new(),
             selection: SelectionState::default(),
+            clipboard: Clipboard::default(),
+            gizmo: GizmoState::default(),
             window_select_start: None,
+            suppress_primary_drag: false,
             ghost: None,
             grid_mode: GridMode::MediumPlate,
             color_picker: ColorPickerState::default(),
@@ -156,6 +189,7 @@ impl QuickBrickApp {
             colors,
             camera: Camera::default(),
             ground: GroundConfig::default(),
+            stud_lod: StudLodMode::Auto,
             scene: Arc::new(SceneData::default()),
             scene_version: 0,
             mesh_version: 0,
@@ -165,6 +199,7 @@ impl QuickBrickApp {
             part_geometry: HashMap::new(),
             placement_world: None,
             watcher: None,
+            loaded_path: None,
             open_path_input: String::new(),
             status_message: "Ready (pick a part from the palette or open an .mpd/.ldr file)".to_owned(),
         }
@@ -188,10 +223,14 @@ impl QuickBrickApp {
             Ok(model) => {
                 self.model = model;
                 // Placement IDs restart at 1 in a loaded model, so old undo entries, the
-                // selection and any in-progress ghost would refer to unrelated parts.
+                // selection, any in-progress ghost and any gizmo drag (whose start transforms
+                // name placement IDs) would refer to unrelated parts.
                 self.command_stack.clear();
                 self.selection.clear();
                 self.ghost = None;
+                self.gizmo.drag = None;
+                self.gizmo.hovered_axis = None;
+                self.loaded_path = Some(path.to_path_buf());
                 self.mark_model_changed();
                 let bounds = self.rebuild_scene();
                 self.ground.follow_model_bounds(bounds);
@@ -214,8 +253,9 @@ impl QuickBrickApp {
     fn rebuild_scene(&mut self) -> Option<(Vec3, Vec3)> {
         self.scene_version = self.scene_version.wrapping_add(1);
 
-        // Distinct part keys in mesh-id order; the ghost's part (if any) is appended so moving
-        // the ghost never needs a new mesh.
+        // Distinct part keys in mesh-id order; each part occupies `STUD_LOD_TIERS` consecutive
+        // mesh slots (`Full`, `Simplified`, `Omitted`). The ghost's part (if any) is appended so
+        // moving the ghost never needs a new mesh.
         let mut part_to_mesh: HashMap<String, usize> = HashMap::new();
         let mut mesh_keys: Vec<String> = Vec::new();
         let ghost_key = self.ghost.as_ref().map(|g| g.part_id.to_ascii_lowercase());
@@ -227,7 +267,7 @@ impl QuickBrickApp {
             .chain(ghost_key)
         {
             if !part_to_mesh.contains_key(&key) {
-                part_to_mesh.insert(key.clone(), mesh_keys.len());
+                part_to_mesh.insert(key.clone(), mesh_keys.len() * STUD_LOD_TIERS);
                 mesh_keys.push(key);
             }
         }
@@ -236,35 +276,43 @@ impl QuickBrickApp {
             Arc::clone(&self.scene.mesh_vertices)
         } else {
             self.mesh_version = self.mesh_version.wrapping_add(1);
-            let verts: Vec<Vec<MeshVertex>> = mesh_keys
-                .iter()
-                .map(|key| match self.part_meshes.get(key, self.library.as_ref()) {
-                    Some(mesh) => mesh
-                        .triangles
-                        .iter()
-                        .flat_map(|t| {
-                            let n = t.normal.to_array();
-                            t.vertices.map(|v| MeshVertex {
-                                position: v.to_array(),
-                                normal: n,
+            let mut verts: Vec<Vec<MeshVertex>> = Vec::with_capacity(mesh_keys.len() * STUD_LOD_TIERS);
+            for key in &mesh_keys {
+                for detail in [StudDetail::Full, StudDetail::Simplified, StudDetail::Omitted] {
+                    let tier_verts = match self.part_meshes.get_lod(key, detail, self.library.as_ref()) {
+                        Some(mesh) => mesh
+                            .triangles
+                            .iter()
+                            .flat_map(|t| {
+                                let n = t.normal.to_array();
+                                t.vertices.map(|v| MeshVertex {
+                                    position: v.to_array(),
+                                    normal: n,
+                                })
                             })
-                        })
-                        .collect(),
-                    None => Vec::new(),
-                })
-                .collect();
+                            .collect(),
+                        None => Vec::new(),
+                    };
+                    verts.push(tier_verts);
+                }
+            }
             self.scene_mesh_keys = mesh_keys;
             Arc::new(verts)
         };
 
         let mut instances: Vec<RenderInstance> = Vec::with_capacity(self.model.len() + 1);
         let mut edges: Vec<EdgeVertex> = Vec::new();
-        let mut conds: Vec<ConditionalLineVertex> = Vec::new();
+        let mut part_lines = PartLines::default();
         let mut model_bounds: Option<(Vec3, Vec3)> = None;
 
         for placement in self.model.placements() {
             let key = placement.part.as_str().to_ascii_lowercase();
             let flattened = self.part_meshes.get(&key, self.library.as_ref());
+            // Lines without male-stud outlines, drawn when the instance's stud LOD tier is not
+            // `Full` (shared by `Simplified` and `Omitted`; see `PartLines`).
+            let reduced = self
+                .part_meshes
+                .get_lod(&key, StudDetail::Omitted, self.library.as_ref());
             let mesh_id = part_to_mesh.get(&key).copied().unwrap_or(0);
 
             let rgba = resolve_rgba(&self.colors, placement.color);
@@ -275,30 +323,22 @@ impl QuickBrickApp {
                 transform: placement.transform,
             });
 
+            push_part_lines(
+                &mut part_lines.full,
+                flattened.as_deref(),
+                placement.transform,
+                placement.color,
+                &self.colors,
+            );
+            push_part_lines(
+                &mut part_lines.reduced,
+                reduced.as_deref(),
+                placement.transform,
+                placement.color,
+                &self.colors,
+            );
+
             if let Some(mesh) = flattened.as_deref() {
-                for e in &mesh.edges {
-                    let color = line_rgba(&self.colors, e.color, e.main_color, placement.color);
-                    let v1 = placement.transform.transform_point3(e.v1);
-                    let v2 = placement.transform.transform_point3(e.v2);
-                    edges.push(EdgeVertex {
-                        position: v1.to_array(),
-                        color,
-                    });
-                    edges.push(EdgeVertex {
-                        position: v2.to_array(),
-                        color,
-                    });
-                }
-                for c in &mesh.optional_lines {
-                    let pair = ConditionalLineVertex::pair(
-                        placement.transform.transform_point3(c.v1),
-                        placement.transform.transform_point3(c.v2),
-                        placement.transform.transform_point3(c.c1),
-                        placement.transform.transform_point3(c.c2),
-                        line_rgba(&self.colors, c.color, c.main_color, placement.color),
-                    );
-                    conds.extend_from_slice(&pair);
-                }
                 if let Some((bmin, bmax)) = mesh.bounds {
                     let wmin = placement.transform.transform_point3(bmin);
                     let wmax = placement.transform.transform_point3(bmax);
@@ -336,6 +376,15 @@ impl QuickBrickApp {
             edges.extend(build_obb_highlight_edges(&obb, highlight_color));
         }
 
+        // Move / Rotate gizmo overlay when parts are selected and not placing a ghost (#27).
+        if self.ghost.is_none()
+            && let Some(center) = GizmoState::selection_center(&self.model, &self.selection)
+        {
+            let handle_len = self.gizmo_handle_len();
+            let active = self.gizmo.drag.as_ref().map(|d| d.axis).or(self.gizmo.hovered_axis);
+            edges.extend(build_gizmo_edges(self.gizmo.mode, center, handle_len, active));
+        }
+
         let center_xz = match model_bounds {
             Some((min, max)) => ((min.x + max.x) * 0.5, (min.z + max.z) * 0.5),
             None => (0.0, 0.0),
@@ -349,7 +398,7 @@ impl QuickBrickApp {
             mesh_vertices,
             instances,
             edges,
-            conds: Arc::new(conds),
+            part_lines: Arc::new(part_lines),
             model_center_xz: center_xz,
         };
         self.push_ghost_overlay(&mut scene);
@@ -377,7 +426,7 @@ impl QuickBrickApp {
             mesh_vertices: Arc::clone(&self.scene.mesh_vertices),
             instances: self.scene.instances[..n_instances.min(self.scene.instances.len())].to_vec(),
             edges: self.scene.edges[..n_edges.min(self.scene.edges.len())].to_vec(),
-            conds: Arc::clone(&self.scene.conds),
+            part_lines: Arc::clone(&self.scene.part_lines),
             model_center_xz: self.scene.model_center_xz,
         };
         self.push_ghost_overlay(&mut scene);
@@ -552,6 +601,31 @@ impl QuickBrickApp {
         (ray, hit)
     }
 
+    /// Gizmo handle length (LDU) for the current camera distance.
+    fn gizmo_handle_len(&self) -> f32 {
+        (self.camera.distance * 0.18).clamp(30.0, 160.0)
+    }
+
+    /// Camera ray through screen point `pos` of the viewport `rect`.
+    fn viewport_ray(&self, pos: egui::Pos2, rect: egui::Rect) -> Option<Ray> {
+        if rect.width() <= 0.0 || rect.height() <= 0.0 {
+            return None;
+        }
+        let ndc_x = ((pos.x - rect.left()) / rect.width()) * 2.0 - 1.0;
+        let ndc_y = 1.0 - ((pos.y - rect.top()) / rect.height()) * 2.0;
+        let (origin, dir) = self.camera.screen_ray(ndc_x, ndc_y, rect.width() / rect.height());
+        Some(Ray::new(origin, dir))
+    }
+
+    /// Gizmo axis under `ray`, if the gizmo is shown (parts selected, no ghost being placed).
+    fn gizmo_axis_under(&self, ray: &Ray) -> Option<GizmoAxis> {
+        if self.ghost.is_some() {
+            return None;
+        }
+        let center = GizmoState::selection_center(&self.model, &self.selection)?;
+        pick_gizmo_axis(self.gizmo.mode, ray, center, self.gizmo_handle_len())
+    }
+
     fn undo(&mut self) {
         if let Ok(true) = self.command_stack.undo(&mut self.model) {
             self.selection.retain_existing(&self.model);
@@ -569,6 +643,127 @@ impl QuickBrickApp {
             self.status_message = "Redid edit".to_owned();
         }
     }
+
+    /// Copy the selection into the in-app clipboard and put [`OS_CLIPBOARD_MARKER`] on the OS
+    /// clipboard so a later `Ctrl+V` arrives as an `Event::Paste`.
+    fn action_copy(&mut self, ctx: &egui::Context) {
+        let n = self.clipboard.copy(&self.model, &self.selection);
+        if n > 0 {
+            ctx.copy_text(OS_CLIPBOARD_MARKER.to_owned());
+            self.status_message = format!("Copied {n} placement(s)");
+        }
+    }
+
+    fn action_cut(&mut self, ctx: &egui::Context) {
+        if let Ok(n) = self
+            .clipboard
+            .cut(&mut self.model, &mut self.command_stack, &mut self.selection)
+            && n > 0
+        {
+            ctx.copy_text(OS_CLIPBOARD_MARKER.to_owned());
+            self.mark_model_changed();
+            self.rebuild_scene();
+            self.status_message = format!("Cut {n} placement(s)");
+        }
+    }
+
+    fn action_paste(&mut self) {
+        let (h, _) = self.grid_mode.steps();
+        if let Ok(ids) = self.clipboard.paste(
+            &mut self.model,
+            &mut self.command_stack,
+            &mut self.selection,
+            Vec3::new(h, 0.0, 0.0),
+        ) && !ids.is_empty()
+        {
+            self.mark_model_changed();
+            self.rebuild_scene();
+            self.status_message = format!("Pasted {} placement(s)", ids.len());
+        }
+    }
+
+    fn action_clone(&mut self) {
+        let (h, _) = self.grid_mode.steps();
+        if let Ok(ids) = clone_selection(
+            &mut self.model,
+            &mut self.command_stack,
+            &mut self.selection,
+            Vec3::new(h, 0.0, 0.0),
+        ) && !ids.is_empty()
+        {
+            self.mark_model_changed();
+            self.rebuild_scene();
+            self.status_message = format!("Cloned {} placement(s)", ids.len());
+        }
+    }
+
+    fn action_delete(&mut self) {
+        if let Ok(n) = delete_selection(&mut self.model, &mut self.command_stack, &mut self.selection)
+            && n > 0
+        {
+            self.mark_model_changed();
+            self.rebuild_scene();
+            self.status_message = format!("Deleted {n} placement(s)");
+        }
+    }
+
+    /// Save the model to the file it was loaded from. Does nothing (beyond a status message) when
+    /// no file is loaded.
+    fn action_save(&mut self) {
+        let Some(path) = self.loaded_path.clone() else {
+            self.status_message = "Nothing to save to: open a file first (File -> Open)".to_owned();
+            return;
+        };
+        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("model.mpd");
+        let text = save_model_mpd(&self.model, name);
+        match fs::write(&path, &text) {
+            Ok(()) => {
+                // Our own write must not look like an external edit to the live-reload watcher.
+                if let Some(watcher) = &mut self.watcher
+                    && watcher.path() == path
+                {
+                    watcher.acknowledge_write(text.as_bytes());
+                }
+                self.status_message = format!("Saved {} ({} placement(s))", path.display(), self.model.len());
+            }
+            Err(err) => {
+                self.status_message = format!("Failed to save {}: {err}", path.display());
+            }
+        }
+    }
+}
+
+/// Append the world-space edges and conditional lines of `mesh` placed at `transform` in
+/// `color` to `set` as one instance run (an empty run when the part has no mesh).
+fn push_part_lines(
+    set: &mut LineSet,
+    mesh: Option<&FlattenedMesh>,
+    transform: Affine3A,
+    color: ColorId,
+    colors: &ColorTable,
+) {
+    if let Some(mesh) = mesh {
+        for e in &mesh.edges {
+            let rgba = line_rgba(colors, e.color, e.main_color, color);
+            for v in [e.v1, e.v2] {
+                set.edges.push(EdgeVertex {
+                    position: transform.transform_point3(v).to_array(),
+                    color: rgba,
+                });
+            }
+        }
+        for c in &mesh.optional_lines {
+            let pair = ConditionalLineVertex::pair(
+                transform.transform_point3(c.v1),
+                transform.transform_point3(c.v2),
+                transform.transform_point3(c.c1),
+                transform.transform_point3(c.c2),
+                line_rgba(colors, c.color, c.main_color, color),
+            );
+            set.conds.extend_from_slice(&pair);
+        }
+    }
+    set.end_instance();
 }
 
 /// Surface colour of a part placed in `color`.
@@ -656,6 +851,31 @@ impl eframe::App for QuickBrickApp {
                     {
                         self.redo();
                     }
+                    ui.separator();
+                    let has_sel = self.selection.len() > 0;
+                    if ui.add_enabled(has_sel, egui::Button::new("Cut (Ctrl+X)")).clicked() {
+                        self.action_cut(ui.ctx());
+                    }
+                    if ui.add_enabled(has_sel, egui::Button::new("Copy (Ctrl+C)")).clicked() {
+                        self.action_copy(ui.ctx());
+                    }
+                    if ui
+                        .add_enabled(!self.clipboard.is_empty(), egui::Button::new("Paste (Ctrl+V)"))
+                        .clicked()
+                    {
+                        self.action_paste();
+                    }
+                    if ui.add_enabled(has_sel, egui::Button::new("Clone (Ctrl+D)")).clicked() {
+                        self.action_clone();
+                    }
+                    if ui.add_enabled(has_sel, egui::Button::new("Delete (Del)")).clicked() {
+                        self.action_delete();
+                    }
+                    ui.separator();
+                    if ui.button("Select All (Ctrl+A)").clicked() {
+                        select_all(&self.model, &mut self.selection);
+                        self.rebuild_scene();
+                    }
                 });
                 ui.menu_button("View", |ui| {
                     for (label, preset) in [
@@ -680,6 +900,12 @@ impl eframe::App for QuickBrickApp {
                     ui.radio_value(&mut self.ground.mode, GroundMode::Grid, "Stud Grid");
                     ui.radio_value(&mut self.ground.mode, GroundMode::Baseplate, "Baseplate");
                     ui.radio_value(&mut self.ground.mode, GroundMode::Hidden, "Hidden");
+                    ui.separator();
+                    ui.label("Stud LOD:");
+                    ui.radio_value(&mut self.stud_lod, StudLodMode::Auto, "Auto");
+                    ui.radio_value(&mut self.stud_lod, StudLodMode::ForceFull, "Full");
+                    ui.radio_value(&mut self.stud_lod, StudLodMode::ForceSimplified, "Simplified");
+                    ui.radio_value(&mut self.stud_lod, StudLodMode::ForceOmitted, "Omitted");
                 });
                 ui.separator();
                 ui.label(&self.status_message);
@@ -709,6 +935,18 @@ impl eframe::App for QuickBrickApp {
                 self.selection.len(),
                 self.model.len()
             ));
+            ui.horizontal(|ui| {
+                ui.label("Gizmo:");
+                if ui
+                    .selectable_value(&mut self.gizmo.mode, GizmoMode::Move, "Move (G)")
+                    .changed()
+                    || ui
+                        .selectable_value(&mut self.gizmo.mode, GizmoMode::Rotate, "Rotate (R)")
+                        .changed()
+                {
+                    self.rebuild_scene();
+                }
+            });
             ui.separator();
             ui.heading("Grid & Camera");
             ui.horizontal_wrapped(|ui| {
@@ -722,30 +960,116 @@ impl eframe::App for QuickBrickApp {
             ui.label("Right-drag: pan | Scroll: zoom");
         });
 
-        // Keyboard shortcuts: Undo/Redo and ghost placement Rotate/Cancel.
+        // Keyboard shortcuts (guarded so text inputs keep typing/editing keys).
         let typing = ui.ctx().egui_wants_keyboard_input();
-        if typing {
-            // Let text fields handle Ctrl+Z / Ctrl+Y themselves.
-        } else if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Z)) {
-            if ui.input(|i| i.modifiers.shift) {
-                self.redo();
-            } else {
-                self.undo();
-            }
-        } else if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Y)) {
-            self.redo();
-        }
-        if self.ghost.is_some() && !typing {
-            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                self.ghost = None;
-                self.status_message = "Cancelled placement".to_owned();
-                self.refresh_ghost();
-            } else if ui.input(|i| i.key_pressed(egui::Key::R)) {
-                let step = if ui.input(|i| i.modifiers.shift) { 1 } else { 2 };
-                if let Some(g) = &mut self.ghost {
-                    g.rotate_steps(step);
+        if !typing {
+            let cmd_held = ui.input(|i| i.modifiers.command);
+            let shift_held_kb = ui.input(|i| i.modifiers.shift);
+            // Model-mutating shortcuts are ignored mid-drag so they cannot interleave with the
+            // gizmo's preview transforms (which are only committed on release).
+            let dragging = self.gizmo.drag.is_some();
+
+            // Ctrl/Cmd+C/X/V arrive as clipboard events, never as key presses (egui-winit).
+            let clip_actions: Vec<ClipboardAction> =
+                ui.input(|i| i.events.iter().filter_map(clipboard_action).collect());
+            for action in clip_actions {
+                match action {
+                    ClipboardAction::Copy => self.action_copy(ui.ctx()),
+                    ClipboardAction::Cut if !dragging => self.action_cut(ui.ctx()),
+                    ClipboardAction::Paste if !dragging => self.action_paste(),
+                    ClipboardAction::Cut | ClipboardAction::Paste => {}
                 }
-                self.refresh_ghost();
+            }
+
+            if dragging && cmd_held && ui.input(|i| i.key_pressed(egui::Key::Z) || i.key_pressed(egui::Key::Y)) {
+                // Undo/redo mid-drag would fight the preview transforms.
+            } else if cmd_held && ui.input(|i| i.key_pressed(egui::Key::Z)) {
+                if shift_held_kb {
+                    self.redo();
+                } else {
+                    self.undo();
+                }
+            } else if cmd_held && ui.input(|i| i.key_pressed(egui::Key::Y)) {
+                self.redo();
+            } else if !dragging && cmd_held && ui.input(|i| i.key_pressed(egui::Key::D)) {
+                self.action_clone();
+            } else if cmd_held && ui.input(|i| i.key_pressed(egui::Key::A)) {
+                select_all(&self.model, &mut self.selection);
+                self.rebuild_scene();
+            } else if !dragging && cmd_held && ui.input(|i| i.key_pressed(egui::Key::S)) {
+                self.action_save();
+            } else if cmd_held && ui.input(|i| i.key_pressed(egui::Key::G)) {
+                self.grid_mode = match self.grid_mode {
+                    GridMode::Coarse => GridMode::Medium,
+                    GridMode::Medium => GridMode::MediumPlate,
+                    GridMode::MediumPlate => GridMode::Fine,
+                    GridMode::Fine => GridMode::Coarse,
+                };
+            } else if cmd_held && ui.input(|i| i.key_pressed(egui::Key::B)) {
+                self.ground.mode = match self.ground.mode {
+                    GroundMode::Grid => GroundMode::Baseplate,
+                    GroundMode::Baseplate => GroundMode::Hidden,
+                    GroundMode::Hidden => GroundMode::Grid,
+                };
+            } else if !dragging && ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
+            {
+                self.action_delete();
+            } else if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                if self.gizmo.drag.is_some() {
+                    self.gizmo.cancel_drag(&mut self.model);
+                    self.suppress_primary_drag = ui.input(|i| i.pointer.primary_down());
+                    self.rebuild_scene();
+                } else if self.ghost.is_some() {
+                    self.ghost = None;
+                    self.status_message = "Cancelled placement".to_owned();
+                    self.refresh_ghost();
+                } else if self.selection.len() > 0 {
+                    self.selection.clear();
+                    self.rebuild_scene();
+                }
+            } else if ui.input(|i| i.key_pressed(egui::Key::G)) {
+                self.gizmo.mode = GizmoMode::Move;
+                self.rebuild_scene();
+            } else if ui.input(|i| i.key_pressed(egui::Key::R)) {
+                if let Some(g) = &mut self.ghost {
+                    g.rotate_steps(if shift_held_kb { 1 } else { 2 });
+                    self.refresh_ghost();
+                } else {
+                    self.gizmo.mode = GizmoMode::Rotate;
+                    self.rebuild_scene();
+                }
+            } else if ui.input(|i| i.key_pressed(egui::Key::F)) {
+                if let Some((min, max)) = self.rebuild_scene() {
+                    self.camera.fit_to_bounds(min, max, 16.0 / 10.0);
+                }
+            } else if !dragging && self.selection.len() > 0 {
+                let (h, v) = self.grid_mode.steps();
+                let nudge = if ui.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
+                    Some(Vec3::new(h, 0.0, 0.0))
+                } else if ui.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
+                    Some(Vec3::new(-h, 0.0, 0.0))
+                } else if ui.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
+                    Some(if shift_held_kb {
+                        Vec3::new(0.0, -v, 0.0)
+                    } else {
+                        Vec3::new(0.0, 0.0, -h)
+                    })
+                } else if ui.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+                    Some(if shift_held_kb {
+                        Vec3::new(0.0, v, 0.0)
+                    } else {
+                        Vec3::new(0.0, 0.0, h)
+                    })
+                } else {
+                    None
+                };
+                if let Some(delta) = nudge
+                    && let Ok(n) = nudge_selection(&mut self.model, &mut self.command_stack, &self.selection, delta)
+                    && n > 0
+                {
+                    self.mark_model_changed();
+                    self.rebuild_scene();
+                }
             }
         }
 
@@ -753,6 +1077,9 @@ impl eframe::App for QuickBrickApp {
             let avail = ui.available_size();
             let (rect, response) = ui.allocate_exact_size(avail, egui::Sense::click_and_drag());
             let shift_held = ui.input(|i| i.modifiers.shift);
+            if self.suppress_primary_drag && !ui.input(|i| i.pointer.primary_down()) {
+                self.suppress_primary_drag = false;
+            }
 
             // Live ghost part preview following the cursor (#25).
             if self.ghost.is_some()
@@ -842,11 +1169,60 @@ impl eframe::App for QuickBrickApp {
                 }
             }
 
-            // Shift + primary drag performs window (box) selection (#26); normal primary drag orbits.
-            if response.drag_started_by(egui::PointerButton::Primary) && shift_held {
-                self.window_select_start = response.interact_pointer_pos();
+            // Highlight the gizmo axis under the cursor while no button is held (#27).
+            if self.gizmo.drag.is_none() && !self.suppress_primary_drag {
+                let hovered = if response.hovered() && !ui.input(|i| i.pointer.any_down()) {
+                    ui.input(|i| i.pointer.hover_pos())
+                        .and_then(|pos| self.viewport_ray(pos, rect))
+                        .and_then(|ray| self.gizmo_axis_under(&ray))
+                } else {
+                    self.gizmo.hovered_axis.filter(|_| ui.input(|i| i.pointer.any_down()))
+                };
+                if hovered != self.gizmo.hovered_axis {
+                    self.gizmo.hovered_axis = hovered;
+                    self.rebuild_scene();
+                }
             }
-            if let Some(start) = self.window_select_start {
+
+            // Primary drag: a press on a gizmo handle always drags it (#27), even with Shift
+            // held (Shift then selects 45° rotate steps); otherwise Shift window select (#26),
+            // otherwise camera orbit.
+            if response.drag_started_by(egui::PointerButton::Primary) {
+                let press_pos = ui
+                    .input(|i| i.pointer.press_origin())
+                    .or_else(|| response.interact_pointer_pos());
+                let press_ray = press_pos.and_then(|pos| self.viewport_ray(pos, rect));
+                let axis = press_ray.as_ref().and_then(|ray| self.gizmo_axis_under(ray));
+                if let (Some(axis), Some(ray)) = (axis, press_ray) {
+                    self.gizmo.begin_drag(&self.model, &self.selection, axis, &ray);
+                } else if shift_held {
+                    self.window_select_start = press_pos;
+                }
+            }
+
+            if self.gizmo.drag.is_some() {
+                if response.drag_stopped() {
+                    if let Ok(true) = self.gizmo.finish_drag(&mut self.model, &mut self.command_stack) {
+                        self.mark_model_changed();
+                        self.rebuild_scene();
+                    }
+                } else if let Some(pos) = response.interact_pointer_pos()
+                    && rect.width() > 0.0
+                    && rect.height() > 0.0
+                {
+                    let ndc_x = ((pos.x - rect.left()) / rect.width()) * 2.0 - 1.0;
+                    let ndc_y = 1.0 - ((pos.y - rect.top()) / rect.height()) * 2.0;
+                    let aspect = rect.width() / rect.height();
+                    let (origin, dir) = self.camera.screen_ray(ndc_x, ndc_y, aspect);
+                    let ray = Ray::new(origin, dir);
+                    if self
+                        .gizmo
+                        .update_drag(&mut self.model, &ray, self.grid_mode, shift_held)
+                    {
+                        self.rebuild_scene();
+                    }
+                }
+            } else if let Some(start) = self.window_select_start {
                 if response.drag_stopped() {
                     if let Some(end) = response.interact_pointer_pos()
                         && rect.width() > 0.0
@@ -872,7 +1248,7 @@ impl eframe::App for QuickBrickApp {
                     }
                     self.window_select_start = None;
                 }
-            } else if response.dragged_by(egui::PointerButton::Primary) {
+            } else if response.dragged_by(egui::PointerButton::Primary) && !self.suppress_primary_drag {
                 let d = response.drag_delta();
                 self.camera.orbit(-d.x * 0.008, d.y * 0.008);
             }
@@ -898,6 +1274,7 @@ impl eframe::App for QuickBrickApp {
                 ViewportCallback {
                     camera: self.camera,
                     ground: self.ground,
+                    stud_lod: self.stud_lod,
                     scene: Arc::clone(&self.scene),
                     width,
                     height,
@@ -993,6 +1370,9 @@ mod tests {
         app.load_model_bytes(TWO_BRICKS.as_bytes(), Path::new("two.ldr"), CameraFit::KeepView);
         let base_instances = app.scene.instances.len();
         assert_eq!(base_instances, 2);
+        // One per-tier line run per model instance, in instance order (#19).
+        assert_eq!(app.scene.part_lines.full.ends.len(), base_instances);
+        assert_eq!(app.scene.part_lines.reduced.ends.len(), base_instances);
 
         app.ghost = Some(GhostPlacement::new("3001.dat".to_owned(), GridMode::MediumPlate));
         app.refresh_ghost();
@@ -1027,5 +1407,53 @@ mod tests {
         app.ghost = None;
         app.refresh_ghost();
         assert_eq!(app.scene.instances.len(), 3);
+    }
+
+    #[test]
+    fn save_writes_only_the_loaded_file_and_does_not_trigger_a_reload() {
+        let dir = std::env::temp_dir().join(format!("quickbrick-app-save-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("model.ldr");
+        let other = dir.join("typed-but-not-opened.ldr");
+        fs::write(&path, ONE_BRICK).unwrap();
+
+        let mut app = QuickBrickApp::with_library(None, ColorTable::default(), egui::Context::default());
+
+        // Nothing loaded: Ctrl+S writes nothing, even with a path typed in the Open box.
+        app.open_path_input = other.display().to_string();
+        app.action_save();
+        assert!(!other.exists());
+
+        app.open_file(&path);
+        app.open_path_input = other.display().to_string();
+        app.selection.select_single(app.model.placements()[0].id, false);
+        app.action_clone();
+        assert!(app.command_stack.can_undo());
+        app.action_save();
+
+        assert!(!other.exists(), "save must not follow the Open path box");
+        let saved = fs::read_to_string(&path).unwrap();
+        assert_eq!(saved.matches("3001.dat").count(), 2);
+        assert!(
+            app.watcher.as_mut().unwrap().check_now().is_none(),
+            "our own save must not look like an external edit"
+        );
+        assert!(app.command_stack.can_undo(), "undo history survives a save");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn loading_a_model_drops_an_in_progress_gizmo_drag() {
+        let mut app = QuickBrickApp::with_library(None, ColorTable::default(), egui::Context::default());
+        app.load_model_bytes(TWO_BRICKS.as_bytes(), Path::new("two.ldr"), CameraFit::KeepView);
+        select_all(&app.model, &mut app.selection);
+        let ray = Ray::new(Vec3::new(0.0, 0.0, 500.0), Vec3::NEG_Z);
+        assert!(
+            app.gizmo
+                .begin_drag(&app.model, &app.selection, gizmo::GizmoAxis::X, &ray)
+        );
+        app.load_model_bytes(ONE_BRICK.as_bytes(), Path::new("one.ldr"), CameraFit::KeepView);
+        assert!(app.gizmo.drag.is_none());
     }
 }

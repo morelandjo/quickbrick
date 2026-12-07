@@ -53,6 +53,15 @@ impl FileWatcher {
         Some(bytes)
     }
 
+    /// Record that the app itself just wrote `bytes` to the watched file, so the next poll does
+    /// not report our own save as an external edit (which would reload and wipe undo history).
+    /// A later external write still differs in content or mtime and is reported.
+    pub fn acknowledge_write(&mut self, bytes: &[u8]) {
+        self.last_mtime = fs::metadata(&self.path).ok().and_then(|m| m.modified().ok());
+        self.last_len = bytes.len() as u64;
+        self.last_hash = fnv1a64(bytes);
+    }
+
     /// Poll if `poll_interval` has elapsed since the last check.
     pub fn poll_changed(&mut self) -> Option<Vec<u8>> {
         if self.last_poll.elapsed() < self.poll_interval {
@@ -101,6 +110,24 @@ mod tests {
 
         // Subsequent check with no further edit returns None.
         assert!(watcher.check_now().is_none());
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn acknowledged_own_write_is_not_reported_but_later_edits_are() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("quickbrick_watch_ack_{nanos}.mpd"));
+        fs::write(&path, "0 a\n").unwrap();
+        let mut watcher = FileWatcher::new(path.clone(), Duration::from_millis(50));
+
+        let own = b"0 saved by app\n";
+        fs::write(&path, own).unwrap();
+        watcher.acknowledge_write(own);
+        assert!(watcher.check_now().is_none(), "our own save must not trigger a reload");
+
+        fs::write(&path, "0 external edit\n").unwrap();
+        assert!(watcher.check_now().is_some());
 
         let _ = fs::remove_file(&path);
     }

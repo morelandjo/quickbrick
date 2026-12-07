@@ -679,3 +679,103 @@ fn line_renderer_reuses_vertex_buffers_between_uploads() {
     lines.upload(&ctx.device, &ctx.queue, &edges(10_000), &conds(5));
     assert_eq!(lines.allocations(), 3);
 }
+
+#[test]
+#[ignore = "performance benchmark: run with `cargo test --release -p quickbrick-render --test snapshot_harness -- --ignored --nocapture benchmark_5000`"]
+fn benchmark_5000_part_instanced_render() {
+    use std::time::Instant;
+
+    let ctx = HeadlessContext::new().expect("wgpu adapter required for 5000-part benchmark");
+    let (width, height) = (1280, 720);
+    let target = OffscreenTarget::new(&ctx.device, width, height);
+    let mut renderer = InstancedRenderer::new(&ctx.device, target.format);
+
+    // 5000 instanced 2x2 bricks arranged in a 25 x 20 x 10 grid across 5 colours.
+    let mesh = GpuMesh::from_box(
+        &ctx.device,
+        "brick-2x2",
+        Vec3::new(-20.0, 0.0, -20.0),
+        Vec3::new(20.0, 24.0, 20.0),
+    );
+    let meshes = [mesh];
+    let palette = [
+        (ColorId(4), [0.79, 0.10, 0.04, 1.0]),
+        (ColorId(1), [0.00, 0.33, 0.75, 1.0]),
+        (ColorId(14), [0.95, 0.80, 0.05, 1.0]),
+        (ColorId(2), [0.14, 0.47, 0.25, 1.0]),
+        (ColorId(15), [0.95, 0.95, 0.95, 1.0]),
+    ];
+
+    let mut instances = Vec::with_capacity(5_000);
+    for layer in 0..10 {
+        for z in 0..20 {
+            for x in 0..25 {
+                let (color_id, rgba) = palette[(x + z + layer) % palette.len()];
+                instances.push(RenderInstance {
+                    mesh_id: 0,
+                    color_id,
+                    rgba,
+                    transform: Affine3A::from_translation(Vec3::new(
+                        (x as f32) * 40.0,
+                        -(layer as f32) * 24.0,
+                        (z as f32) * 40.0,
+                    )),
+                });
+            }
+        }
+    }
+    assert_eq!(instances.len(), 5_000);
+
+    let mut camera = Camera::default();
+    camera.fit_to_bounds(
+        Vec3::new(-20.0, -240.0, -20.0),
+        Vec3::new(1000.0, 24.0, 800.0),
+        width as f32 / height as f32,
+    );
+
+    // Warm-up frame
+    let stats = renderer.render(
+        &ctx.device,
+        &ctx.queue,
+        target.view(),
+        width,
+        height,
+        wgpu::Color::BLACK,
+        &camera,
+        &meshes,
+        &instances,
+    );
+    let _ = ctx.device.poll(wgpu::PollType::wait_indefinitely());
+
+    const FRAMES: u32 = 30;
+    let t0 = Instant::now();
+    for i in 0..FRAMES {
+        camera.orbit(0.02, 0.0);
+        let _ = renderer.render(
+            &ctx.device,
+            &ctx.queue,
+            target.view(),
+            width,
+            height,
+            wgpu::Color::BLACK,
+            &camera,
+            &meshes,
+            &instances,
+        );
+        let _ = ctx.device.poll(wgpu::PollType::wait_indefinitely());
+        let _ = i;
+    }
+    let elapsed = t0.elapsed().as_secs_f64();
+    let fps = f64::from(FRAMES) / elapsed;
+    println!(
+        "RENDER_5000_BENCH: adapter={:?} backend={:?} type={:?} instances={} draw_calls={} frames={} elapsed_ms={:.1} fps={:.1}",
+        ctx.adapter_info.name,
+        ctx.adapter_info.backend,
+        ctx.adapter_info.device_type,
+        stats.instances,
+        stats.draw_calls,
+        FRAMES,
+        elapsed * 1000.0,
+        fps,
+    );
+}
