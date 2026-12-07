@@ -10,7 +10,7 @@ mod watcher;
 use color_picker::{ActiveTool, ColorPickerState};
 use eframe::egui;
 use eframe::egui_wgpu;
-use quickbrick_connect::{DEFAULT_INWARD_TOLERANCE, Obb, PickTarget, Ray, pick_ray};
+use quickbrick_connect::{Obb, PickTarget, Ray, pick_ray};
 use quickbrick_core::{ColorId, ColorTable, CommandStack, Model, PlacementId, Vec3};
 use quickbrick_ldraw::{
     FlattenedMesh, PartIndex, PartResolver, flatten_part, line_color_for_placement, locate_library, open_model_bytes,
@@ -136,6 +136,10 @@ impl QuickBrickApp {
         match open_model_bytes(bytes, name) {
             Ok(model) => {
                 self.model = model;
+                // Placement IDs restart at 1 in a loaded model, so old undo entries and the
+                // selection would refer to unrelated parts.
+                self.command_stack.clear();
+                self.selected = None;
                 let bounds = self.rebuild_scene();
                 self.ground.follow_model_bounds(bounds);
                 if fit == CameraFit::FitToModel
@@ -273,12 +277,7 @@ impl QuickBrickApp {
                 .as_ref()
                 .and_then(|m| m.bounds)
                 .unwrap_or((Vec3::new(-40.0, 0.0, -20.0), Vec3::new(40.0, 24.0, 20.0)));
-            obbs.push(Obb::from_local_bounds(
-                bmin,
-                bmax,
-                placement.transform,
-                DEFAULT_INWARD_TOLERANCE,
-            ));
+            obbs.push(Obb::from_local_bounds(bmin, bmax, placement.transform, 0.0));
             let tris = mesh
                 .map(|m| m.triangles.iter().map(|t| t.vertices).collect())
                 .unwrap_or_default();
@@ -450,7 +449,10 @@ impl eframe::App for QuickBrickApp {
         });
 
         // Keyboard shortcuts for Undo / Redo.
-        if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Z)) {
+        let typing = ui.ctx().egui_wants_keyboard_input();
+        if typing {
+            // Let text fields handle Ctrl+Z / Ctrl+Y themselves.
+        } else if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Z)) {
             if ui.input(|i| i.modifiers.shift) {
                 self.redo();
             } else {

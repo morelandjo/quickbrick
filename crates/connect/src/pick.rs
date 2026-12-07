@@ -126,7 +126,7 @@ pub fn pick_ray(ray: &Ray, targets: &[PickTarget<'_>]) -> Option<PickHit> {
 
     for (obb_dist, target) in candidates {
         if let Some(cur) = best
-            && obb_dist > cur.distance
+            && obb_dist > cur.distance + 1e-3
         {
             break;
         }
@@ -181,6 +181,21 @@ mod tests {
 
     fn box_obb(min: Vec3, max: Vec3, tf: Affine3A) -> Obb {
         Obb::from_local_bounds(min, max, tf, DEFAULT_INWARD_TOLERANCE)
+    }
+
+    #[test]
+    fn ray_near_rim_hits_unshrunk_box() {
+        let min = Vec3::new(-20.0, 0.0, -20.0);
+        let max = Vec3::new(20.0, 24.0, 20.0);
+        let obb = Obb::from_local_bounds(min, max, Affine3A::IDENTITY, 0.0);
+        let target = PickTarget {
+            placement_id: PlacementId::from_raw(1),
+            transform: Affine3A::IDENTITY,
+            obb,
+            local_triangles: None,
+        };
+        let ray = Ray::new(Vec3::new(19.9, 12.0, 200.0), Vec3::new(0.0, 0.0, -1.0));
+        assert!(pick_ray(&ray, &[target]).is_some());
     }
 
     #[test]

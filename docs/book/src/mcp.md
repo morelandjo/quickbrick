@@ -2,8 +2,10 @@
 
 QuickBrick ships a headless [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server
 in `quickbrick-cli mcp`, built on the official Rust `rmcp` SDK over stdio transport. Every mutating
-tool maps 1:1 onto core `quickbrick-core::Command`s, so agent edits share the same snapping,
-collision checking, and undo/redo stack as the desktop app.
+tool maps 1:1 onto core `quickbrick-core::Command`s, so agent edits get the same snapping and
+collision checking as the desktop app. The MCP server is a separate process with its own
+undo/redo history (`model_undo` / `model_redo`); the desktop app only reloads the saved file and
+starts with a fresh undo stack after each reload.
 
 ## Prerequisites
 
@@ -38,8 +40,20 @@ Add `quickbrick` to your `claude_desktop_config.json`:
 }
 ```
 
-Omit `"--library", "..."` if your LDraw library is in a standard location (`LDRAWDIR`, `~/ldraw`,
-or `./ldraw/complete.zip`). Restart Claude Desktop after saving.
+Always give `--library` as an absolute path: a client such as Claude Desktop starts the server with
+an unknown working directory, so relative paths will not resolve. You may omit it if your LDraw
+library is in a standard location (`LDRAWDIR` or `~/ldraw`). Restart Claude Desktop after saving.
+
+### Confining file access with `--root`
+
+`quickbrick-cli mcp --root <dir>` confines every model path the tools may read or write
+(`model_open`, `model_save`, and the initial `--model`) to `<dir>`. Paths are canonicalised, so
+`..` and symlinks cannot escape it, and relative paths resolve inside the root. Recommended when
+an agent is not fully trusted:
+
+```json
+"args": ["mcp", "--library", "/absolute/path/to/ldraw/complete.zip", "--root", "/absolute/path/to/models"]
+```
 
 ### Claude Code
 
@@ -56,7 +70,7 @@ Or check a `.mcp.json` file into your project directory:
   "mcpServers": {
     "quickbrick": {
       "command": "quickbrick-cli",
-      "args": ["mcp"]
+      "args": ["mcp", "--library", "/absolute/path/to/ldraw/complete.zip"]
     }
   }
 }
@@ -67,8 +81,9 @@ Or check a `.mcp.json` file into your project directory:
 Any MCP client that supports stdio servers can launch:
 
 - **Command:** `quickbrick-cli`
-- **Arguments:** `["mcp"]` (optionally add `"--library"`, `"/path/to/complete.zip"` and/or
-  `"--model"`, `"/path/to/model.mpd"`)
+- **Arguments:** `["mcp"]` (optionally add `"--library"`, `"/absolute/path/to/complete.zip"`,
+  `"--model"`, `"/absolute/path/to/model.mpd"` and/or `"--root"`, `"/absolute/path/to/models"`;
+  use absolute paths)
 
 ## Watching the agent build live
 

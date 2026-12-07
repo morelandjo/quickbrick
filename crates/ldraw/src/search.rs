@@ -158,7 +158,8 @@ fn contains_word_prefix(haystack: &str, needle: &str) -> bool {
         if idx == 0 || !haystack.as_bytes()[idx - 1].is_ascii_alphanumeric() {
             return true;
         }
-        start = idx + 1;
+        // Advance past the matched needle's first char (not one byte) to stay on a char boundary.
+        start = idx + haystack[idx..].chars().next().map_or(1, char::len_utf8);
     }
     false
 }
@@ -169,6 +170,14 @@ mod tests {
     use crate::library::LibrarySource;
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn word_prefix_handles_non_ascii_text() {
+        assert!(!contains_word_prefix("slope 45°", "°"));
+        assert!(contains_word_prefix("théoden king", "king"));
+        assert!(!contains_word_prefix("théoden", "é"));
+        assert!(contains_word_prefix("a é", "é"));
+    }
 
     #[test]
     fn searches_by_number_name_category_and_keywords_with_ranking() {
