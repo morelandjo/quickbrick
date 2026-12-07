@@ -11,6 +11,10 @@ use std::path::{Path, PathBuf};
 /// Default thumbnail edge length in pixels.
 pub const DEFAULT_THUMBNAIL_SIZE: u32 = 96;
 
+/// Version of the thumbnail render style (camera, lighting, colours, edges). Bump this whenever
+/// the rendered output changes so stale cached PNGs are never served.
+pub const THUMBNAIL_RENDER_VERSION: u32 = 1;
+
 /// Default OS cache directory for rendered part thumbnails.
 pub fn default_thumbnail_cache_dir() -> PathBuf {
     #[cfg(target_os = "macos")]
@@ -35,17 +39,27 @@ pub fn default_thumbnail_cache_dir() -> PathBuf {
 }
 
 /// On-disk PNG cache for rendered part thumbnails.
+///
+/// Entries live in a `v{THUMBNAIL_RENDER_VERSION}-{size}` subdirectory of the base directory,
+/// so a render-style change or a different pixel size never serves a stale PNG.
 #[derive(Debug, Clone)]
 pub struct ThumbnailDiskCache {
     root: PathBuf,
 }
 
 impl ThumbnailDiskCache {
-    pub fn new(root: PathBuf) -> Self {
+    /// Create a cache for thumbnails of `size` pixels under `base`.
+    pub fn new(base: PathBuf, size: u32) -> Self {
+        Self::with_version(base, size, THUMBNAIL_RENDER_VERSION)
+    }
+
+    fn with_version(base: PathBuf, size: u32, version: u32) -> Self {
+        let root = base.join(format!("v{version}-{size}"));
         let _ = fs::create_dir_all(&root);
         Self { root }
     }
 
+    /// The versioned directory holding this cache's PNG files.
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -92,6 +106,22 @@ pub fn render_part_thumbnail_png(
     size: u32,
     rgba: [f32; 4],
 ) -> Result<Vec<u8>, RenderError> {
+    let (w, h, pixels) = render_part_thumbnail_rgba(ctx, renderer, line_renderer, vertices, edges, bounds, size, rgba)?;
+    encode_png(w, h, &pixels)
+}
+
+/// Render a single part thumbnail and return `(width, height, rgba8)` pixels without PNG encoding.
+#[allow(clippy::too_many_arguments)]
+pub fn render_part_thumbnail_rgba(
+    ctx: &HeadlessContext,
+    renderer: &mut InstancedRenderer,
+    line_renderer: &mut LineRenderer,
+    vertices: &[MeshVertex],
+    edges: &[EdgeVertex],
+    bounds: (Vec3, Vec3),
+    size: u32,
+    rgba: [f32; 4],
+) -> Result<(u32, u32, Vec<u8>), RenderError> {
     let size = size.max(16);
     let target = OffscreenTarget::new(&ctx.device, size, size);
     let mesh = if vertices.is_empty() {
@@ -126,5 +156,63 @@ pub fn render_part_thumbnail_png(
     );
 
     let pixels = target.read_rgba(ctx)?;
-    encode_png(size, size, &pixels)
+    Ok((size, size, pixels))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_base(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("quickbrick-thumb-test-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn sample_png() -> Vec<u8> {
+        let pixels: Vec<u8> = (0..4 * 4 * 4).map(|i| (i * 7 % 256) as u8).collect();
+        match encode_png(4, 4, &pixels) {
+            Ok(png) => png,
+            Err(e) => panic!("encode failed: {e}"),
+        }
+    }
+
+    #[test]
+    fn disk_cache_round_trip_returns_same_bytes() {
+        let base = temp_base("roundtrip");
+        let cache = ThumbnailDiskCache::new(base.clone(), 96);
+        let png = sample_png();
+        assert!(cache.save_png("3001.dat", &png).is_ok());
+        let on_disk = fs::read(cache.path_for("3001.dat")).ok();
+        assert_eq!(on_disk.as_deref(), Some(png.as_slice()));
+        let expected = decode_png(&png).ok();
+        assert!(expected.is_some());
+        assert_eq!(cache.load_rgba("3001.DAT"), expected);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn size_or_version_change_misses_cache() {
+        let base = temp_base("miss");
+        let cache = ThumbnailDiskCache::new(base.clone(), 96);
+        assert!(cache.save_png("3001.dat", &sample_png()).is_ok());
+        assert!(cache.load_rgba("3001.dat").is_some());
+
+        let other_size = ThumbnailDiskCache::new(base.clone(), 128);
+        assert!(other_size.load_rgba("3001.dat").is_none());
+
+        let other_version = ThumbnailDiskCache::with_version(base.clone(), 96, THUMBNAIL_RENDER_VERSION + 1);
+        assert!(other_version.load_rgba("3001.dat").is_none());
+        assert_ne!(cache.root(), other_size.root());
+        assert_ne!(cache.root(), other_version.root());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn path_for_sanitises_part_names() {
+        let cache = ThumbnailDiskCache::new(temp_base("sanitise"), 96);
+        let path = cache.path_for("s\\..\\Foo Bar.DAT");
+        assert_eq!(path.parent(), Some(cache.root()));
+        let _ = fs::remove_dir_all(cache.root());
+    }
 }

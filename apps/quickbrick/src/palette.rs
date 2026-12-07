@@ -121,15 +121,22 @@ impl PaletteState {
         ui.label(format!("{} part(s)", self.results.len()));
         ui.separator();
 
+        if self.results.is_empty() {
+            ui.label("No parts match");
+            return None;
+        }
+
         // Virtualised 2-column grid using `show_rows` so scrolling 25,000+ parts is O(visible rows).
         const COLS: usize = 2;
-        const ROW_HEIGHT: f32 = 96.0;
+        const THUMB_SIZE: f32 = 64.0;
+        // A card is the thumbnail plus one small-text label line; `show_rows` adds row spacing.
+        let row_height = THUMB_SIZE + ui.spacing().item_spacing.y + ui.text_style_height(&egui::TextStyle::Small);
         let total_rows = self.results.len().div_ceil(COLS);
         let mut picked: Option<String> = None;
 
         egui::ScrollArea::vertical().id_salt("palette_virtual_grid").show_rows(
             ui,
-            ROW_HEIGHT,
+            row_height,
             total_rows,
             |ui, row_range| {
                 for row in row_range {
@@ -144,12 +151,12 @@ impl PaletteState {
                                 ui.set_width(96.0);
                                 let img_resp = if let Some(tex) = thumb_tex {
                                     ui.add(
-                                        egui::Image::new((tex.id(), egui::vec2(64.0, 64.0)))
+                                        egui::Image::new((tex.id(), egui::vec2(THUMB_SIZE, THUMB_SIZE)))
                                             .sense(egui::Sense::click()),
                                     )
                                 } else {
-                                    let (r, resp) =
-                                        ui.allocate_exact_size(egui::vec2(64.0, 64.0), egui::Sense::click());
+                                    let (r, resp) = ui
+                                        .allocate_exact_size(egui::vec2(THUMB_SIZE, THUMB_SIZE), egui::Sense::click());
                                     ui.painter().rect_filled(r, 4.0, egui::Color32::from_gray(42));
                                     resp
                                 };

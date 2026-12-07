@@ -18,7 +18,8 @@ pub use harness::{
 pub use lines::{ConditionalLineVertex, EdgeVertex, LineRenderer, is_conditional_line_visible};
 pub use pipeline::{GpuMesh, InstancedRenderer, MeshVertex, RenderInstance};
 pub use thumbnail::{
-    DEFAULT_THUMBNAIL_SIZE, ThumbnailDiskCache, default_thumbnail_cache_dir, render_part_thumbnail_png,
+    DEFAULT_THUMBNAIL_SIZE, THUMBNAIL_RENDER_VERSION, ThumbnailDiskCache, default_thumbnail_cache_dir,
+    render_part_thumbnail_png, render_part_thumbnail_rgba,
 };
 
 /// Per-frame counters, used by tests and a future debug overlay.

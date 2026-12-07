@@ -105,7 +105,7 @@ impl QuickBrickApp {
             .and_then(|idx| idx.load_color_table().ok())
             .unwrap_or_default();
 
-        let mut app = Self::with_library(library, colors);
+        let mut app = Self::with_library(library, colors, cc.egui_ctx.clone());
 
         if let Some(path) = initial_file {
             app.open_path_input = path.display().to_string();
@@ -116,9 +116,9 @@ impl QuickBrickApp {
     }
 
     /// App state with no model loaded and no GPU resources.
-    fn with_library(library: Option<PartIndex>, colors: ColorTable) -> Self {
+    fn with_library(library: Option<PartIndex>, colors: ColorTable, egui_ctx: egui::Context) -> Self {
         let palette = PaletteState::new(library.as_ref());
-        let thumbnails = ThumbnailManager::new(library.clone());
+        let thumbnails = ThumbnailManager::new(library.clone(), egui_ctx);
         Self {
             model: Model::new(),
             command_stack: CommandStack::new(),
@@ -159,10 +159,11 @@ impl QuickBrickApp {
         match open_model_bytes(bytes, name) {
             Ok(model) => {
                 self.model = model;
-                // Placement IDs restart at 1 in a loaded model, so old undo entries and the
-                // selection would refer to unrelated parts.
+                // Placement IDs restart at 1 in a loaded model, so old undo entries, the
+                // selection and any in-progress ghost would refer to unrelated parts.
                 self.command_stack.clear();
                 self.selection.clear();
+                self.ghost = None;
                 let bounds = self.rebuild_scene();
                 self.ground.follow_model_bounds(bounds);
                 if fit == CameraFit::FitToModel
@@ -452,6 +453,7 @@ impl QuickBrickApp {
 
     fn undo(&mut self) {
         if let Ok(true) = self.command_stack.undo(&mut self.model) {
+            self.selection.retain_existing(&self.model);
             self.rebuild_scene();
             self.status_message = "Undid last edit".to_owned();
         }
@@ -459,6 +461,7 @@ impl QuickBrickApp {
 
     fn redo(&mut self) {
         if let Ok(true) = self.command_stack.redo(&mut self.model) {
+            self.selection.retain_existing(&self.model);
             self.rebuild_scene();
             self.status_message = "Redid edit".to_owned();
         }
@@ -629,7 +632,7 @@ impl eframe::App for QuickBrickApp {
         } else if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Y)) {
             self.redo();
         }
-        if self.ghost.is_some() {
+        if self.ghost.is_some() && !typing {
             if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.ghost = None;
                 self.status_message = "Cancelled placement".to_owned();
@@ -868,7 +871,7 @@ mod tests {
         let path = dir.join("model.ldr");
         fs::write(&path, ONE_BRICK).unwrap();
 
-        let mut app = QuickBrickApp::with_library(None, ColorTable::default());
+        let mut app = QuickBrickApp::with_library(None, ColorTable::default(), egui::Context::default());
         app.open_file(&path);
         assert_eq!(app.model.len(), 1);
         let fitted = app.camera;

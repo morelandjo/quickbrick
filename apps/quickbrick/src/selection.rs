@@ -27,6 +27,11 @@ impl SelectionState {
         self.selected.clear();
     }
 
+    /// Drop selected IDs that no longer exist in `model` (after undo/redo removed them).
+    pub fn retain_existing(&mut self, model: &Model) {
+        self.selected.retain(|id| model.get(*id).is_some());
+    }
+
     pub fn len(&self) -> usize {
         self.selected.len()
     }
@@ -187,6 +192,26 @@ mod tests {
     use quickbrick_connect::{ConnectivitySource, Connector, PartConnectivity, world_connectors};
     use quickbrick_core::{Affine3A, ColorId, Mat3A, PartId};
     use quickbrick_render::CameraPreset;
+
+    #[test]
+    fn retain_existing_drops_removed_ids() {
+        let mut model = Model::new();
+        let a = model.insert(PartId::from("3001.dat"), ColorId(4), Affine3A::IDENTITY);
+        let b = model.insert(
+            PartId::from("3001.dat"),
+            ColorId(4),
+            Affine3A::from_translation(Vec3::new(100.0, 0.0, 0.0)),
+        );
+        let mut sel = SelectionState::default();
+        sel.select_single(a, false);
+        sel.select_single(b, true);
+        assert_eq!(sel.len(), 2);
+        assert!(model.remove(b).is_some());
+        sel.retain_existing(&model);
+        assert_eq!(sel.len(), 1);
+        assert!(sel.contains(a));
+        assert!(!sel.contains(b));
+    }
 
     #[test]
     fn all_six_selection_modes_work() {
