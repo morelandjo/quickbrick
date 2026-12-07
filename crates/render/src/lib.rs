@@ -7,6 +7,7 @@ pub mod ground;
 pub mod harness;
 pub mod lines;
 pub mod pipeline;
+pub mod thumbnail;
 
 pub use camera::{Camera, CameraPreset, Projection};
 pub use ground::{GroundConfig, GroundMode, build_baseplate, build_ground_grid_vertices, snap_center_to_stud_grid};
@@ -16,6 +17,10 @@ pub use harness::{
 };
 pub use lines::{ConditionalLineVertex, EdgeVertex, LineRenderer, is_conditional_line_visible};
 pub use pipeline::{GpuMesh, InstancedRenderer, MeshVertex, RenderInstance};
+pub use thumbnail::{
+    DEFAULT_THUMBNAIL_SIZE, THUMBNAIL_RENDER_VERSION, ThumbnailDiskCache, default_thumbnail_cache_dir,
+    render_part_thumbnail_png, render_part_thumbnail_rgba,
+};
 
 /// Per-frame counters, used by tests and a future debug overlay.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

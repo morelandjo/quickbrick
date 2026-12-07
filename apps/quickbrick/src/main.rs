@@ -4,25 +4,36 @@
 //! toggle (#17) and live file-watch reload for MCP edits (#36, D9).
 
 mod color_picker;
+mod palette;
+mod placement;
+mod selection;
+mod thumbnails;
 mod viewport;
 mod watcher;
 
 use color_picker::{ActiveTool, ColorPickerState};
 use eframe::egui;
 use eframe::egui_wgpu;
-use quickbrick_connect::{Obb, PickTarget, Ray, pick_ray};
-use quickbrick_core::{ColorId, ColorTable, CommandStack, Model, PlacementId, Vec3};
+use palette::PaletteState;
+use placement::{GhostPlacement, PlacementCommitError};
+use quickbrick_connect::{
+    CollisionWorld, DEFAULT_INWARD_TOLERANCE, GridMode, Obb, PartConnectivity, PickHit, PickTarget, Ray,
+    WorldConnector, body_bounds, infer_connectivity, pick_ray, world_connectors,
+};
+use quickbrick_core::{Affine3A, ColorId, ColorTable, CommandStack, Model, PartId, Vec3};
 use quickbrick_ldraw::{
     FlattenedMesh, PartIndex, PartResolver, flatten_part, line_color_for_placement, locate_library, open_model_bytes,
 };
 use quickbrick_render::{
     Camera, CameraPreset, ConditionalLineVertex, EdgeVertex, GroundConfig, GroundMode, MeshVertex, RenderInstance,
 };
+use selection::{SelectionMode, SelectionState, build_obb_highlight_edges};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+use thumbnails::ThumbnailManager;
 use viewport::{SceneData, ViewportCallback, ViewportResources};
 use watcher::FileWatcher;
 
@@ -59,11 +70,26 @@ impl PartMeshCache {
     }
 }
 
+/// A part's inferred connectivity and collision body bounds (local space).
+type PartGeometry = (Arc<PartConnectivity>, (Vec3, Vec3));
+
+/// World-space connectors and collision boxes of every placement in the model, rebuilt only
+/// when the model changes (not on every ghost mouse move).
+struct PlacementWorld {
+    connectors: Vec<WorldConnector>,
+    collision: CollisionWorld,
+}
+
 struct QuickBrickApp {
     model: Model,
     command_stack: CommandStack,
-    selected: Option<PlacementId>,
+    selection: SelectionState,
+    window_select_start: Option<egui::Pos2>,
+    ghost: Option<GhostPlacement>,
+    grid_mode: GridMode,
     color_picker: ColorPickerState,
+    palette: PaletteState,
+    thumbnails: ThumbnailManager,
     library: Option<PartIndex>,
     part_meshes: PartMeshCache,
     colors: ColorTable,
@@ -71,6 +97,18 @@ struct QuickBrickApp {
     ground: GroundConfig,
     scene: Arc<SceneData>,
     scene_version: u64,
+    /// Version of `scene.mesh_vertices`; bumped only when the set of distinct parts changes.
+    mesh_version: u64,
+    /// Part keys in mesh-id order that `scene.mesh_vertices` was built for.
+    scene_mesh_keys: Vec<String>,
+    /// Part key -> mesh id for the current scene (includes the ghost's part).
+    scene_part_to_mesh: HashMap<String, usize>,
+    /// Number of model (non-ghost) instances and edge vertices at the start of the scene.
+    scene_base_counts: (usize, usize),
+    /// Connectivity and body bounds by lower-case part name, inferred once per session.
+    part_geometry: HashMap<String, PartGeometry>,
+    /// Cached world connectors and collision world; `None` after a model change.
+    placement_world: Option<Arc<PlacementWorld>>,
     watcher: Option<FileWatcher>,
     open_path_input: String,
     status_message: String,
@@ -89,7 +127,7 @@ impl QuickBrickApp {
             .and_then(|idx| idx.load_color_table().ok())
             .unwrap_or_default();
 
-        let mut app = Self::with_library(library, colors);
+        let mut app = Self::with_library(library, colors, cc.egui_ctx.clone());
 
         if let Some(path) = initial_file {
             app.open_path_input = path.display().to_string();
@@ -100,12 +138,19 @@ impl QuickBrickApp {
     }
 
     /// App state with no model loaded and no GPU resources.
-    fn with_library(library: Option<PartIndex>, colors: ColorTable) -> Self {
+    fn with_library(library: Option<PartIndex>, colors: ColorTable, egui_ctx: egui::Context) -> Self {
+        let palette = PaletteState::new(library.as_ref());
+        let thumbnails = ThumbnailManager::new(library.clone(), egui_ctx);
         Self {
             model: Model::new(),
             command_stack: CommandStack::new(),
-            selected: None,
+            selection: SelectionState::default(),
+            window_select_start: None,
+            ghost: None,
+            grid_mode: GridMode::MediumPlate,
             color_picker: ColorPickerState::default(),
+            palette,
+            thumbnails,
             library,
             part_meshes: PartMeshCache::default(),
             colors,
@@ -113,9 +158,15 @@ impl QuickBrickApp {
             ground: GroundConfig::default(),
             scene: Arc::new(SceneData::default()),
             scene_version: 0,
+            mesh_version: 0,
+            scene_mesh_keys: Vec::new(),
+            scene_part_to_mesh: HashMap::new(),
+            scene_base_counts: (0, 0),
+            part_geometry: HashMap::new(),
+            placement_world: None,
             watcher: None,
             open_path_input: String::new(),
-            status_message: "Ready (pass an .mpd/.ldr path or open one from File)".to_owned(),
+            status_message: "Ready (pick a part from the palette or open an .mpd/.ldr file)".to_owned(),
         }
     }
 
@@ -136,10 +187,12 @@ impl QuickBrickApp {
         match open_model_bytes(bytes, name) {
             Ok(model) => {
                 self.model = model;
-                // Placement IDs restart at 1 in a loaded model, so old undo entries and the
-                // selection would refer to unrelated parts.
+                // Placement IDs restart at 1 in a loaded model, so old undo entries, the
+                // selection and any in-progress ghost would refer to unrelated parts.
                 self.command_stack.clear();
-                self.selected = None;
+                self.selection.clear();
+                self.ghost = None;
+                self.mark_model_changed();
                 let bounds = self.rebuild_scene();
                 self.ground.follow_model_bounds(bounds);
                 if fit == CameraFit::FitToModel
@@ -155,24 +208,37 @@ impl QuickBrickApp {
         }
     }
 
+    /// Rebuild the model part of the scene (instances, edges, selection highlight) and re-apply
+    /// the ghost overlay. Part meshes are only rebuilt (and re-uploaded to the GPU) when the set
+    /// of distinct parts changes, so selection clicks and paints keep the existing GPU meshes.
     fn rebuild_scene(&mut self) -> Option<(Vec3, Vec3)> {
         self.scene_version = self.scene_version.wrapping_add(1);
+
+        // Distinct part keys in mesh-id order; the ghost's part (if any) is appended so moving
+        // the ghost never needs a new mesh.
         let mut part_to_mesh: HashMap<String, usize> = HashMap::new();
-        let mut mesh_vertices: Vec<Vec<MeshVertex>> = Vec::new();
-        let mut instances: Vec<RenderInstance> = Vec::with_capacity(self.model.len());
-        let mut edges: Vec<EdgeVertex> = Vec::new();
-        let mut conds: Vec<ConditionalLineVertex> = Vec::new();
-        let mut model_bounds: Option<(Vec3, Vec3)> = None;
+        let mut mesh_keys: Vec<String> = Vec::new();
+        let ghost_key = self.ghost.as_ref().map(|g| g.part_id.to_ascii_lowercase());
+        for key in self
+            .model
+            .placements()
+            .iter()
+            .map(|p| p.part.as_str().to_ascii_lowercase())
+            .chain(ghost_key)
+        {
+            if !part_to_mesh.contains_key(&key) {
+                part_to_mesh.insert(key.clone(), mesh_keys.len());
+                mesh_keys.push(key);
+            }
+        }
 
-        for placement in self.model.placements() {
-            let key = placement.part.as_str().to_ascii_lowercase();
-            let flattened = self.part_meshes.get(&key, self.library.as_ref());
-
-            let mesh_id = if let Some(&id) = part_to_mesh.get(&key) {
-                id
-            } else {
-                let id = mesh_vertices.len();
-                let verts: Vec<MeshVertex> = match &flattened {
+        let mesh_vertices = if mesh_keys == self.scene_mesh_keys {
+            Arc::clone(&self.scene.mesh_vertices)
+        } else {
+            self.mesh_version = self.mesh_version.wrapping_add(1);
+            let verts: Vec<Vec<MeshVertex>> = mesh_keys
+                .iter()
+                .map(|key| match self.part_meshes.get(key, self.library.as_ref()) {
                     Some(mesh) => mesh
                         .triangles
                         .iter()
@@ -185,11 +251,21 @@ impl QuickBrickApp {
                         })
                         .collect(),
                     None => Vec::new(),
-                };
-                mesh_vertices.push(verts);
-                part_to_mesh.insert(key.clone(), id);
-                id
-            };
+                })
+                .collect();
+            self.scene_mesh_keys = mesh_keys;
+            Arc::new(verts)
+        };
+
+        let mut instances: Vec<RenderInstance> = Vec::with_capacity(self.model.len() + 1);
+        let mut edges: Vec<EdgeVertex> = Vec::new();
+        let mut conds: Vec<ConditionalLineVertex> = Vec::new();
+        let mut model_bounds: Option<(Vec3, Vec3)> = None;
+
+        for placement in self.model.placements() {
+            let key = placement.part.as_str().to_ascii_lowercase();
+            let flattened = self.part_meshes.get(&key, self.library.as_ref());
+            let mesh_id = part_to_mesh.get(&key).copied().unwrap_or(0);
 
             let rgba = resolve_rgba(&self.colors, placement.color);
             instances.push(RenderInstance {
@@ -244,29 +320,204 @@ impl QuickBrickApp {
             }
         }
 
+        // Selection wireframe highlight (#26).
+        let highlight_color = [0.15, 0.90, 1.0, 1.0];
+        for placement in self.model.placements() {
+            if !self.selection.contains(placement.id) {
+                continue;
+            }
+            let key = placement.part.as_str().to_ascii_lowercase();
+            let mesh = self.part_meshes.get(&key, self.library.as_ref());
+            let (bmin, bmax) = mesh
+                .as_ref()
+                .and_then(|m| m.bounds)
+                .unwrap_or((Vec3::new(-40.0, 0.0, -20.0), Vec3::new(40.0, 24.0, 20.0)));
+            let obb = Obb::from_local_bounds(bmin, bmax, placement.transform, 0.0);
+            edges.extend(build_obb_highlight_edges(&obb, highlight_color));
+        }
+
         let center_xz = match model_bounds {
             Some((min, max)) => ((min.x + max.x) * 0.5, (min.z + max.z) * 0.5),
             None => (0.0, 0.0),
         };
 
-        self.scene = Arc::new(SceneData {
+        self.scene_base_counts = (instances.len(), edges.len());
+        self.scene_part_to_mesh = part_to_mesh;
+        let mut scene = SceneData {
             version: self.scene_version,
+            mesh_version: self.mesh_version,
             mesh_vertices,
             instances,
             edges,
-            conds,
+            conds: Arc::new(conds),
             model_center_xz: center_xz,
-        });
+        };
+        self.push_ghost_overlay(&mut scene);
+        self.scene = Arc::new(scene);
 
         model_bounds
     }
 
+    /// Re-apply the ghost overlay after the ghost moved, rotated or was cancelled, without
+    /// rebuilding the model scene or changing the mesh version (so no GPU mesh is re-created).
+    fn refresh_ghost(&mut self) {
+        let needs_mesh = self
+            .ghost
+            .as_ref()
+            .is_some_and(|g| !self.scene_part_to_mesh.contains_key(&g.part_id.to_ascii_lowercase()));
+        if needs_mesh {
+            self.rebuild_scene();
+            return;
+        }
+        self.scene_version = self.scene_version.wrapping_add(1);
+        let (n_instances, n_edges) = self.scene_base_counts;
+        let mut scene = SceneData {
+            version: self.scene_version,
+            mesh_version: self.scene.mesh_version,
+            mesh_vertices: Arc::clone(&self.scene.mesh_vertices),
+            instances: self.scene.instances[..n_instances.min(self.scene.instances.len())].to_vec(),
+            edges: self.scene.edges[..n_edges.min(self.scene.edges.len())].to_vec(),
+            conds: Arc::clone(&self.scene.conds),
+            model_center_xz: self.scene.model_center_xz,
+        };
+        self.push_ghost_overlay(&mut scene);
+        self.scene = Arc::new(scene);
+    }
+
+    /// Append the translucent ghost preview instance and its outline to `scene` (#25).
+    fn push_ghost_overlay(&mut self, scene: &mut SceneData) {
+        let Some(ghost) = self.ghost.clone() else {
+            return;
+        };
+        let key = ghost.part_id.to_ascii_lowercase();
+        let Some(&mesh_id) = self.scene_part_to_mesh.get(&key) else {
+            return;
+        };
+        let flattened = self.part_meshes.get(&key, self.library.as_ref());
+
+        let mut ghost_rgba = if ghost.colliding {
+            [0.95, 0.15, 0.15, 0.60]
+        } else {
+            let mut c = resolve_rgba(&self.colors, self.color_picker.active_color);
+            c[3] = 0.55;
+            c
+        };
+        ghost_rgba[3] = ghost_rgba[3].min(0.65);
+
+        scene.instances.push(RenderInstance {
+            mesh_id,
+            color_id: self.color_picker.active_color,
+            rgba: ghost_rgba,
+            transform: ghost.transform,
+        });
+
+        let (bmin, bmax) = flattened
+            .as_ref()
+            .and_then(|m| m.bounds)
+            .unwrap_or((Vec3::new(-40.0, 0.0, -20.0), Vec3::new(40.0, 24.0, 20.0)));
+        let obb = Obb::from_local_bounds(bmin, bmax, ghost.transform, 0.0);
+        let outline = if ghost.colliding {
+            [1.0, 0.2, 0.2, 1.0]
+        } else {
+            [0.2, 1.0, 0.45, 1.0]
+        };
+        scene.edges.extend(build_obb_highlight_edges(&obb, outline));
+    }
+
+    /// Commit the ghost at its last checked (snapped) transform in the colour picker's active
+    /// colour; refused while it collides.
+    fn commit_ghost(&mut self) {
+        let Some(ghost) = self.ghost.clone() else {
+            return;
+        };
+        match ghost.commit(&mut self.model, &mut self.command_stack, self.color_picker.active_color) {
+            Ok(new_id) => {
+                self.status_message = format!("Placed {} (#{new_id})", ghost.part_id);
+                self.mark_model_changed();
+                self.rebuild_scene();
+            }
+            Err(PlacementCommitError::Colliding) => {
+                self.status_message = "Placement refused: collides with existing part".to_owned();
+            }
+            Err(PlacementCommitError::Command(err)) => {
+                self.status_message = format!("Placement failed: {err}");
+            }
+        }
+    }
+
+    /// Forget everything derived from the model's geometry; call after any model mutation.
+    fn mark_model_changed(&mut self) {
+        self.placement_world = None;
+    }
+
+    /// Connectivity and collision body bounds of `part`, inferred once per part per session.
+    fn connectivity_and_body_bounds(&mut self, part: &str) -> PartGeometry {
+        let key = part.to_ascii_lowercase();
+        if let Some(geom) = self.part_geometry.get(&key) {
+            return geom.clone();
+        }
+        let geom = self.infer_part_geometry(&key);
+        self.part_geometry.insert(key, geom.clone());
+        geom
+    }
+
+    fn infer_part_geometry(&mut self, key: &str) -> PartGeometry {
+        if let Some(mesh) = self.part_meshes.get(key, self.library.as_ref()) {
+            let refs: Vec<(PartId, Affine3A)> = mesh
+                .subfile_refs
+                .iter()
+                .map(|r| (r.part.clone(), r.transform))
+                .collect();
+            let conn = infer_connectivity(PartId::new(key), &refs, mesh.bounds);
+            let bounds = mesh
+                .bounds
+                .map(|(lo, hi)| body_bounds(lo, hi, &conn))
+                .unwrap_or((Vec3::new(-20.0, 0.0, -20.0), Vec3::new(20.0, 24.0, 20.0)));
+            (Arc::new(conn), bounds)
+        } else {
+            let bounds = (Vec3::new(-40.0, 0.0, -20.0), Vec3::new(40.0, 24.0, 20.0));
+            let stud_refs: Vec<(PartId, Affine3A)> = [-30.0, -10.0, 10.0, 30.0]
+                .into_iter()
+                .flat_map(|x| {
+                    [-10.0, 10.0].into_iter().map(move |z| {
+                        (
+                            PartId::from("stud.dat"),
+                            Affine3A::from_translation(Vec3::new(x, 0.0, z)),
+                        )
+                    })
+                })
+                .collect();
+            let conn = infer_connectivity(PartId::new(key), &stud_refs, Some(bounds));
+            (Arc::new(conn), bounds)
+        }
+    }
+
+    /// World connectors and collision world of the current model, built once per model change.
+    fn placement_world(&mut self) -> Arc<PlacementWorld> {
+        if let Some(world) = &self.placement_world {
+            return Arc::clone(world);
+        }
+        let placements = self.model.placements().to_vec();
+        let mut connectors = Vec::new();
+        let mut collision = CollisionWorld::new();
+        for p in placements {
+            let (conn, (bmin, bmax)) = self.connectivity_and_body_bounds(p.part.as_str());
+            connectors.extend(world_connectors(p.id, &conn, p.transform));
+            collision.insert(
+                p.id,
+                Obb::from_local_bounds(bmin, bmax, p.transform, DEFAULT_INWARD_TOLERANCE),
+            );
+        }
+        let world = Arc::new(PlacementWorld { connectors, collision });
+        self.placement_world = Some(Arc::clone(&world));
+        world
+    }
+
     /// Cast a screen-space pick ray from `(ndc_x, ndc_y)` into the current model.
-    fn pick_at_ndc(&mut self, ndc_x: f32, ndc_y: f32, aspect: f32) -> Option<PlacementId> {
+    fn pick_hit_at_ndc(&mut self, ndc_x: f32, ndc_y: f32, aspect: f32) -> (Ray, Option<PickHit>) {
         let (origin, dir) = self.camera.screen_ray(ndc_x, ndc_y, aspect);
         let ray = Ray::new(origin, dir);
 
-        // Pre-fetch triangles & bounds for every placement so PickTarget borrows cleanly.
         let mut owned_tris: Vec<Vec<[Vec3; 3]>> = Vec::with_capacity(self.model.len());
         let mut obbs: Vec<Obb> = Vec::with_capacity(self.model.len());
 
@@ -297,11 +548,14 @@ impl QuickBrickApp {
             })
             .collect();
 
-        pick_ray(&ray, &targets).map(|hit| hit.placement_id)
+        let hit = pick_ray(&ray, &targets);
+        (ray, hit)
     }
 
     fn undo(&mut self) {
         if let Ok(true) = self.command_stack.undo(&mut self.model) {
+            self.selection.retain_existing(&self.model);
+            self.mark_model_changed();
             self.rebuild_scene();
             self.status_message = "Undid last edit".to_owned();
         }
@@ -309,6 +563,8 @@ impl QuickBrickApp {
 
     fn redo(&mut self) {
         if let Ok(true) = self.command_stack.redo(&mut self.model) {
+            self.selection.retain_existing(&self.model);
+            self.mark_model_changed();
             self.rebuild_scene();
             self.status_message = "Redid edit".to_owned();
         }
@@ -357,6 +613,11 @@ fn line_rgba(table: &ColorTable, color: ColorId, main_color: ColorId, placement:
 
 impl eframe::App for QuickBrickApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // Upload any newly rendered background thumbnails (#32).
+        if self.thumbnails.poll_ready(ui.ctx()) {
+            ui.ctx().request_repaint();
+        }
+
         // Poll the open file for live MCP edits (D9, #36).
         if let Some(watcher) = &mut self.watcher {
             ui.ctx().request_repaint_after(Duration::from_millis(200));
@@ -426,29 +687,42 @@ impl eframe::App for QuickBrickApp {
         });
 
         egui::Panel::left("parts").show(ui, |ui| {
-            ui.heading("Model");
-            ui.label(format!("Placements: {}", self.model.len()));
-            ui.label(if self.library.is_some() {
-                "LDraw library: loaded"
-            } else {
-                "LDraw library: not found (box fallback)"
-            });
+            if let Some(picked_part) = self.palette.ui(ui, self.library.as_ref(), &mut self.thumbnails) {
+                self.ghost = Some(GhostPlacement::new(picked_part.clone(), self.grid_mode));
+                self.status_message = format!("Placing {picked_part} (R: rotate 90°, Esc: cancel)");
+                self.rebuild_scene();
+            }
         });
 
         egui::Panel::right("properties").show(ui, |ui| {
             self.color_picker.ui(ui, &self.colors);
             ui.separator();
-            ui.heading("Camera");
+            ui.heading("Selection");
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(&mut self.selection.mode, SelectionMode::Single, "Click");
+                ui.selectable_value(&mut self.selection.mode, SelectionMode::ByColour, "Colour");
+                ui.selectable_value(&mut self.selection.mode, SelectionMode::ByType, "Type");
+                ui.selectable_value(&mut self.selection.mode, SelectionMode::ByConnected, "Connected");
+            });
+            ui.label(format!(
+                "Selected: {} of {} placement(s)",
+                self.selection.len(),
+                self.model.len()
+            ));
+            ui.separator();
+            ui.heading("Grid & Camera");
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(&mut self.grid_mode, GridMode::Coarse, "Coarse");
+                ui.selectable_value(&mut self.grid_mode, GridMode::Medium, "Med");
+                ui.selectable_value(&mut self.grid_mode, GridMode::MediumPlate, "Plate");
+                ui.selectable_value(&mut self.grid_mode, GridMode::Fine, "Fine");
+            });
             ui.label(format!("Distance: {:.0} LDU", self.camera.distance));
-            ui.label("Left-drag: orbit | Click: pick/paint");
+            ui.label("Left-drag: orbit | Shift-drag: box select");
             ui.label("Right-drag: pan | Scroll: zoom");
-            if let Some(sel) = self.selected {
-                ui.separator();
-                ui.label(format!("Selected: #{sel}"));
-            }
         });
 
-        // Keyboard shortcuts for Undo / Redo.
+        // Keyboard shortcuts: Undo/Redo and ghost placement Rotate/Cancel.
         let typing = ui.ctx().egui_wants_keyboard_input();
         if typing {
             // Let text fields handle Ctrl+Z / Ctrl+Y themselves.
@@ -461,47 +735,144 @@ impl eframe::App for QuickBrickApp {
         } else if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Y)) {
             self.redo();
         }
+        if self.ghost.is_some() && !typing {
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.ghost = None;
+                self.status_message = "Cancelled placement".to_owned();
+                self.refresh_ghost();
+            } else if ui.input(|i| i.key_pressed(egui::Key::R)) {
+                let step = if ui.input(|i| i.modifiers.shift) { 1 } else { 2 };
+                if let Some(g) = &mut self.ghost {
+                    g.rotate_steps(step);
+                }
+                self.refresh_ghost();
+            }
+        }
 
         egui::CentralPanel::default().show(ui, |ui| {
             let avail = ui.available_size();
             let (rect, response) = ui.allocate_exact_size(avail, egui::Sense::click_and_drag());
+            let shift_held = ui.input(|i| i.modifiers.shift);
 
-            if response.clicked_by(egui::PointerButton::Primary)
-                && let Some(pos) = response.interact_pointer_pos()
+            // Live ghost part preview following the cursor (#25).
+            if self.ghost.is_some()
+                && response.hovered()
+                && let Some(pos) = ui.input(|i| i.pointer.hover_pos())
                 && rect.width() > 0.0
                 && rect.height() > 0.0
             {
                 let ndc_x = ((pos.x - rect.left()) / rect.width()) * 2.0 - 1.0;
                 let ndc_y = 1.0 - ((pos.y - rect.top()) / rect.height()) * 2.0;
                 let aspect = rect.width() / rect.height();
-                if let Some(hit_id) = self.pick_at_ndc(ndc_x, ndc_y, aspect) {
-                    match self.color_picker.tool {
-                        ActiveTool::Select => {
-                            self.selected = Some(hit_id);
-                            self.status_message = format!("Selected placement #{hit_id}");
-                        }
-                        ActiveTool::Paint => {
-                            if let Ok(true) =
-                                self.color_picker
-                                    .paint_placement(&mut self.model, &mut self.command_stack, hit_id)
-                            {
-                                self.rebuild_scene();
-                                self.status_message =
-                                    format!("Painted #{hit_id} with colour {}", self.color_picker.active_color.0);
-                            }
-                        }
-                        ActiveTool::Eyedropper => {
-                            if let Some(col) = self.color_picker.eyedrop_placement(&self.model, hit_id) {
-                                self.status_message = format!("Picked colour {} from #{hit_id}", col.0);
-                            }
-                        }
+                let (ray, hit) = self.pick_hit_at_ndc(ndc_x, ndc_y, aspect);
+                if let Some(part_id) = self.ghost.as_ref().map(|g| g.part_id.clone()) {
+                    let (inc_conn, inc_bounds) = self.connectivity_and_body_bounds(&part_id);
+                    let world = self.placement_world();
+                    if let Some(g) = &mut self.ghost {
+                        g.grid_mode = self.grid_mode;
+                        g.update_from_ray(
+                            &ray,
+                            hit,
+                            self.ground.y_level,
+                            &inc_conn,
+                            inc_bounds,
+                            &world.connectors,
+                            &world.collision,
+                        );
                     }
-                } else if self.color_picker.tool == ActiveTool::Select {
-                    self.selected = None;
+                    self.refresh_ghost();
                 }
             }
 
-            if response.dragged_by(egui::PointerButton::Primary) {
+            if response.clicked_by(egui::PointerButton::Primary)
+                && let Some(pos) = response.interact_pointer_pos()
+                && rect.width() > 0.0
+                && rect.height() > 0.0
+            {
+                if self.ghost.is_some() {
+                    self.commit_ghost();
+                } else {
+                    let ndc_x = ((pos.x - rect.left()) / rect.width()) * 2.0 - 1.0;
+                    let ndc_y = 1.0 - ((pos.y - rect.top()) / rect.height()) * 2.0;
+                    let aspect = rect.width() / rect.height();
+                    let (_ray, hit) = self.pick_hit_at_ndc(ndc_x, ndc_y, aspect);
+                    if let Some(hit_id) = hit.map(|h| h.placement_id) {
+                        match self.color_picker.tool {
+                            ActiveTool::Select => {
+                                match self.selection.mode {
+                                    SelectionMode::Single => {
+                                        self.selection.select_single(hit_id, shift_held);
+                                    }
+                                    SelectionMode::ByColour => {
+                                        self.selection.select_by_colour(&self.model, hit_id, shift_held);
+                                    }
+                                    SelectionMode::ByType => {
+                                        self.selection.select_by_type(&self.model, hit_id, shift_held);
+                                    }
+                                    SelectionMode::ByConnected => {
+                                        let world = self.placement_world();
+                                        self.selection
+                                            .select_by_connected(hit_id, &world.connectors, shift_held);
+                                    }
+                                }
+                                self.status_message = format!("Selected {} placement(s)", self.selection.len());
+                                self.rebuild_scene();
+                            }
+                            ActiveTool::Paint => {
+                                if let Ok(true) =
+                                    self.color_picker
+                                        .paint_placement(&mut self.model, &mut self.command_stack, hit_id)
+                                {
+                                    self.mark_model_changed();
+                                    self.rebuild_scene();
+                                    self.status_message =
+                                        format!("Painted #{hit_id} with colour {}", self.color_picker.active_color.0);
+                                }
+                            }
+                            ActiveTool::Eyedropper => {
+                                if let Some(col) = self.color_picker.eyedrop_placement(&self.model, hit_id) {
+                                    self.status_message = format!("Picked colour {} from #{hit_id}", col.0);
+                                }
+                            }
+                        }
+                    } else if self.color_picker.tool == ActiveTool::Select && !shift_held {
+                        self.selection.clear();
+                        self.rebuild_scene();
+                    }
+                }
+            }
+
+            // Shift + primary drag performs window (box) selection (#26); normal primary drag orbits.
+            if response.drag_started_by(egui::PointerButton::Primary) && shift_held {
+                self.window_select_start = response.interact_pointer_pos();
+            }
+            if let Some(start) = self.window_select_start {
+                if response.drag_stopped() {
+                    if let Some(end) = response.interact_pointer_pos()
+                        && rect.width() > 0.0
+                        && rect.height() > 0.0
+                    {
+                        let to_ndc = |p: egui::Pos2| {
+                            (
+                                ((p.x - rect.left()) / rect.width()) * 2.0 - 1.0,
+                                1.0 - ((p.y - rect.top()) / rect.height()) * 2.0,
+                            )
+                        };
+                        let aspect = rect.width() / rect.height();
+                        self.selection.select_window(
+                            &self.model,
+                            &self.camera,
+                            aspect,
+                            to_ndc(start),
+                            to_ndc(end),
+                            false,
+                        );
+                        self.status_message = format!("Window selected {} placement(s)", self.selection.len());
+                        self.rebuild_scene();
+                    }
+                    self.window_select_start = None;
+                }
+            } else if response.dragged_by(egui::PointerButton::Primary) {
                 let d = response.drag_delta();
                 self.camera.orbit(-d.x * 0.008, d.y * 0.008);
             }
@@ -593,7 +964,7 @@ mod tests {
         let path = dir.join("model.ldr");
         fs::write(&path, ONE_BRICK).unwrap();
 
-        let mut app = QuickBrickApp::with_library(None, ColorTable::default());
+        let mut app = QuickBrickApp::with_library(None, ColorTable::default(), egui::Context::default());
         app.open_file(&path);
         assert_eq!(app.model.len(), 1);
         let fitted = app.camera;
@@ -614,5 +985,47 @@ mod tests {
         assert!(app.camera.distance > fitted.distance);
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn ghost_moves_keep_meshes_and_placement_world_cached() {
+        let mut app = QuickBrickApp::with_library(None, ColorTable::default(), egui::Context::default());
+        app.load_model_bytes(TWO_BRICKS.as_bytes(), Path::new("two.ldr"), CameraFit::KeepView);
+        let base_instances = app.scene.instances.len();
+        assert_eq!(base_instances, 2);
+
+        app.ghost = Some(GhostPlacement::new("3001.dat".to_owned(), GridMode::MediumPlate));
+        app.refresh_ghost();
+        let mesh_version = app.scene.mesh_version;
+        assert_eq!(app.scene.instances.len(), base_instances + 1);
+
+        let world = app.placement_world();
+        for i in 0..5 {
+            if let Some(g) = &mut app.ghost {
+                g.transform = Affine3A::from_translation(Vec3::new(0.0, -24.0 * (i + 1) as f32, 0.0));
+            }
+            app.refresh_ghost();
+            assert_eq!(
+                app.scene.mesh_version, mesh_version,
+                "ghost moves must not re-create meshes"
+            );
+            assert_eq!(app.scene.instances.len(), base_instances + 1);
+            assert!(Arc::ptr_eq(&world, &app.placement_world()));
+        }
+
+        // Committing uses the colour picker's active colour (#33) and invalidates the cached
+        // placement world.
+        app.color_picker.active_color = ColorId(14);
+        app.commit_ghost();
+        let placed = app.model.placements().last().unwrap();
+        assert_eq!(placed.color, ColorId(14));
+        assert_eq!(placed.transform, app.ghost.as_ref().unwrap().transform);
+        assert!(!Arc::ptr_eq(&world, &app.placement_world()));
+        assert_eq!(app.placement_world().collision.len(), 3);
+
+        // Cancelling the ghost drops its instance.
+        app.ghost = None;
+        app.refresh_ghost();
+        assert_eq!(app.scene.instances.len(), 3);
     }
 }
