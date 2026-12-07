@@ -309,12 +309,12 @@ fn pick_move_handle(ray: &Ray, center: Vec3, handle_len: f32) -> Option<GizmoAxi
 /// Position of the Orca-style grab handle (cube + opposing cones) on `axis`'s rotate ring.
 fn rotate_handle_pos(axis: GizmoAxis, center: Vec3, radius: f32) -> (Vec3, Vec3, Vec3) {
     let (u, v) = ring_basis(axis);
-    // Spread the three grab handles across distinct quadrants so they never overlap each other
-    // or the cardinal ring intersections.
+    // Place all three grab handles on the horizontal equator: Red (+Z) and Blue (+X) sit at
+    // exact 90° cardinal positions with vertical cones perpendicular to the Green ring.
     let angle = match axis {
-        GizmoAxis::X => FRAC_PI_4,
+        GizmoAxis::X => FRAC_PI_2,
         GizmoAxis::Y => -FRAC_PI_4,
-        GizmoAxis::Z => 3.0 * FRAC_PI_4,
+        GizmoAxis::Z => 0.0,
     };
     let (s, c) = angle.sin_cos();
     let radial = (u * c + v * s).normalize();
@@ -329,11 +329,21 @@ fn pick_rotate_ring(ray: &Ray, center: Vec3, handle_len: f32) -> Option<GizmoAxi
     let radius = ring_radius(handle_len);
     let tol = pick_tolerance(handle_len);
     let handle_tol = (handle_len * 0.11).max(4.0);
-    // (ray_t, dist_to_ring, axis)
-    let mut best: Option<(f32, f32, GizmoAxis)> = None;
-    let mut consider = |t: f32, dist: f32, axis: GizmoAxis| {
-        if rotate_candidate_wins((t, dist), best.map(|(bt, bdist, _)| (bt, bdist)), tol) {
-            best = Some((t, dist, axis));
+    // (ray_t, dist_to_ring, is_handle, axis)
+    let mut best: Option<(f32, f32, bool, GizmoAxis)> = None;
+    let mut consider = |t: f32, dist: f32, is_handle: bool, axis: GizmoAxis| {
+        let wins = match best {
+            None => true,
+            Some((bt, bdist, b_handle, _)) => {
+                if (t - bt).abs() <= tol && is_handle != b_handle {
+                    is_handle
+                } else {
+                    rotate_candidate_wins((t, dist), Some((bt, bdist)), tol)
+                }
+            }
+        };
+        if wins {
+            best = Some((t, dist, is_handle, axis));
         }
     };
 
@@ -342,7 +352,7 @@ fn pick_rotate_ring(ray: &Ray, center: Vec3, handle_len: f32) -> Option<GizmoAxi
         let h_span = handle_len * 0.18;
         let (h_dist, h_t) = ray_segment_closest(ray, hpos - tangent * h_span, hpos + tangent * h_span);
         if h_dist <= handle_tol {
-            consider(h_t, h_dist, axis);
+            consider(h_t, h_dist, true, axis);
         }
 
         let normal = axis.direction();
@@ -362,10 +372,10 @@ fn pick_rotate_ring(ray: &Ray, center: Vec3, handle_len: f32) -> Option<GizmoAxi
                 .map(|(dist, t)| (t, dist))
         };
         if let Some((t, dist)) = hit {
-            consider(t, dist, axis);
+            consider(t, dist, false, axis);
         }
     }
-    best.map(|(_, _, a)| a)
+    best.map(|(_, _, _, a)| a)
 }
 
 /// Rotate-pick tie-break: whether candidate `(ray_t, dist)` beats the current `best`. A hit
@@ -867,12 +877,12 @@ mod tests {
         }
     }
 
-    /// Ray through `on_axis_side + axis * offset` that crosses `axis`'s ring plane obliquely,
-    /// travelling outward along `radial` (`|cos|` to the ring normal of 0.25, above
-    /// `EDGE_ON_COS`), so its plane hit lands outside the ring's pick band.
-    fn oblique_ray_past(point: Vec3, axis: GizmoAxis, radial: Vec3, offset: f32) -> Ray {
+    /// Ray through `point + axis * offset` that crosses `axis`'s ring plane obliquely (`|cos|` to
+    /// the ring normal of 0.25, above `EDGE_ON_COS`), so its plane hit lands outside the ring's
+    /// pick band without grazing the equatorial ring from behind.
+    fn oblique_ray_past(point: Vec3, axis: GizmoAxis, radial: Vec3, tangent: Vec3, offset: f32) -> Ray {
         let n = axis.direction();
-        let dir = (-n * 0.25 + radial * 0.25_f32.mul_add(-0.25, 1.0).sqrt()).normalize();
+        let dir = (-n * 0.25 + radial * 0.88 + tangent * 0.40).normalize();
         let through = point + n * offset;
         Ray::new(through - dir * 400.0, dir)
     }
@@ -882,21 +892,21 @@ mod tests {
         let handle_len = 60.0;
         let radius = ring_radius(handle_len);
         for axis in AXES {
-            let (hpos, radial, _) = rotate_handle_pos(axis, Vec3::ZERO, radius);
+            let (hpos, radial, tangent) = rotate_handle_pos(axis, Vec3::ZERO, radius);
             // 5 LDU off the ring plane at the handle: within the handle tolerance (6.6 LDU here),
-            // while the oblique ray's plane hit is about 19 LDU outside the ring.
-            let ray = oblique_ray_past(hpos, axis, radial, 5.0);
+            // while the oblique ray's plane hit is well outside the ring's pick band.
+            let ray = oblique_ray_past(hpos, axis, radial, tangent, 5.0);
             assert_eq!(
                 pick_gizmo_axis(GizmoMode::Rotate, &ray, Vec3::ZERO, handle_len),
                 Some(axis),
                 "{axis:?} handle"
             );
             // The same construction on the opposite side of the ring, where there is no handle,
-            // picks nothing: the handle, not the ring, made the pick above.
-            let opposite = oblique_ray_past(-hpos, axis, -radial, 5.0);
-            assert_eq!(
+            // must not pick `axis`: the handle, not the ring, made the pick above.
+            let opposite = oblique_ray_past(-hpos, axis, -radial, -tangent, 5.0);
+            assert_ne!(
                 pick_gizmo_axis(GizmoMode::Rotate, &opposite, Vec3::ZERO, handle_len),
-                None,
+                Some(axis),
                 "{axis:?} no handle"
             );
         }

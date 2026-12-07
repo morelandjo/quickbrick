@@ -1744,7 +1744,6 @@ impl eframe::App for QuickBrickApp {
             });
         });
 
-        self.show_prompt(ui.ctx());
         self.updater.ui_banner(ui);
 
         if let Some(snap) = self.pending_recovery.first() {
@@ -1784,107 +1783,148 @@ impl eframe::App for QuickBrickApp {
             }
         }
 
-        egui::Panel::left("parts").show(ui, |ui| {
-            if self.library.is_none() {
-                self.library_setup.ui_contents(ui);
-            } else if let Some(picked_part) = self.palette.ui(ui, self.library.as_ref(), &mut self.thumbnails) {
-                self.ghost = Some(GhostPlacement::new(picked_part.clone(), self.grid_mode));
-                self.status_message = format!("Placing {picked_part} (R: rotate 90°, Esc: cancel)");
-                self.rebuild_scene();
-            }
-        });
-
-        self.library_setup.ui_window(ui.ctx());
-        self.updater.ui_windows(ui.ctx());
-        self.ui_path_prompt(ui.ctx());
-
-        egui::Panel::right("properties").show(ui, |ui| {
-            let prev_picker_tool = self.color_picker.tool;
-            // Parts in the current context: the ghost, else the selection in model order.
-            let context_parts: Vec<String> = if let Some(g) = self.ghost.as_ref() {
-                vec![g.part_id.clone()]
-            } else {
-                self.model
-                    .placements()
-                    .iter()
-                    .filter(|p| self.selection.contains(p.id))
-                    .map(|p| p.part.as_str().to_owned())
-                    .collect()
-            };
-            let mut fixed_flags: HashMap<String, bool> = HashMap::new();
-            for part in &context_parts {
-                if !fixed_flags.contains_key(part) {
-                    let fixed = !self.is_part_recolourable(part);
-                    fixed_flags.insert(part.clone(), fixed);
+        egui::Panel::left("parts")
+            .default_size(240.0)
+            .min_size(200.0)
+            .show(ui, |ui| {
+                if self.library.is_none() {
+                    self.library_setup.ui_contents(ui);
+                } else if let Some(picked_part) = self.palette.ui(ui, self.library.as_ref(), &mut self.thumbnails) {
+                    self.ghost = Some(GhostPlacement::new(picked_part.clone(), self.grid_mode));
+                    self.status_message = format!("Placing {picked_part} (R: rotate 90°, Esc: cancel)");
+                    self.rebuild_scene();
                 }
-            }
-            let fixed_count = context_parts
-                .iter()
-                .filter(|p| fixed_flags.get(*p).copied().unwrap_or(false))
-                .count();
-            let context_count = context_parts.len();
-            // Catalogue context prefers the first recolourable part so a sticker does not hide it.
-            let context_part: Option<String> = context_parts
-                .iter()
-                .find(|p| !fixed_flags.get(*p).copied().unwrap_or(false))
-                .or_else(|| context_parts.first())
-                .cloned();
-            let allowed_colors: Option<Vec<ColorId>> =
-                if let (Some(cat), Some(part_id)) = (&self.color_catalog, context_part.as_deref()) {
-                    let keywords: &[String] = self
-                        .library
-                        .as_ref()
-                        .and_then(|idx| idx.get(part_id))
-                        .map_or(&[], |e| e.keywords.as_slice());
-                    cat.colors_for_part(part_id, keywords).map(<[ColorId]>::to_vec)
+            });
+
+        egui::Panel::right("properties")
+            .default_size(260.0)
+            .min_size(240.0)
+            .max_size(320.0)
+            .show(ui, |ui| {
+                let prev_picker_tool = self.color_picker.tool;
+                // Parts in the current context: the ghost, else the selection in model order.
+                let context_parts: Vec<String> = if let Some(g) = self.ghost.as_ref() {
+                    vec![g.part_id.clone()]
                 } else {
-                    None
+                    self.model
+                        .placements()
+                        .iter()
+                        .filter(|p| self.selection.contains(p.id))
+                        .map(|p| p.part.as_str().to_owned())
+                        .collect()
                 };
-            let catalog_ui = ColorCatalogUi {
-                loaded: self.color_catalog.is_some(),
-                downloading: self.color_catalog_rx.is_some(),
-                error: self.color_catalog_error.as_deref(),
-                context_part: context_part.as_deref(),
-                fixed_count,
-                context_count,
-                allowed_colors: allowed_colors.as_deref(),
-            };
-            let want_catalog_download = self.color_picker.ui(ui, &self.colors, &catalog_ui);
-            if want_catalog_download {
-                self.start_color_catalog_download(ui.ctx().clone());
-            }
-            if self.color_picker.tool != prev_picker_tool {
-                match self.color_picker.tool {
-                    ActiveTool::Select => self.set_tool(ViewportTool::Select),
-                    ActiveTool::Paint => self.set_tool(ViewportTool::Paint),
-                    ActiveTool::Eyedropper => self.set_tool(ViewportTool::Eyedropper),
-                }
-            }
-            ui.separator();
-            ui.heading("Selection");
-            ui.horizontal_wrapped(|ui| {
-                ui.selectable_value(&mut self.selection.mode, SelectionMode::Single, "Click");
-                ui.selectable_value(&mut self.selection.mode, SelectionMode::ByColour, "Colour");
-                ui.selectable_value(&mut self.selection.mode, SelectionMode::ByType, "Type");
-                ui.selectable_value(&mut self.selection.mode, SelectionMode::ByConnected, "Connected");
+
+                // Fixed-height Part header so selecting/deselecting never shifts controls below.
+                let (header, subline) = if let Some(first_part) = context_parts.first() {
+                    let all_same = context_parts.iter().all(|p| p.eq_ignore_ascii_case(first_part));
+                    let part_num = first_part.strip_suffix(".dat").unwrap_or(first_part);
+                    let header = if self.ghost.is_some() {
+                        format!("Placing: {part_num}")
+                    } else if context_parts.len() == 1 {
+                        format!("Part: {part_num}")
+                    } else if all_same {
+                        format!("Part: {part_num} (×{})", context_parts.len())
+                    } else {
+                        format!("{} parts ({part_num}, …)", context_parts.len())
+                    };
+                    let desc = if all_same {
+                        self.library
+                            .as_ref()
+                            .and_then(|idx| idx.get(first_part))
+                            .map(|e| e.description.clone())
+                            .unwrap_or_default()
+                    } else {
+                        "Multiple part types selected".to_owned()
+                    };
+                    (header, desc)
+                } else {
+                    ("Part: —".to_owned(), "No part selected".to_owned())
+                };
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), 44.0),
+                    egui::Layout::top_down(egui::Align::LEFT),
+                    |ui| {
+                        ui.add(egui::Label::new(egui::RichText::new(&header).heading()).truncate());
+                        let sub_resp =
+                            ui.add(egui::Label::new(egui::RichText::new(&subline).small().weak()).truncate());
+                        if !subline.is_empty() && subline != "No part selected" {
+                            sub_resp.on_hover_text(&subline);
+                        }
+                    },
+                );
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .id_salt("properties_panel_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let mut fixed_flags: HashMap<String, bool> = HashMap::new();
+                        for part in &context_parts {
+                            if !fixed_flags.contains_key(part) {
+                                let fixed = !self.is_part_recolourable(part);
+                                fixed_flags.insert(part.clone(), fixed);
+                            }
+                        }
+                        let fixed_count = context_parts
+                            .iter()
+                            .filter(|p| fixed_flags.get(*p).copied().unwrap_or(false))
+                            .count();
+                        let context_count = context_parts.len();
+                        // Catalogue context prefers the first recolourable part so a sticker does not hide it.
+                        let context_part: Option<String> = context_parts
+                            .iter()
+                            .find(|p| !fixed_flags.get(*p).copied().unwrap_or(false))
+                            .or_else(|| context_parts.first())
+                            .cloned();
+                        let allowed_colors: Option<Vec<ColorId>> =
+                            if let (Some(cat), Some(part_id)) = (&self.color_catalog, context_part.as_deref()) {
+                                let keywords: &[String] = self
+                                    .library
+                                    .as_ref()
+                                    .and_then(|idx| idx.get(part_id))
+                                    .map_or(&[], |e| e.keywords.as_slice());
+                                cat.colors_for_part(part_id, keywords).map(<[ColorId]>::to_vec)
+                            } else {
+                                None
+                            };
+                        let catalog_ui = ColorCatalogUi {
+                            loaded: self.color_catalog.is_some(),
+                            downloading: self.color_catalog_rx.is_some(),
+                            error: self.color_catalog_error.as_deref(),
+                            context_part: context_part.as_deref(),
+                            fixed_count,
+                            context_count,
+                            allowed_colors: allowed_colors.as_deref(),
+                        };
+                        let want_catalog_download = self.color_picker.ui(ui, &self.colors, &catalog_ui);
+                        if want_catalog_download {
+                            self.start_color_catalog_download(ui.ctx().clone());
+                        }
+                        if self.color_picker.tool != prev_picker_tool {
+                            match self.color_picker.tool {
+                                ActiveTool::Select => self.set_tool(ViewportTool::Select),
+                                ActiveTool::Paint => self.set_tool(ViewportTool::Paint),
+                                ActiveTool::Eyedropper => self.set_tool(ViewportTool::Eyedropper),
+                            }
+                        }
+                        ui.separator();
+                        ui.label(format!(
+                            "Selected: {} of {} placement(s)",
+                            self.selection.len(),
+                            self.model.len()
+                        ));
+                        ui.separator();
+                        ui.heading("Grid & Camera");
+                        ui.horizontal_wrapped(|ui| {
+                            ui.selectable_value(&mut self.grid_mode, GridMode::Coarse, "Coarse");
+                            ui.selectable_value(&mut self.grid_mode, GridMode::Medium, "Med");
+                            ui.selectable_value(&mut self.grid_mode, GridMode::MediumPlate, "Plate");
+                            ui.selectable_value(&mut self.grid_mode, GridMode::Fine, "Fine");
+                        });
+                        ui.label(format!("Distance: {:.0} LDU", self.camera.distance));
+                        ui.label("Left-drag: orbit | Shift-drag: box select");
+                        ui.label("Right-drag: pan | Scroll: zoom");
+                    });
             });
-            ui.label(format!(
-                "Selected: {} of {} placement(s)",
-                self.selection.len(),
-                self.model.len()
-            ));
-            ui.separator();
-            ui.heading("Grid & Camera");
-            ui.horizontal_wrapped(|ui| {
-                ui.selectable_value(&mut self.grid_mode, GridMode::Coarse, "Coarse");
-                ui.selectable_value(&mut self.grid_mode, GridMode::Medium, "Med");
-                ui.selectable_value(&mut self.grid_mode, GridMode::MediumPlate, "Plate");
-                ui.selectable_value(&mut self.grid_mode, GridMode::Fine, "Fine");
-            });
-            ui.label(format!("Distance: {:.0} LDU", self.camera.distance));
-            ui.label("Left-drag: orbit | Shift-drag: box select");
-            ui.label("Right-drag: pan | Scroll: zoom");
-        });
 
         // Keyboard shortcuts (guarded so text inputs keep typing/editing keys).
         let typing = ui.ctx().egui_wants_keyboard_input();
@@ -2274,9 +2314,13 @@ impl eframe::App for QuickBrickApp {
                 painter.galley(badge_pos + egui::Vec2::new(6.0, 3.0), galley, egui::Color32::WHITE);
             }
 
-            // Translucent Blender-style Tool rail (left edge) & View bar (top right).
-            if let Some(tool) = show_tool_rail(ui.ctx(), rect, self.viewport_tool) {
+            // Translucent Blender-style Tool rail (left edge, with Select mode pullout) & View bar (bottom left).
+            let (clicked_tool, clicked_sel) = show_tool_rail(ui.ctx(), rect, self.viewport_tool, self.selection.mode);
+            if let Some(tool) = clicked_tool {
                 self.set_tool(tool);
+            }
+            if let Some(mode) = clicked_sel {
+                self.selection.mode = mode;
             }
             if let Some(view_act) = show_view_bar(ui.ctx(), rect, &self.camera, self.ground.mode) {
                 match view_act {
@@ -2298,6 +2342,13 @@ impl eframe::App for QuickBrickApp {
                 }
             }
         });
+
+        // Floating dialogs drawn after the viewport HUD so they always sit in front of the
+        // Tool rail and View bar.
+        self.library_setup.ui_window(ui.ctx());
+        self.updater.ui_windows(ui.ctx());
+        self.ui_path_prompt(ui.ctx());
+        self.show_prompt(ui.ctx());
     }
 }
 

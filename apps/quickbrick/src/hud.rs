@@ -1,5 +1,6 @@
 //! Translucent viewport HUD overlays: Blender-style left-edge tool rail and top-right view bar.
 
+use crate::selection::SelectionMode;
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 use quickbrick_render::{Camera, CameraPreset, GroundMode, Projection};
 
@@ -59,10 +60,105 @@ const BTN_ACTIVE: Color32 = Color32::from_rgba_premultiplied(56, 189, 248, 210);
 const ICON_IDLE: Color32 = Color32::from_rgb(225, 232, 240);
 const ICON_ACTIVE: Color32 = Color32::from_rgb(15, 23, 34);
 
-/// Render the Blender-style vertical Tool rail anchored at the top-left of `viewport_rect`.
-/// Returns `Some(tool)` when the user clicks a tool button.
-pub fn show_tool_rail(ctx: &egui::Context, viewport_rect: Rect, active: ViewportTool) -> Option<ViewportTool> {
-    let mut clicked = None;
+/// Cached GPU textures for the Nano Banana toolbar & selection-pullout icons.
+#[derive(Clone)]
+struct ToolIconTextures {
+    rotate: Option<egui::TextureHandle>,
+    paint: Option<egui::TextureHandle>,
+    eyedropper: Option<egui::TextureHandle>,
+    select_click: Option<egui::TextureHandle>,
+    select_colour: Option<egui::TextureHandle>,
+    select_type: Option<egui::TextureHandle>,
+    select_connected: Option<egui::TextureHandle>,
+}
+
+impl ToolIconTextures {
+    fn get_or_load(ctx: &egui::Context) -> Self {
+        let id = egui::Id::unique("quickbrick_hud_tool_icons");
+        if let Some(cached) = ctx.data(|d| d.get_temp::<Self>(id)) {
+            return cached;
+        }
+        let loaded = Self {
+            rotate: load_icon_texture(ctx, "hud-icon-rotate", include_bytes!("../assets/icon_rotate.png")),
+            paint: load_icon_texture(ctx, "hud-icon-paint", include_bytes!("../assets/icon_paint.png")),
+            eyedropper: load_icon_texture(
+                ctx,
+                "hud-icon-eyedropper",
+                include_bytes!("../assets/icon_eyedropper.png"),
+            ),
+            select_click: load_icon_texture(
+                ctx,
+                "hud-icon-select-click",
+                include_bytes!("../assets/icon_select_click.png"),
+            ),
+            select_colour: load_icon_texture(
+                ctx,
+                "hud-icon-select-colour",
+                include_bytes!("../assets/icon_select_colour.png"),
+            ),
+            select_type: load_icon_texture(
+                ctx,
+                "hud-icon-select-type",
+                include_bytes!("../assets/icon_select_type.png"),
+            ),
+            select_connected: load_icon_texture(
+                ctx,
+                "hud-icon-select-connected",
+                include_bytes!("../assets/icon_select_connected.png"),
+            ),
+        };
+        ctx.data_mut(|d| d.insert_temp(id, loaded.clone()));
+        loaded
+    }
+
+    fn for_tool(&self, tool: ViewportTool) -> Option<&egui::TextureHandle> {
+        match tool {
+            ViewportTool::Rotate => self.rotate.as_ref(),
+            ViewportTool::Paint => self.paint.as_ref(),
+            ViewportTool::Eyedropper => self.eyedropper.as_ref(),
+            ViewportTool::Select | ViewportTool::Move => None,
+        }
+    }
+
+    fn for_selection_mode(&self, mode: SelectionMode) -> Option<&egui::TextureHandle> {
+        match mode {
+            SelectionMode::Single => self.select_click.as_ref(),
+            SelectionMode::ByColour => self.select_colour.as_ref(),
+            SelectionMode::ByType => self.select_type.as_ref(),
+            SelectionMode::ByConnected => self.select_connected.as_ref(),
+        }
+    }
+}
+
+fn load_icon_texture(ctx: &egui::Context, name: &str, png_bytes: &[u8]) -> Option<egui::TextureHandle> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let bytes = &buf[..info.buffer_size()];
+    let image = match info.color_type {
+        png::ColorType::Rgba => {
+            egui::ColorImage::from_rgba_unmultiplied([info.width as usize, info.height as usize], bytes)
+        }
+        png::ColorType::Rgb => egui::ColorImage::from_rgb([info.width as usize, info.height as usize], bytes),
+        _ => return None,
+    };
+    Some(ctx.load_texture(name, image, egui::TextureOptions::LINEAR))
+}
+
+/// Render the Blender-style vertical Tool rail anchored at the top-left of `viewport_rect`,
+/// plus a horizontal selection-mode pullout beside **Select** when Select is active.
+/// Returns `(clicked_tool, clicked_selection_mode)`.
+pub fn show_tool_rail(
+    ctx: &egui::Context,
+    viewport_rect: Rect,
+    active: ViewportTool,
+    selection_mode: SelectionMode,
+) -> (Option<ViewportTool>, Option<SelectionMode>) {
+    let icons = ToolIconTextures::get_or_load(ctx);
+    let mut clicked_tool = None;
+    let mut clicked_sel = None;
     let frame = egui::Frame::NONE
         .fill(HUD_BG)
         .stroke(Stroke::new(1.0, HUD_BORDER))
@@ -71,7 +167,7 @@ pub fn show_tool_rail(ctx: &egui::Context, viewport_rect: Rect, active: Viewport
 
     egui::Area::new(egui::Id::unique("viewport_tool_rail"))
         .fixed_pos(viewport_rect.left_top() + Vec2::new(12.0, 12.0))
-        .order(egui::Order::Foreground)
+        .order(egui::Order::Middle)
         .interactable(true)
         .show(ctx, |ui| {
             frame.show(ui, |ui| {
@@ -80,15 +176,56 @@ pub fn show_tool_rail(ctx: &egui::Context, viewport_rect: Rect, active: Viewport
                     let is_active = tool == active;
                     let tip = format!("{} ({})", tool.label(), tool.shortcut());
                     if icon_button(ui, Vec2::splat(32.0), is_active, &tip, |p, r, c| {
-                        draw_tool_glyph(p, r, tool, c);
+                        if let Some(tex) = icons.for_tool(tool) {
+                            let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+                            p.image(tex.id(), r.expand(1.5), uv, c);
+                        } else {
+                            draw_tool_glyph(p, r, tool, c);
+                        }
                     }) {
-                        clicked = Some(tool);
+                        clicked_tool = Some(tool);
                     }
                 }
             });
         });
 
-    clicked
+    if active == ViewportTool::Select {
+        let pullout_frame = egui::Frame::NONE
+            .fill(HUD_BG)
+            .stroke(Stroke::new(1.0, HUD_BORDER))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(egui::Margin::same(6));
+        // Docked horizontally right beside the top Select button (12 + 44 + 6 = 62px from left).
+        egui::Area::new(egui::Id::unique("viewport_select_pullout"))
+            .fixed_pos(viewport_rect.left_top() + Vec2::new(62.0, 12.0))
+            .order(egui::Order::Middle)
+            .interactable(true)
+            .show(ctx, |ui| {
+                pullout_frame.show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 0.0);
+                        for (mode, tip) in [
+                            (SelectionMode::Single, "Select: Click (Single part)"),
+                            (SelectionMode::ByColour, "Select: By Colour"),
+                            (SelectionMode::ByType, "Select: By Part Type"),
+                            (SelectionMode::ByConnected, "Select: Connected Assembly"),
+                        ] {
+                            let is_active = mode == selection_mode;
+                            if icon_button(ui, Vec2::splat(32.0), is_active, tip, |p, r, c| {
+                                if let Some(tex) = icons.for_selection_mode(mode) {
+                                    let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+                                    p.image(tex.id(), r.expand(1.5), uv, c);
+                                }
+                            }) {
+                                clicked_sel = Some(mode);
+                            }
+                        }
+                    });
+                });
+            });
+    }
+
+    (clicked_tool, clicked_sel)
 }
 
 /// Height of the single-row View bar (28px icons + 10px vertical margin + 12px bottom inset).
@@ -145,7 +282,7 @@ pub fn show_view_bar(
             viewport_rect.left() + VIEW_BAR_LEFT,
             (viewport_rect.bottom() - VIEW_BAR_BOTTOM_OFFSET).max(viewport_rect.top() + 12.0),
         ))
-        .order(egui::Order::Foreground)
+        .order(egui::Order::Middle)
         .interactable(true)
         .show(ctx, |ui| {
             frame.show(ui, |ui| {
