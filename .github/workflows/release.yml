@@ -54,7 +54,7 @@ jobs:
           - target: x86_64-apple-darwin
             arch: x86_64
     # Both architectures build on an Apple-silicon runner; x86_64 is cross-compiled.
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install pinned Rust toolchain and target
