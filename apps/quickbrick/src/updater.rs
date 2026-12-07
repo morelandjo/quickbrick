@@ -1003,6 +1003,8 @@ mod tests {
         Some(p.to_path_buf())
     }
 
+    // Unix paths: self-update is Linux-only, and "/home/..." is not absolute on Windows.
+    #[cfg(unix)]
     #[test]
     fn self_update_target_path_decision() {
         let home = Some(OsStr::new("/home/u"));
