@@ -1,7 +1,35 @@
 //! Undoable clipboard (copy, cut, paste), clone, delete, and nudge operations (issue #28).
 
 use crate::selection::SelectionState;
+use eframe::egui;
 use quickbrick_core::{Affine3A, Command, CommandError, CommandStack, Model, Placement, PlacementId, Vec3};
+
+/// Text written to the OS clipboard on copy/cut. egui-winit only emits [`egui::Event::Paste`]
+/// for `Ctrl+V` when the OS clipboard holds text, so this marker makes a later paste arrive;
+/// the pasted parts always come from the in-app [`Clipboard`], whatever the text is.
+pub const OS_CLIPBOARD_MARKER: &str = "quickbrick-parts";
+
+/// Clipboard action requested by an egui input event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipboardAction {
+    Copy,
+    Cut,
+    Paste,
+}
+
+/// Map an egui input event to a clipboard action.
+///
+/// With egui-winit's default `clipboard_shortcuts`, `Ctrl/Cmd+C/X/V` arrive as
+/// [`egui::Event::Copy`], [`egui::Event::Cut`] and [`egui::Event::Paste`] (or
+/// [`egui::Event::PasteImage`] when the OS clipboard holds only an image), never as key events.
+pub fn clipboard_action(event: &egui::Event) -> Option<ClipboardAction> {
+    match event {
+        egui::Event::Copy => Some(ClipboardAction::Copy),
+        egui::Event::Cut => Some(ClipboardAction::Cut),
+        egui::Event::Paste(_) | egui::Event::PasteImage(_) => Some(ClipboardAction::Paste),
+        _ => None,
+    }
+}
 
 /// In-app clipboard holding copied placements with their relative transforms and colours.
 #[derive(Debug, Clone, Default)]
@@ -235,5 +263,26 @@ mod tests {
         assert!(model.is_empty());
         assert!(stack.undo(&mut model).unwrap());
         assert_eq!(model.len(), 2);
+    }
+
+    #[test]
+    fn clipboard_events_map_to_actions() {
+        assert_eq!(clipboard_action(&egui::Event::Copy), Some(ClipboardAction::Copy));
+        assert_eq!(clipboard_action(&egui::Event::Cut), Some(ClipboardAction::Cut));
+        assert_eq!(
+            clipboard_action(&egui::Event::Paste("anything".to_owned())),
+            Some(ClipboardAction::Paste)
+        );
+        assert_eq!(clipboard_action(&egui::Event::Text("v".to_owned())), None);
+        assert_eq!(
+            clipboard_action(&egui::Event::Key {
+                key: egui::Key::V,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            }),
+            None
+        );
     }
 }

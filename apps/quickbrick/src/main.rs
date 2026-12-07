@@ -13,7 +13,10 @@ mod thumbnails;
 mod viewport;
 mod watcher;
 
-use clipboard::{Clipboard, clone_selection, delete_selection, nudge_selection, select_all};
+use clipboard::{
+    Clipboard, ClipboardAction, OS_CLIPBOARD_MARKER, clipboard_action, clone_selection, delete_selection,
+    nudge_selection, select_all,
+};
 use color_picker::{ActiveTool, ColorPickerState};
 use eframe::egui;
 use eframe::egui_wgpu;
@@ -105,6 +108,9 @@ struct QuickBrickApp {
     clipboard: Clipboard,
     gizmo: GizmoState,
     window_select_start: Option<egui::Pos2>,
+    /// Set when `Esc` cancelled a gizmo drag while the primary button was still held: the rest
+    /// of that press is ignored instead of turning into a camera orbit.
+    suppress_primary_drag: bool,
     ghost: Option<GhostPlacement>,
     grid_mode: GridMode,
     color_picker: ColorPickerState,
@@ -131,6 +137,9 @@ struct QuickBrickApp {
     /// Cached world connectors and collision world; `None` after a model change.
     placement_world: Option<Arc<PlacementWorld>>,
     watcher: Option<FileWatcher>,
+    /// File the current model was loaded from; `Ctrl+S` saves only here (never to whatever is
+    /// typed in the Open path box).
+    loaded_path: Option<PathBuf>,
     open_path_input: String,
     status_message: String,
 }
@@ -169,6 +178,7 @@ impl QuickBrickApp {
             clipboard: Clipboard::default(),
             gizmo: GizmoState::default(),
             window_select_start: None,
+            suppress_primary_drag: false,
             ghost: None,
             grid_mode: GridMode::MediumPlate,
             color_picker: ColorPickerState::default(),
@@ -189,6 +199,7 @@ impl QuickBrickApp {
             part_geometry: HashMap::new(),
             placement_world: None,
             watcher: None,
+            loaded_path: None,
             open_path_input: String::new(),
             status_message: "Ready (pick a part from the palette or open an .mpd/.ldr file)".to_owned(),
         }
@@ -212,10 +223,14 @@ impl QuickBrickApp {
             Ok(model) => {
                 self.model = model;
                 // Placement IDs restart at 1 in a loaded model, so old undo entries, the
-                // selection and any in-progress ghost would refer to unrelated parts.
+                // selection, any in-progress ghost and any gizmo drag (whose start transforms
+                // name placement IDs) would refer to unrelated parts.
                 self.command_stack.clear();
                 self.selection.clear();
                 self.ghost = None;
+                self.gizmo.drag = None;
+                self.gizmo.hovered_axis = None;
+                self.loaded_path = Some(path.to_path_buf());
                 self.mark_model_changed();
                 let bounds = self.rebuild_scene();
                 self.ground.follow_model_bounds(bounds);
@@ -607,19 +622,23 @@ impl QuickBrickApp {
         }
     }
 
-    fn action_copy(&mut self) {
+    /// Copy the selection into the in-app clipboard and put [`OS_CLIPBOARD_MARKER`] on the OS
+    /// clipboard so a later `Ctrl+V` arrives as an `Event::Paste`.
+    fn action_copy(&mut self, ctx: &egui::Context) {
         let n = self.clipboard.copy(&self.model, &self.selection);
         if n > 0 {
+            ctx.copy_text(OS_CLIPBOARD_MARKER.to_owned());
             self.status_message = format!("Copied {n} placement(s)");
         }
     }
 
-    fn action_cut(&mut self) {
+    fn action_cut(&mut self, ctx: &egui::Context) {
         if let Ok(n) = self
             .clipboard
             .cut(&mut self.model, &mut self.command_stack, &mut self.selection)
             && n > 0
         {
+            ctx.copy_text(OS_CLIPBOARD_MARKER.to_owned());
             self.mark_model_changed();
             self.rebuild_scene();
             self.status_message = format!("Cut {n} placement(s)");
@@ -666,19 +685,23 @@ impl QuickBrickApp {
         }
     }
 
+    /// Save the model to the file it was loaded from. Does nothing (beyond a status message) when
+    /// no file is loaded.
     fn action_save(&mut self) {
-        let target = self.watcher.as_ref().map(|w| w.path().to_path_buf()).or_else(|| {
-            let s = self.open_path_input.trim();
-            (!s.is_empty()).then(|| PathBuf::from(s))
-        });
-        let Some(path) = target else {
-            self.status_message = "Save failed: enter a file path in File -> Open first".to_owned();
+        let Some(path) = self.loaded_path.clone() else {
+            self.status_message = "Nothing to save to: open a file first (File -> Open)".to_owned();
             return;
         };
         let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("model.mpd");
         let text = save_model_mpd(&self.model, name);
-        match fs::write(&path, text) {
+        match fs::write(&path, &text) {
             Ok(()) => {
+                // Our own write must not look like an external edit to the live-reload watcher.
+                if let Some(watcher) = &mut self.watcher
+                    && watcher.path() == path
+                {
+                    watcher.acknowledge_write(text.as_bytes());
+                }
                 self.status_message = format!("Saved {} ({} placement(s))", path.display(), self.model.len());
             }
             Err(err) => {
@@ -776,10 +799,10 @@ impl eframe::App for QuickBrickApp {
                     ui.separator();
                     let has_sel = self.selection.len() > 0;
                     if ui.add_enabled(has_sel, egui::Button::new("Cut (Ctrl+X)")).clicked() {
-                        self.action_cut();
+                        self.action_cut(ui.ctx());
                     }
                     if ui.add_enabled(has_sel, egui::Button::new("Copy (Ctrl+C)")).clicked() {
-                        self.action_copy();
+                        self.action_copy(ui.ctx());
                     }
                     if ui
                         .add_enabled(!self.clipboard.is_empty(), egui::Button::new("Paste (Ctrl+V)"))
@@ -887,8 +910,25 @@ impl eframe::App for QuickBrickApp {
         if !typing {
             let cmd_held = ui.input(|i| i.modifiers.command);
             let shift_held_kb = ui.input(|i| i.modifiers.shift);
+            // Model-mutating shortcuts are ignored mid-drag so they cannot interleave with the
+            // gizmo's preview transforms (which are only committed on release).
+            let dragging = self.gizmo.drag.is_some();
 
-            if cmd_held && ui.input(|i| i.key_pressed(egui::Key::Z)) {
+            // Ctrl/Cmd+C/X/V arrive as clipboard events, never as key presses (egui-winit).
+            let clip_actions: Vec<ClipboardAction> =
+                ui.input(|i| i.events.iter().filter_map(clipboard_action).collect());
+            for action in clip_actions {
+                match action {
+                    ClipboardAction::Copy => self.action_copy(ui.ctx()),
+                    ClipboardAction::Cut if !dragging => self.action_cut(ui.ctx()),
+                    ClipboardAction::Paste if !dragging => self.action_paste(),
+                    ClipboardAction::Cut | ClipboardAction::Paste => {}
+                }
+            }
+
+            if dragging && cmd_held && ui.input(|i| i.key_pressed(egui::Key::Z) || i.key_pressed(egui::Key::Y)) {
+                // Undo/redo mid-drag would fight the preview transforms.
+            } else if cmd_held && ui.input(|i| i.key_pressed(egui::Key::Z)) {
                 if shift_held_kb {
                     self.redo();
                 } else {
@@ -896,18 +936,12 @@ impl eframe::App for QuickBrickApp {
                 }
             } else if cmd_held && ui.input(|i| i.key_pressed(egui::Key::Y)) {
                 self.redo();
-            } else if cmd_held && ui.input(|i| i.key_pressed(egui::Key::C)) {
-                self.action_copy();
-            } else if cmd_held && ui.input(|i| i.key_pressed(egui::Key::X)) {
-                self.action_cut();
-            } else if cmd_held && ui.input(|i| i.key_pressed(egui::Key::V)) {
-                self.action_paste();
-            } else if cmd_held && ui.input(|i| i.key_pressed(egui::Key::D)) {
+            } else if !dragging && cmd_held && ui.input(|i| i.key_pressed(egui::Key::D)) {
                 self.action_clone();
             } else if cmd_held && ui.input(|i| i.key_pressed(egui::Key::A)) {
                 select_all(&self.model, &mut self.selection);
                 self.rebuild_scene();
-            } else if cmd_held && ui.input(|i| i.key_pressed(egui::Key::S)) {
+            } else if !dragging && cmd_held && ui.input(|i| i.key_pressed(egui::Key::S)) {
                 self.action_save();
             } else if cmd_held && ui.input(|i| i.key_pressed(egui::Key::G)) {
                 self.grid_mode = match self.grid_mode {
@@ -922,11 +956,13 @@ impl eframe::App for QuickBrickApp {
                     GroundMode::Baseplate => GroundMode::Hidden,
                     GroundMode::Hidden => GroundMode::Grid,
                 };
-            } else if ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace)) {
+            } else if !dragging && ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
+            {
                 self.action_delete();
             } else if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                 if self.gizmo.drag.is_some() {
                     self.gizmo.cancel_drag(&mut self.model);
+                    self.suppress_primary_drag = ui.input(|i| i.pointer.primary_down());
                     self.rebuild_scene();
                 } else if self.ghost.is_some() {
                     self.ghost = None;
@@ -951,7 +987,7 @@ impl eframe::App for QuickBrickApp {
                 if let Some((min, max)) = self.rebuild_scene() {
                     self.camera.fit_to_bounds(min, max, 16.0 / 10.0);
                 }
-            } else if self.selection.len() > 0 {
+            } else if !dragging && self.selection.len() > 0 {
                 let (h, v) = self.grid_mode.steps();
                 let nudge = if ui.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
                     Some(Vec3::new(h, 0.0, 0.0))
@@ -986,6 +1022,9 @@ impl eframe::App for QuickBrickApp {
             let avail = ui.available_size();
             let (rect, response) = ui.allocate_exact_size(avail, egui::Sense::click_and_drag());
             let shift_held = ui.input(|i| i.modifiers.shift);
+            if self.suppress_primary_drag && !ui.input(|i| i.pointer.primary_down()) {
+                self.suppress_primary_drag = false;
+            }
 
             // Live ghost part preview following the cursor (#25).
             if self.ghost.is_some()
@@ -1145,7 +1184,7 @@ impl eframe::App for QuickBrickApp {
                     }
                     self.window_select_start = None;
                 }
-            } else if response.dragged_by(egui::PointerButton::Primary) {
+            } else if response.dragged_by(egui::PointerButton::Primary) && !self.suppress_primary_drag {
                 let d = response.drag_delta();
                 self.camera.orbit(-d.x * 0.008, d.y * 0.008);
             }
@@ -1301,5 +1340,53 @@ mod tests {
         app.ghost = None;
         app.refresh_ghost();
         assert_eq!(app.scene.instances.len(), 3);
+    }
+
+    #[test]
+    fn save_writes_only_the_loaded_file_and_does_not_trigger_a_reload() {
+        let dir = std::env::temp_dir().join(format!("quickbrick-app-save-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("model.ldr");
+        let other = dir.join("typed-but-not-opened.ldr");
+        fs::write(&path, ONE_BRICK).unwrap();
+
+        let mut app = QuickBrickApp::with_library(None, ColorTable::default(), egui::Context::default());
+
+        // Nothing loaded: Ctrl+S writes nothing, even with a path typed in the Open box.
+        app.open_path_input = other.display().to_string();
+        app.action_save();
+        assert!(!other.exists());
+
+        app.open_file(&path);
+        app.open_path_input = other.display().to_string();
+        app.selection.select_single(app.model.placements()[0].id, false);
+        app.action_clone();
+        assert!(app.command_stack.can_undo());
+        app.action_save();
+
+        assert!(!other.exists(), "save must not follow the Open path box");
+        let saved = fs::read_to_string(&path).unwrap();
+        assert_eq!(saved.matches("3001.dat").count(), 2);
+        assert!(
+            app.watcher.as_mut().unwrap().check_now().is_none(),
+            "our own save must not look like an external edit"
+        );
+        assert!(app.command_stack.can_undo(), "undo history survives a save");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn loading_a_model_drops_an_in_progress_gizmo_drag() {
+        let mut app = QuickBrickApp::with_library(None, ColorTable::default(), egui::Context::default());
+        app.load_model_bytes(TWO_BRICKS.as_bytes(), Path::new("two.ldr"), CameraFit::KeepView);
+        select_all(&app.model, &mut app.selection);
+        let ray = Ray::new(Vec3::new(0.0, 0.0, 500.0), Vec3::NEG_Z);
+        assert!(
+            app.gizmo
+                .begin_drag(&app.model, &app.selection, gizmo::GizmoAxis::X, &ray)
+        );
+        app.load_model_bytes(ONE_BRICK.as_bytes(), Path::new("one.ldr"), CameraFit::KeepView);
+        assert!(app.gizmo.drag.is_none());
     }
 }
