@@ -5,6 +5,7 @@ use crate::color::parse_ldconfig_bytes;
 use crate::error::ParseError;
 use quickbrick_core::{ColorTable, PartId};
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -68,43 +69,74 @@ impl LibrarySource {
     }
 }
 
+/// Platform rules used to pick the per-user data directory.
+// Outside tests only the host platform's variant is constructed.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DataDirPlatform {
+    /// Linux and other Unix: XDG Base Directory rules.
+    Xdg,
+    MacOs,
+    Windows,
+}
+
+#[cfg(target_os = "macos")]
+const CURRENT_PLATFORM: DataDirPlatform = DataDirPlatform::MacOs;
+#[cfg(target_os = "windows")]
+const CURRENT_PLATFORM: DataDirPlatform = DataDirPlatform::Windows;
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+const CURRENT_PLATFORM: DataDirPlatform = DataDirPlatform::Xdg;
+
+/// Environment values that decide the default library directory.
+#[derive(Debug, Clone, Copy, Default)]
+struct DataDirEnv<'a> {
+    xdg_data_home: Option<&'a OsStr>,
+    home: Option<&'a OsStr>,
+    local_app_data: Option<&'a OsStr>,
+    user_profile: Option<&'a OsStr>,
+}
+
+/// An environment value as a path, if it is set, non-empty and absolute. Relative values are
+/// ignored (the XDG Base Directory spec requires this for `XDG_DATA_HOME`; the same rule is
+/// applied to the other variables so a relative value never resolves against the working dir).
+fn absolute_env_path(value: Option<&OsStr>) -> Option<PathBuf> {
+    let path = PathBuf::from(value.filter(|v| !v.is_empty())?);
+    path.is_absolute().then_some(path)
+}
+
+/// Pure form of [`default_user_library_dir`]: picks the directory from explicit env values.
+fn default_user_library_dir_from(platform: DataDirPlatform, env: &DataDirEnv<'_>) -> Option<PathBuf> {
+    let data_dir = match platform {
+        DataDirPlatform::Xdg => absolute_env_path(env.xdg_data_home)
+            .or_else(|| absolute_env_path(env.home).map(|home| home.join(".local").join("share"))),
+        DataDirPlatform::MacOs => {
+            absolute_env_path(env.home).map(|home| home.join("Library").join("Application Support"))
+        }
+        DataDirPlatform::Windows => absolute_env_path(env.local_app_data)
+            .or_else(|| absolute_env_path(env.user_profile).map(|profile| profile.join("AppData").join("Local"))),
+    }?;
+    Some(data_dir.join("quickbrick").join("ldraw"))
+}
+
 /// Default per-user directory for QuickBrick's downloaded LDraw library.
 ///
 /// - Linux/Unix: `$XDG_DATA_HOME/quickbrick/ldraw` or `$HOME/.local/share/quickbrick/ldraw`
 /// - macOS: `$HOME/Library/Application Support/quickbrick/ldraw`
-/// - Windows: `%LOCALAPPDATA%\quickbrick\ldraw`
+/// - Windows: `%LOCALAPPDATA%\quickbrick\ldraw` or `%USERPROFILE%\AppData\Local\quickbrick\ldraw`
+///
+/// Empty or relative environment values are ignored.
 pub fn default_user_library_dir() -> Option<PathBuf> {
-    #[cfg(target_os = "macos")]
-    {
-        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-            return Some(PathBuf::from(home).join("Library/Application Support/quickbrick/ldraw"));
-        }
-    }
-    #[cfg(target_os = "windows")]
-    {
-        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
-            return Some(PathBuf::from(local).join("quickbrick").join("ldraw"));
-        }
-        if let Some(profile) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
-            return Some(
-                PathBuf::from(profile)
-                    .join("AppData")
-                    .join("Local")
-                    .join("quickbrick")
-                    .join("ldraw"),
-            );
-        }
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
-            return Some(PathBuf::from(xdg).join("quickbrick/ldraw"));
-        }
-        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-            return Some(PathBuf::from(home).join(".local/share/quickbrick/ldraw"));
-        }
-    }
-    None
+    let xdg_data_home = std::env::var_os("XDG_DATA_HOME");
+    let home = std::env::var_os("HOME");
+    let local_app_data = std::env::var_os("LOCALAPPDATA");
+    let user_profile = std::env::var_os("USERPROFILE");
+    let env = DataDirEnv {
+        xdg_data_home: xdg_data_home.as_deref(),
+        home: home.as_deref(),
+        local_app_data: local_app_data.as_deref(),
+        user_profile: user_profile.as_deref(),
+    };
+    default_user_library_dir_from(CURRENT_PLATFORM, &env)
 }
 
 /// Default per-user destination path for QuickBrick's downloaded `complete.zip`.
@@ -667,11 +699,117 @@ fn strip_meta_kw<'a>(input: &'a str, kw: &str) -> Option<&'a str> {
 mod tests {
     use super::*;
 
+    fn os(s: &str) -> Option<&OsStr> {
+        Some(OsStr::new(s))
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn xdg_absolute_data_home_is_used() {
+        let env = DataDirEnv {
+            xdg_data_home: os("/data/xdg"),
+            home: os("/home/u"),
+            ..DataDirEnv::default()
+        };
+        assert_eq!(
+            default_user_library_dir_from(DataDirPlatform::Xdg, &env),
+            Some(PathBuf::from("/data/xdg/quickbrick/ldraw"))
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn xdg_relative_data_home_is_ignored() {
+        let env = DataDirEnv {
+            xdg_data_home: os("relative/data"),
+            home: os("/home/u"),
+            ..DataDirEnv::default()
+        };
+        assert_eq!(
+            default_user_library_dir_from(DataDirPlatform::Xdg, &env),
+            Some(PathBuf::from("/home/u/.local/share/quickbrick/ldraw"))
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn xdg_unset_or_empty_falls_back_to_home() {
+        for xdg in [None, os("")] {
+            let env = DataDirEnv {
+                xdg_data_home: xdg,
+                home: os("/home/u"),
+                ..DataDirEnv::default()
+            };
+            assert_eq!(
+                default_user_library_dir_from(DataDirPlatform::Xdg, &env),
+                Some(PathBuf::from("/home/u/.local/share/quickbrick/ldraw"))
+            );
+        }
+    }
+
+    #[test]
+    fn nothing_set_gives_none_on_every_platform() {
+        for platform in [DataDirPlatform::Xdg, DataDirPlatform::MacOs, DataDirPlatform::Windows] {
+            assert_eq!(default_user_library_dir_from(platform, &DataDirEnv::default()), None);
+        }
+        let relative_only = DataDirEnv {
+            xdg_data_home: os("a"),
+            home: os("b"),
+            local_app_data: os("c"),
+            user_profile: os("d"),
+        };
+        for platform in [DataDirPlatform::Xdg, DataDirPlatform::MacOs, DataDirPlatform::Windows] {
+            assert_eq!(default_user_library_dir_from(platform, &relative_only), None);
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn macos_uses_application_support_and_ignores_xdg() {
+        let env = DataDirEnv {
+            xdg_data_home: os("/data/xdg"),
+            home: os("/Users/u"),
+            ..DataDirEnv::default()
+        };
+        assert_eq!(
+            default_user_library_dir_from(DataDirPlatform::MacOs, &env),
+            Some(PathBuf::from("/Users/u/Library/Application Support/quickbrick/ldraw"))
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_prefers_local_app_data_then_user_profile() {
+        let env = DataDirEnv {
+            local_app_data: os(r"C:\Users\u\AppData\Local"),
+            user_profile: os(r"C:\Users\other"),
+            ..DataDirEnv::default()
+        };
+        assert_eq!(
+            default_user_library_dir_from(DataDirPlatform::Windows, &env),
+            Some(PathBuf::from(r"C:\Users\u\AppData\Local\quickbrick\ldraw"))
+        );
+        let env = DataDirEnv {
+            local_app_data: os(r"relative\dir"),
+            user_profile: os(r"C:\Users\u"),
+            ..DataDirEnv::default()
+        };
+        assert_eq!(
+            default_user_library_dir_from(DataDirPlatform::Windows, &env),
+            Some(PathBuf::from(r"C:\Users\u\AppData\Local\quickbrick\ldraw"))
+        );
+    }
+
     #[test]
     fn default_user_library_path_ends_with_complete_zip() {
+        // Whatever the host env, a returned path must be absolute and end in ldraw/complete.zip.
         if let Some(path) = default_user_library_path() {
+            assert!(path.is_absolute());
             assert_eq!(path.file_name().and_then(|s| s.to_str()), Some("complete.zip"));
-            assert!(path.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str()) == Some("ldraw"));
+            assert_eq!(
+                path.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str()),
+                Some("ldraw")
+            );
         }
     }
 }
