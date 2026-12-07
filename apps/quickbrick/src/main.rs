@@ -20,7 +20,7 @@ use clipboard::{
 use color_picker::{ActiveTool, ColorPickerState};
 use eframe::egui;
 use eframe::egui_wgpu;
-use gizmo::{GizmoMode, GizmoState, build_gizmo_edges, pick_gizmo_axis};
+use gizmo::{GizmoAxis, GizmoMode, GizmoState, build_gizmo_edges, pick_gizmo_axis};
 use palette::PaletteState;
 use placement::{GhostPlacement, PlacementCommitError};
 use quickbrick_connect::{
@@ -383,7 +383,7 @@ impl QuickBrickApp {
         if self.ghost.is_none()
             && let Some(center) = GizmoState::selection_center(&self.model, &self.selection)
         {
-            let handle_len = (self.camera.distance * 0.18).clamp(30.0, 160.0);
+            let handle_len = self.gizmo_handle_len();
             let active = self.gizmo.drag.as_ref().map(|d| d.axis).or(self.gizmo.hovered_axis);
             edges.extend(build_gizmo_edges(self.gizmo.mode, center, handle_len, active));
         }
@@ -602,6 +602,31 @@ impl QuickBrickApp {
 
         let hit = pick_ray(&ray, &targets);
         (ray, hit)
+    }
+
+    /// Gizmo handle length (LDU) for the current camera distance.
+    fn gizmo_handle_len(&self) -> f32 {
+        (self.camera.distance * 0.18).clamp(30.0, 160.0)
+    }
+
+    /// Camera ray through screen point `pos` of the viewport `rect`.
+    fn viewport_ray(&self, pos: egui::Pos2, rect: egui::Rect) -> Option<Ray> {
+        if rect.width() <= 0.0 || rect.height() <= 0.0 {
+            return None;
+        }
+        let ndc_x = ((pos.x - rect.left()) / rect.width()) * 2.0 - 1.0;
+        let ndc_y = 1.0 - ((pos.y - rect.top()) / rect.height()) * 2.0;
+        let (origin, dir) = self.camera.screen_ray(ndc_x, ndc_y, rect.width() / rect.height());
+        Some(Ray::new(origin, dir))
+    }
+
+    /// Gizmo axis under `ray`, if the gizmo is shown (parts selected, no ghost being placed).
+    fn gizmo_axis_under(&self, ray: &Ray) -> Option<GizmoAxis> {
+        if self.ghost.is_some() {
+            return None;
+        }
+        let center = GizmoState::selection_center(&self.model, &self.selection)?;
+        pick_gizmo_axis(self.gizmo.mode, ray, center, self.gizmo_handle_len())
     }
 
     fn undo(&mut self) {
@@ -1114,25 +1139,34 @@ impl eframe::App for QuickBrickApp {
                 }
             }
 
-            // Primary drag: gizmo axis handle (#27) -> Shift window select (#26) -> camera orbit.
+            // Highlight the gizmo axis under the cursor while no button is held (#27).
+            if self.gizmo.drag.is_none() && !self.suppress_primary_drag {
+                let hovered = if response.hovered() && !ui.input(|i| i.pointer.any_down()) {
+                    ui.input(|i| i.pointer.hover_pos())
+                        .and_then(|pos| self.viewport_ray(pos, rect))
+                        .and_then(|ray| self.gizmo_axis_under(&ray))
+                } else {
+                    self.gizmo.hovered_axis.filter(|_| ui.input(|i| i.pointer.any_down()))
+                };
+                if hovered != self.gizmo.hovered_axis {
+                    self.gizmo.hovered_axis = hovered;
+                    self.rebuild_scene();
+                }
+            }
+
+            // Primary drag: a press on a gizmo handle always drags it (#27), even with Shift
+            // held (Shift then selects 45° rotate steps); otherwise Shift window select (#26),
+            // otherwise camera orbit.
             if response.drag_started_by(egui::PointerButton::Primary) {
-                if shift_held {
-                    self.window_select_start = response.interact_pointer_pos();
-                } else if self.ghost.is_none()
-                    && let Some(pos) = response.interact_pointer_pos()
-                    && let Some(center) = GizmoState::selection_center(&self.model, &self.selection)
-                    && rect.width() > 0.0
-                    && rect.height() > 0.0
-                {
-                    let ndc_x = ((pos.x - rect.left()) / rect.width()) * 2.0 - 1.0;
-                    let ndc_y = 1.0 - ((pos.y - rect.top()) / rect.height()) * 2.0;
-                    let aspect = rect.width() / rect.height();
-                    let (origin, dir) = self.camera.screen_ray(ndc_x, ndc_y, aspect);
-                    let ray = Ray::new(origin, dir);
-                    let handle_len = (self.camera.distance * 0.18).clamp(30.0, 160.0);
-                    if let Some(axis) = pick_gizmo_axis(&ray, center, handle_len) {
-                        self.gizmo.begin_drag(&self.model, &self.selection, axis, &ray);
-                    }
+                let press_pos = ui
+                    .input(|i| i.pointer.press_origin())
+                    .or_else(|| response.interact_pointer_pos());
+                let press_ray = press_pos.and_then(|pos| self.viewport_ray(pos, rect));
+                let axis = press_ray.as_ref().and_then(|ray| self.gizmo_axis_under(ray));
+                if let (Some(axis), Some(ray)) = (axis, press_ray) {
+                    self.gizmo.begin_drag(&self.model, &self.selection, axis, &ray);
+                } else if shift_held {
+                    self.window_select_start = press_pos;
                 }
             }
 
