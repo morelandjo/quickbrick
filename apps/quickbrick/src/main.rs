@@ -17,7 +17,7 @@ mod thumbnails;
 mod viewport;
 mod watcher;
 
-use autosave::{AutosaveStore, RecoverySnapshot};
+use autosave::{AutosaveDecision, AutosaveInputs, AutosaveStore, RecoverySnapshot, decide_autosave};
 use clipboard::{
     Clipboard, ClipboardAction, OS_CLIPBOARD_MARKER, clipboard_action, clone_selection, delete_selection,
     nudge_selection, select_all,
@@ -61,6 +61,47 @@ enum CameraFit {
     FitToModel,
     /// Keep the current view (live reload of the open file).
     KeepView,
+}
+
+/// How often unsaved changes are written to this session's recovery slot.
+const AUTOSAVE_INTERVAL: Duration = Duration::from_secs(15);
+
+/// A document action that replaces or discards the current model and so must first offer to
+/// save unsaved changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DocAction {
+    New,
+    /// Show the native Open dialog (the file is picked after the save question).
+    Open,
+    /// Load the first pending recovery snapshot.
+    Recover,
+    Quit,
+}
+
+/// The user's answer to "Save changes?".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnsavedChoice {
+    Save,
+    DontSave,
+    Cancel,
+}
+
+/// The user's answer to "overwrite the original of a recovered document?".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OverwriteChoice {
+    Overwrite,
+    SaveAs,
+    Cancel,
+}
+
+/// A modal question waiting for the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DocPrompt {
+    /// "Save changes?" before running `DocAction`.
+    Unsaved(DocAction),
+    /// The document was recovered from an autosave of `path`, which may have changed on disk since:
+    /// confirm before overwriting it, then run `then` if the save succeeded.
+    ConfirmOverwrite { path: PathBuf, then: Option<DocAction> },
 }
 
 /// Flattened part meshes by `(lower-case part name, StudDetail)`, kept across scene rebuilds so
@@ -157,21 +198,40 @@ struct QuickBrickApp {
     loaded_path: Option<PathBuf>,
     /// `true` when the model has unsaved edits since the last Save / Open / New.
     dirty: bool,
-    /// Periodic autosave store in the OS user data directory (`None` in unit tests).
+    /// This session's own autosave slot in the OS user data directory (`None` in unit tests).
     autosave: Option<AutosaveStore>,
     last_autosave: Instant,
-    /// Unsaved session found at startup, offered via a recovery banner until recovered/discarded.
-    pending_recovery: Option<RecoverySnapshot>,
+    /// Bumped on every model change; compared with `autosaved_generation` to skip rewriting an
+    /// unchanged model.
+    edit_generation: u64,
+    /// `edit_generation` last written to this session's slot, or `None` if the slot is empty.
+    autosaved_generation: Option<u64>,
+    /// Unsaved sessions of crashed/killed instances found at startup, offered one at a time via a
+    /// recovery banner until each is recovered or discarded.
+    pending_recovery: Vec<RecoverySnapshot>,
+    /// Modal question currently shown (save changes / confirm overwrite).
+    prompt: Option<DocPrompt>,
+    /// Set when `loaded_path` came from a recovered autosave: the file on disk may have changed
+    /// since, so the first save to it asks before overwriting.
+    recovered_from: Option<PathBuf>,
+    /// The user already answered the save question for quitting; let the next close through.
+    close_confirmed: bool,
+    /// Send `ViewportCommand::Close` on the next frame (a confirmed Quit).
+    close_now: bool,
     status_message: String,
 }
 
 impl Drop for QuickBrickApp {
     fn drop(&mut self) {
-        if self.dirty
-            && !self.model.is_empty()
-            && let Some(store) = &self.autosave
-        {
+        let Some(store) = self.autosave.take() else {
+            return;
+        };
+        if self.dirty && !self.model.is_empty() {
+            // Unsaved work the user did not discard: keep it in this session's slot (released by
+            // the lock drop, so the next start offers it).
             let _ = store.write(&self.model, self.loaded_path.as_deref());
+        } else {
+            store.close_clean();
         }
     }
 }
@@ -220,10 +280,12 @@ impl QuickBrickApp {
             app.status_message = format!("Warning: {warning}");
         }
 
+        // Look for crashed sessions even when a file is given on the command line.
+        if let Some(store) = &app.autosave {
+            app.pending_recovery = store.find_orphans();
+        }
         if let Some(path) = initial_file {
             app.open_file(&path);
-        } else if let Some(store) = &app.autosave {
-            app.pending_recovery = store.load_recovery();
         }
 
         app
@@ -270,7 +332,13 @@ impl QuickBrickApp {
             dirty: false,
             autosave: None,
             last_autosave: Instant::now(),
-            pending_recovery: None,
+            edit_generation: 0,
+            autosaved_generation: None,
+            pending_recovery: Vec::new(),
+            prompt: None,
+            recovered_from: None,
+            close_confirmed: false,
+            close_now: false,
             status_message: "Ready (pick a part from the palette or open an .mpd/.ldr file)".to_owned(),
         }
     }
@@ -352,7 +420,179 @@ impl QuickBrickApp {
         }
     }
 
-    /// Start a blank untitled model immediately (File -> New / Ctrl+N).
+    /// Run `action`, first asking "Save changes?" if the model has unsaved edits. Ignored while
+    /// another question is open.
+    fn request_doc_action(&mut self, action: DocAction) {
+        if self.prompt.is_some() {
+            return;
+        }
+        if self.dirty {
+            self.prompt = Some(DocPrompt::Unsaved(action));
+        } else {
+            self.perform_doc_action(action);
+        }
+    }
+
+    /// Run `action` now; the user has saved or chosen to discard unsaved edits.
+    fn perform_doc_action(&mut self, action: DocAction) {
+        match action {
+            DocAction::New => self.action_new(),
+            DocAction::Open => self.action_open_dialog(),
+            DocAction::Recover => self.recover_autosave(),
+            DocAction::Quit => {
+                self.close_confirmed = true;
+                self.close_now = true;
+            }
+        }
+    }
+
+    /// Apply the user's answer to "Save changes?" for `action`.
+    fn answer_unsaved(&mut self, action: DocAction, choice: UnsavedChoice) {
+        self.prompt = None;
+        match choice {
+            UnsavedChoice::Cancel => {}
+            UnsavedChoice::DontSave => {
+                self.discard_unsaved_changes();
+                self.perform_doc_action(action);
+            }
+            // Runs `action` only if the save went through; a cancelled Save As cancels it.
+            UnsavedChoice::Save => self.save_then(Some(action)),
+        }
+    }
+
+    /// Apply the user's answer to the overwrite question for a recovered document.
+    fn answer_overwrite(&mut self, path: &Path, then: Option<DocAction>, choice: OverwriteChoice) {
+        self.prompt = None;
+        match choice {
+            OverwriteChoice::Cancel => return,
+            OverwriteChoice::Overwrite => self.save_to_path(path),
+            OverwriteChoice::SaveAs => self.action_save_as(),
+        }
+        self.continue_if_saved(then);
+    }
+
+    /// The user chose not to save: forget the unsaved edits and this session's recovery copy.
+    fn discard_unsaved_changes(&mut self) {
+        self.dirty = false;
+        self.autosaved_generation = None;
+        if let Some(store) = &self.autosave {
+            store.clear();
+        }
+    }
+
+    fn continue_if_saved(&mut self, then: Option<DocAction>) {
+        if !self.dirty
+            && let Some(action) = then
+        {
+            self.perform_doc_action(action);
+        }
+    }
+
+    /// Save (Save As when untitled; ask first when overwriting a recovered document's original),
+    /// then run `then` if the document ended up saved.
+    fn save_then(&mut self, then: Option<DocAction>) {
+        match self.loaded_path.clone() {
+            Some(path) if self.recovered_from.as_deref() == Some(path.as_path()) => {
+                self.prompt = Some(DocPrompt::ConfirmOverwrite { path, then });
+            }
+            Some(path) => {
+                self.save_to_path(&path);
+                self.continue_if_saved(then);
+            }
+            None => {
+                self.action_save_as();
+                self.continue_if_saved(then);
+            }
+        }
+    }
+
+    /// Handle a window close request (title-bar X, Alt+F4, File -> Quit): cancel it and ask
+    /// "Save changes?" while there are unsaved edits.
+    fn handle_close_request(&mut self, ctx: &egui::Context) {
+        if self.close_now {
+            self.close_now = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if ctx.input(|i| i.viewport().close_requested()) && self.dirty && !self.close_confirmed {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if self.prompt.is_none() {
+                self.prompt = Some(DocPrompt::Unsaved(DocAction::Quit));
+            }
+            ctx.request_repaint();
+        }
+    }
+
+    /// Show the open modal question, if any, and apply the answer.
+    fn show_prompt(&mut self, ctx: &egui::Context) {
+        let Some(prompt) = self.prompt.clone() else {
+            return;
+        };
+        match prompt {
+            DocPrompt::Unsaved(action) => {
+                let mut choice = None;
+                let name = self
+                    .loaded_path
+                    .as_deref()
+                    .and_then(Path::file_name)
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Untitled")
+                    .to_owned();
+                let response = egui::Modal::new(egui::Id::unique("unsaved_changes_prompt")).show(ctx, |ui| {
+                    ui.heading("Save changes?");
+                    ui.label(format!("{name} has unsaved changes. Save them first?"));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Save").clicked() {
+                            choice = Some(UnsavedChoice::Save);
+                        }
+                        if ui.button("Don't Save").clicked() {
+                            choice = Some(UnsavedChoice::DontSave);
+                        }
+                        if ui.button("Cancel").clicked() {
+                            choice = Some(UnsavedChoice::Cancel);
+                        }
+                    });
+                });
+                if choice.is_none() && response.should_close() {
+                    choice = Some(UnsavedChoice::Cancel);
+                }
+                if let Some(choice) = choice {
+                    self.answer_unsaved(action, choice);
+                }
+            }
+            DocPrompt::ConfirmOverwrite { path, then } => {
+                let mut choice = None;
+                let response = egui::Modal::new(egui::Id::unique("overwrite_recovered_prompt")).show(ctx, |ui| {
+                    ui.heading("Overwrite original file?");
+                    ui.label(format!(
+                        "This document was recovered from an autosave of {}.\nThe file on disk may have changed since then.",
+                        path.display()
+                    ));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Overwrite").clicked() {
+                            choice = Some(OverwriteChoice::Overwrite);
+                        }
+                        if ui.button("Save As...").clicked() {
+                            choice = Some(OverwriteChoice::SaveAs);
+                        }
+                        if ui.button("Cancel").clicked() {
+                            choice = Some(OverwriteChoice::Cancel);
+                        }
+                    });
+                });
+                if choice.is_none() && response.should_close() {
+                    choice = Some(OverwriteChoice::Cancel);
+                }
+                if let Some(choice) = choice {
+                    self.answer_overwrite(&path, then, choice);
+                }
+            }
+        }
+    }
+
+    /// Start a blank untitled model (File -> New / Ctrl+N). Callers go through
+    /// [`Self::request_doc_action`] so unsaved edits are offered for saving first.
     fn action_new(&mut self) {
         self.model = Model::new();
         self.command_stack.clear();
@@ -361,9 +601,11 @@ impl QuickBrickApp {
         self.gizmo.hovered_axis = None;
         self.ghost = None;
         self.loaded_path = None;
+        self.recovered_from = None;
         self.watcher = None;
         self.dirty = false;
-        self.pending_recovery = None;
+        // Only this session's own slot; unresolved recoveries of other sessions stay offered.
+        self.autosaved_generation = None;
         if let Some(store) = &self.autosave {
             store.clear();
         }
@@ -387,37 +629,61 @@ impl QuickBrickApp {
         }
     }
 
-    /// Recover the pending autosave snapshot into the current session.
+    /// Recover the first pending autosave snapshot into the current session, replacing the
+    /// current model (callers ask to save it first). The document keeps the original path, but
+    /// the first save to it asks before overwriting, since that file may have changed on disk.
     fn recover_autosave(&mut self) {
-        let Some(snap) = self.pending_recovery.take() else {
+        if self.pending_recovery.is_empty() {
             return;
-        };
+        }
+        let snap = self.pending_recovery.remove(0);
         let display_path = snap
             .meta
             .source_path
             .clone()
             .unwrap_or_else(|| PathBuf::from("recovered.mpd"));
+        let generation_before = self.edit_generation;
         self.load_model_bytes(&snap.mpd_bytes, &display_path, CameraFit::FitToModel);
-        self.loaded_path = snap.meta.source_path;
+        if self.edit_generation == generation_before {
+            // Parse failure: keep the snapshot on disk so it is offered again next start.
+            return;
+        }
+        // No live-reload watcher for a recovered document: the original file is not ours yet.
+        self.watcher = None;
+        self.loaded_path = snap.meta.source_path.clone();
+        self.recovered_from = snap.meta.source_path.clone();
         self.dirty = true;
+        // Move the work into this session's own slot before deleting the orphan, so a crash in
+        // between never loses it.
+        let moved = match &self.autosave {
+            Some(store) => store.write(&self.model, self.loaded_path.as_deref()).is_ok(),
+            None => true,
+        };
+        if moved {
+            self.autosaved_generation = Some(self.edit_generation);
+            self.last_autosave = Instant::now();
+            snap.remove();
+        }
         self.status_message = format!("Recovered unsaved session ({} placement(s))", self.model.len());
     }
 
-    /// Discard the pending autosave snapshot on disk.
+    /// Discard the first pending autosave snapshot (another session's slot) from disk.
     fn discard_autosave(&mut self) {
-        self.pending_recovery = None;
-        if let Some(store) = &self.autosave {
-            store.clear();
+        if self.pending_recovery.is_empty() {
+            return;
         }
+        self.pending_recovery.remove(0).remove();
         self.status_message = "Discarded autosave recovery".to_owned();
     }
 
+    /// Load `path` as the current document. Callers that replace a dirty model go through
+    /// [`Self::request_doc_action`] first. Pending recoveries stay offered.
     fn open_file(&mut self, path: &Path) {
         match fs::read(path) {
             Ok(bytes) => {
                 self.load_model_bytes(&bytes, path, CameraFit::FitToModel);
                 self.dirty = false;
-                self.pending_recovery = None;
+                self.recovered_from = None;
                 self.watcher = Some(FileWatcher::new(path.to_path_buf(), Duration::from_millis(200)));
             }
             Err(err) => {
@@ -765,6 +1031,7 @@ impl QuickBrickApp {
     fn mark_model_changed(&mut self) {
         self.placement_world = None;
         self.dirty = true;
+        self.edit_generation = self.edit_generation.wrapping_add(1);
     }
 
     /// Connectivity and collision body bounds of `part`, inferred once per part per session.
@@ -1007,12 +1274,9 @@ impl QuickBrickApp {
     }
 
     /// Save the current model to `loaded_path`, or open the native Save As dialog if untitled.
+    /// A recovered document asks before overwriting its original.
     fn action_save(&mut self) {
-        if let Some(path) = self.loaded_path.clone() {
-            self.save_to_path(&path);
-        } else {
-            self.action_save_as();
-        }
+        self.save_then(None);
     }
 
     /// Prompt for a destination path via the native OS Save dialog and write the model there.
@@ -1046,8 +1310,10 @@ impl QuickBrickApp {
         match fs::write(path, &text) {
             Ok(()) => {
                 self.loaded_path = Some(path.to_path_buf());
+                self.recovered_from = None;
                 self.dirty = false;
-                self.pending_recovery = None;
+                // Only this session's own slot; pending recoveries of other sessions stay offered.
+                self.autosaved_generation = None;
                 if let Some(store) = &self.autosave {
                     store.clear();
                 }
@@ -1069,16 +1335,33 @@ impl QuickBrickApp {
         }
     }
 
-    /// Periodically write an autosave recovery snapshot when the model has unsaved edits.
-    fn maybe_autosave(&mut self) {
-        const AUTOSAVE_INTERVAL: Duration = Duration::from_secs(15);
-        if self.dirty
-            && !self.model.is_empty()
-            && self.last_autosave.elapsed() >= AUTOSAVE_INTERVAL
-            && let Some(store) = &self.autosave
-            && store.write(&self.model, self.loaded_path.as_deref()).is_ok()
-        {
-            self.last_autosave = Instant::now();
+    /// Periodically write this session's autosave snapshot when the model has unsaved edits
+    /// that were not written yet. Returns how long until the next check is due, if one is (egui
+    /// only redraws on input, so the caller schedules a repaint for it).
+    fn maybe_autosave(&mut self) -> Option<Duration> {
+        let store = self.autosave.as_ref()?;
+        let decision = decide_autosave(AutosaveInputs {
+            dirty: self.dirty,
+            model_empty: self.model.is_empty(),
+            generation: self.edit_generation,
+            written_generation: self.autosaved_generation,
+            since_last_write: self.last_autosave.elapsed(),
+            interval: AUTOSAVE_INTERVAL,
+            target_is_unresolved_recovery: self.pending_recovery.iter().any(|snap| snap.occupies(store)),
+        });
+        match decision {
+            AutosaveDecision::Idle => None,
+            AutosaveDecision::WaitFor(remaining) => Some(remaining),
+            AutosaveDecision::WriteNow => {
+                // On failure, retry after a full interval rather than every frame.
+                self.last_autosave = Instant::now();
+                if store.write(&self.model, self.loaded_path.as_deref()).is_ok() {
+                    self.autosaved_generation = Some(self.edit_generation);
+                    None
+                } else {
+                    Some(AUTOSAVE_INTERVAL)
+                }
+            }
         }
     }
 }
@@ -1166,6 +1449,16 @@ fn line_rgba(table: &ColorTable, color: ColorId, main_color: ColorId, placement:
 }
 
 impl eframe::App for QuickBrickApp {
+    /// Runs every frame, also while the window is minimized, so close requests and autosave are
+    /// handled even when `ui` is skipped.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.handle_close_request(ctx);
+        // Autosave of unsaved changes into this session's slot; wake up for the next one.
+        if let Some(wait) = self.maybe_autosave() {
+            ctx.request_repaint_after(wait);
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         // Complete any background LDraw library or Rebrickable colour catalog download.
         if let Some(loaded) = self.library_setup.poll() {
@@ -1178,9 +1471,6 @@ impl eframe::App for QuickBrickApp {
         if self.thumbnails.poll_ready(ui.ctx()) {
             ui.ctx().request_repaint();
         }
-
-        // Periodic autosave of unsaved changes into the OS user data directory.
-        self.maybe_autosave();
 
         // Poll the open file for live MCP edits (D9, #36).
         if let Some(watcher) = &mut self.watcher {
@@ -1197,12 +1487,12 @@ impl eframe::App for QuickBrickApp {
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button("File", |ui| {
                     if ui.button("New (Ctrl+N)").clicked() {
-                        self.action_new();
+                        self.request_doc_action(DocAction::New);
                         ui.close();
                     }
                     if ui.button("Open... (Ctrl+O)").clicked() {
                         ui.close();
-                        self.action_open_dialog();
+                        self.request_doc_action(DocAction::Open);
                     }
                     ui.separator();
                     if ui.button("Save (Ctrl+S)").clicked() {
@@ -1315,8 +1605,14 @@ impl eframe::App for QuickBrickApp {
             });
         });
 
-        if let Some(snap) = &self.pending_recovery {
+        self.show_prompt(ui.ctx());
+
+        if let Some(snap) = self.pending_recovery.first() {
             let count = snap.meta.placement_count;
+            let more = match self.pending_recovery.len() {
+                1 => String::new(),
+                n => format!(" (1 of {n})"),
+            };
             let src = snap
                 .meta
                 .source_path
@@ -1331,7 +1627,7 @@ impl eframe::App for QuickBrickApp {
                 ui.horizontal(|ui| {
                     ui.colored_label(
                         egui::Color32::from_rgb(245, 190, 65),
-                        format!("Unsaved session found ({src}, {count} placement(s))."),
+                        format!("Unsaved session found ({src}, {count} placement(s)){more}."),
                     );
                     if ui.button("Recover").clicked() {
                         do_recover = true;
@@ -1342,7 +1638,7 @@ impl eframe::App for QuickBrickApp {
                 });
             });
             if do_recover {
-                self.recover_autosave();
+                self.request_doc_action(DocAction::Recover);
             } else if do_discard {
                 self.discard_autosave();
             }
@@ -1469,9 +1765,9 @@ impl eframe::App for QuickBrickApp {
                 select_all(&self.model, &mut self.selection);
                 self.rebuild_scene();
             } else if !dragging && cmd_held && ui.input(|i| i.key_pressed(egui::Key::N)) {
-                self.action_new();
+                self.request_doc_action(DocAction::New);
             } else if !dragging && cmd_held && ui.input(|i| i.key_pressed(egui::Key::O)) {
-                self.action_open_dialog();
+                self.request_doc_action(DocAction::Open);
             } else if !dragging && cmd_held && ui.input(|i| i.key_pressed(egui::Key::S)) {
                 if shift_held_kb {
                     self.action_save_as();
@@ -1968,7 +2264,7 @@ mod tests {
         fs::write(&path, ONE_BRICK).unwrap();
 
         let mut app = QuickBrickApp::with_library(None, ColorTable::default(), egui::Context::default());
-        app.autosave = Some(AutosaveStore::in_dir(dir.join("autosave")));
+        app.autosave = Some(AutosaveStore::open(dir.join("autosave"), "save-test").unwrap());
 
         // Untitled document can be saved directly to a chosen path without opening a file first.
         app.model
@@ -2005,6 +2301,230 @@ mod tests {
         assert!(app.command_stack.can_undo(), "undo history survives a save");
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn app_with_store(dir: &Path, session: &str) -> QuickBrickApp {
+        let mut app = QuickBrickApp::with_library(None, ColorTable::default(), egui::Context::default());
+        app.autosave = Some(AutosaveStore::open(dir.to_path_buf(), session).unwrap());
+        app
+    }
+
+    fn add_brick(app: &mut QuickBrickApp) {
+        app.model
+            .insert(PartId::new("3001.dat"), ColorId(4), Affine3A::IDENTITY);
+        app.mark_model_changed();
+    }
+
+    /// Make the next `maybe_autosave` due now.
+    fn autosave_due(app: &mut QuickBrickApp) {
+        app.last_autosave = Instant::now().checked_sub(AUTOSAVE_INTERVAL * 2).unwrap();
+    }
+
+    #[test]
+    fn new_and_quit_ask_before_discarding_unsaved_work() {
+        let dir = std::env::temp_dir().join(format!("quickbrick-app-prompt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let own_slot = autosave::slot_paths(&dir, "flow").mpd;
+        let mut app = app_with_store(&dir, "flow");
+
+        // A clean document is replaced without a question.
+        app.request_doc_action(DocAction::New);
+        assert!(app.prompt.is_none());
+
+        add_brick(&mut app);
+        autosave_due(&mut app);
+        assert_eq!(app.maybe_autosave(), None);
+        assert!(own_slot.exists());
+
+        // New on a dirty model asks first and touches nothing until answered.
+        app.request_doc_action(DocAction::New);
+        assert_eq!(app.prompt, Some(DocPrompt::Unsaved(DocAction::New)));
+        assert_eq!(app.model.len(), 1);
+        assert!(
+            own_slot.exists(),
+            "New must not clear the recovery copy before the user chose"
+        );
+        // A second request while the question is open is ignored.
+        app.request_doc_action(DocAction::Quit);
+        assert_eq!(app.prompt, Some(DocPrompt::Unsaved(DocAction::New)));
+
+        app.answer_unsaved(DocAction::New, UnsavedChoice::Cancel);
+        assert!(app.prompt.is_none());
+        assert_eq!(app.model.len(), 1);
+        assert!(app.dirty);
+        assert!(own_slot.exists());
+
+        app.request_doc_action(DocAction::New);
+        app.answer_unsaved(DocAction::New, UnsavedChoice::DontSave);
+        assert!(app.model.is_empty());
+        assert!(!app.dirty);
+        assert!(!own_slot.exists());
+
+        // Save on a titled document saves, then runs the action.
+        let path = dir.join("model.ldr");
+        fs::write(&path, ONE_BRICK).unwrap();
+        app.open_file(&path);
+        add_brick(&mut app);
+        app.request_doc_action(DocAction::New);
+        app.answer_unsaved(DocAction::New, UnsavedChoice::Save);
+        assert_eq!(fs::read_to_string(&path).unwrap().matches("3001.dat").count(), 2);
+        assert!(app.model.is_empty() && app.loaded_path.is_none());
+
+        // Quit on a dirty model asks; Don't Save lets the close through and forgets the slot.
+        add_brick(&mut app);
+        app.request_doc_action(DocAction::Quit);
+        assert!(!app.close_now);
+        app.answer_unsaved(DocAction::Quit, UnsavedChoice::DontSave);
+        assert!(app.close_now && app.close_confirmed);
+        assert!(!app.dirty);
+
+        drop(app);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Run one egui frame of close handling and return its output (texture deltas discarded).
+    fn run_frame(ctx: &egui::Context, app: &mut QuickBrickApp, input: egui::RawInput) -> egui::FullOutput {
+        let mut out = ctx.run_ui(input, |ui| app.handle_close_request(ui.ctx()));
+        out.textures_delta.clear();
+        out
+    }
+
+    #[test]
+    fn window_close_with_unsaved_work_is_cancelled_and_asks() {
+        let mut app = QuickBrickApp::with_library(None, ColorTable::default(), egui::Context::default());
+        let ctx = egui::Context::default();
+        let close_input = || {
+            let mut input = egui::RawInput::default();
+            input
+                .viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .events
+                .push(egui::ViewportEvent::Close);
+            input
+        };
+        let cancelled = |out: &egui::FullOutput| {
+            out.viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .is_some_and(|v| v.commands.contains(&egui::ViewportCommand::CancelClose))
+        };
+
+        // Clean: the close goes through.
+        let out = run_frame(&ctx, &mut app, close_input());
+        assert!(!cancelled(&out));
+
+        // Dirty: cancelled, and the save question is shown.
+        add_brick(&mut app);
+        let out = run_frame(&ctx, &mut app, close_input());
+        assert!(cancelled(&out));
+        assert_eq!(app.prompt, Some(DocPrompt::Unsaved(DocAction::Quit)));
+
+        // After "Don't Save" the next frame closes and the close is not cancelled again.
+        app.answer_unsaved(DocAction::Quit, UnsavedChoice::DontSave);
+        let out = run_frame(&ctx, &mut app, egui::RawInput::default());
+        assert!(
+            out.viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .is_some_and(|v| v.commands.contains(&egui::ViewportCommand::Close))
+        );
+        let out = run_frame(&ctx, &mut app, close_input());
+        assert!(!cancelled(&out));
+    }
+
+    #[test]
+    fn recovery_survives_open_and_recovered_documents_ask_before_overwriting() {
+        let dir = std::env::temp_dir().join(format!("quickbrick-app-recover-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let original = dir.join("ship.ldr");
+        fs::write(&original, ONE_BRICK).unwrap();
+
+        // A crashed session left two bricks for ship.ldr.
+        {
+            let crashed = AutosaveStore::open(dir.join("autosave"), "crashed").unwrap();
+            let mut model = Model::new();
+            model.insert(PartId::new("3001.dat"), ColorId(4), Affine3A::IDENTITY);
+            model.insert(PartId::new("3001.dat"), ColorId(4), Affine3A::IDENTITY);
+            crashed.write(&model, Some(&original)).unwrap();
+        }
+        let orphan_slot = autosave::slot_paths(&dir.join("autosave"), "crashed").mpd;
+
+        let mut app = app_with_store(&dir.join("autosave"), "me");
+        app.pending_recovery = app.autosave.as_ref().unwrap().find_orphans();
+        assert_eq!(app.pending_recovery.len(), 1);
+
+        // Opening a file keeps the recovery offered.
+        app.open_file(&original);
+        assert_eq!(app.pending_recovery.len(), 1);
+
+        // Editing and autosaving goes to this session's slot, not the orphan.
+        add_brick(&mut app);
+        autosave_due(&mut app);
+        app.maybe_autosave();
+        assert!(autosave::slot_paths(&dir.join("autosave"), "me").mpd.exists());
+        assert!(orphan_slot.exists());
+
+        // Recover on a dirty model asks first.
+        app.request_doc_action(DocAction::Recover);
+        assert_eq!(app.prompt, Some(DocPrompt::Unsaved(DocAction::Recover)));
+        app.answer_unsaved(DocAction::Recover, UnsavedChoice::DontSave);
+        assert!(app.pending_recovery.is_empty());
+        assert_eq!(app.model.len(), 2);
+        assert!(app.dirty);
+        assert!(!orphan_slot.exists(), "recovered work moved into this session's slot");
+        assert!(autosave::slot_paths(&dir.join("autosave"), "me").mpd.exists());
+
+        // Ctrl+S on the recovered document asks before overwriting the original.
+        app.action_save();
+        assert_eq!(
+            app.prompt,
+            Some(DocPrompt::ConfirmOverwrite {
+                path: original.clone(),
+                then: None
+            })
+        );
+        assert_eq!(fs::read_to_string(&original).unwrap(), ONE_BRICK);
+        app.answer_overwrite(&original, None, OverwriteChoice::Cancel);
+        assert_eq!(fs::read_to_string(&original).unwrap(), ONE_BRICK);
+        assert!(app.dirty);
+        app.action_save();
+        app.answer_overwrite(&original, None, OverwriteChoice::Overwrite);
+        assert!(!app.dirty);
+        assert_eq!(fs::read_to_string(&original).unwrap().matches("3001.dat").count(), 2);
+        // Later saves go straight through.
+        add_brick(&mut app);
+        app.action_save();
+        assert!(app.prompt.is_none() && !app.dirty);
+
+        drop(app);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn idle_autosave_schedules_a_wakeup_and_skips_unchanged_models() {
+        let dir = std::env::temp_dir().join(format!("quickbrick-app-idle-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut app = app_with_store(&dir, "idle");
+        let slot = autosave::slot_paths(&dir, "idle").mpd;
+
+        assert_eq!(app.maybe_autosave(), None, "clean: nothing to schedule");
+        add_brick(&mut app);
+        let wait = app.maybe_autosave().expect("dirty model schedules a wake-up");
+        assert!(wait <= AUTOSAVE_INTERVAL && !slot.exists());
+
+        autosave_due(&mut app);
+        assert_eq!(app.maybe_autosave(), None);
+        assert!(slot.exists());
+        fs::remove_file(&slot).unwrap();
+
+        // Unchanged since the last write: no rewrite and no wake-up.
+        autosave_due(&mut app);
+        assert_eq!(app.maybe_autosave(), None);
+        assert!(!slot.exists());
+
+        drop(app);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
