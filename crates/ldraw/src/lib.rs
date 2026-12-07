@@ -22,7 +22,8 @@ pub use cache::{BakeStats, BakedMeshCache, default_mesh_cache_dir};
 pub use color::{color_table_from_document, parse_ldconfig_bytes, parse_ldconfig_str};
 pub use download::{
     DownloadError, DownloadProgress, DownloadResult, LDCAD_SHADOW_ZIP_URL, LDRAW_COMPLETE_ZIP_URL,
-    download_ldraw_library, download_shadow_library, download_zip_resumable, use_existing_library,
+    download_ldraw_library, download_shadow_library, download_zip_resumable, download_zip_resumable_cancellable,
+    use_existing_library,
 };
 pub use error::{ParseError, ParseErrorKind};
 pub use flatten::{
@@ -31,8 +32,8 @@ pub use flatten::{
     line_color_for_placement,
 };
 pub use library::{
-    LibraryError, LibrarySource, PartEntry, PartIndex, PartKind, SHADOW_ZIP_NAME, ShadowLibrary, locate_library,
-    locate_shadow_library,
+    LibraryError, LibrarySource, PartEntry, PartIndex, PartKind, SHADOW_ZIP_NAME, ShadowLibrary,
+    default_user_library_dir, default_user_library_path, locate_library, locate_shadow_library,
 };
 pub use model_io::{open_model_bytes, open_model_document, open_model_str, save_model_document, save_model_mpd};
 pub use parser::{parse_bytes, parse_line, parse_str};
