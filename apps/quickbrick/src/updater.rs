@@ -6,12 +6,17 @@
 //!   explicitly via **Help -> Check for Updates...**.
 //! - On Linux x86_64, when the running executable is exactly the binary that `install-user.sh`
 //!   installs (`$XDG_BIN_HOME/quickbrick` or `~/.local/bin/quickbrick`), downloads the release
-//!   tarball over HTTPS into a fresh private directory, verifies its SHA-256 digest against
-//!   `SHA256SUMS.txt`, and runs the bundled `install-user.sh` to update in place.
+//!   tarball over HTTPS into a fresh private directory, verifies the minisign (Ed25519) signature
+//!   on `SHA256SUMS.txt` against the public key embedded from `packaging/minisign.pub`, verifies
+//!   the tarball's SHA-256 digest against that signed file, and runs the bundled `install-user.sh`
+//!   to update in place.
+//! - A build without a valid embedded key, or a release without `SHA256SUMS.txt.minisig`, never
+//!   self-updates: it falls back to the release page. There is no unsigned install path.
 //! - Everything else (system packages under `/usr`, other locations, macOS, Windows) opens the
 //!   GitHub Release page in the default browser.
 
 use eframe::egui;
+use minisign_verify::{PublicKey, Signature};
 use serde::Deserialize;
 use std::ffi::OsStr;
 use std::fs;
@@ -28,6 +33,12 @@ const LATEST_RELEASE_API: &str = "https://api.github.com/repos/morelandjo/quickb
 const RELEASE_DOWNLOAD_PREFIX: &str = "https://github.com/morelandjo/quickbrick/releases/download/";
 const LINUX_TARBALL_ASSET: &str = "quickbrick-linux-x86_64.tar.gz";
 const CHECKSUMS_ASSET: &str = "SHA256SUMS.txt";
+/// Detached minisign signature over the exact bytes of [`CHECKSUMS_ASSET`].
+const SIGNATURE_ASSET: &str = "SHA256SUMS.txt.minisig";
+/// The update signing public key (`minisign.pub` format). Until a maintainer generates the key the
+/// file holds only a comment line containing [`PLACEHOLDER_KEY_MARKER`], and self-update is off.
+const EMBEDDED_PUBLIC_KEY: &str = include_str!("../../../packaging/minisign.pub");
+const PLACEHOLDER_KEY_MARKER: &str = "PLACEHOLDER";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_REDIRECTS: u32 = 3;
 /// Download timeouts: connecting must be quick and the connection must not stall, but a slow link
@@ -37,6 +48,7 @@ const DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_secs(60);
 const DOWNLOAD_GLOBAL_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 const MAX_TARBALL_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_CHECKSUMS_BYTES: u64 = 64 * 1024;
+const MAX_SIGNATURE_BYTES: u64 = 4 * 1024;
 /// Preference file (next to `library-path.txt`) holding `on` or `off`.
 const AUTO_CHECK_PREF_FILE: &str = "update-check.txt";
 /// Environment variable that disables the automatic startup check.
@@ -50,8 +62,11 @@ pub struct AvailableUpdate {
     pub notes: String,
     pub linux_tarball_url: Option<String>,
     pub checksums_url: Option<String>,
+    pub signature_url: Option<String>,
     /// Whether in-place self-update is possible; decided once when the check finishes.
     pub can_self_update: bool,
+    /// This build has no valid embedded update signing key, so it can never self-update.
+    pub missing_signing_key: bool,
 }
 
 /// Current state of the in-app updater.
@@ -142,7 +157,8 @@ impl UpdaterState {
         });
     }
 
-    /// Start downloading, SHA-256 verifying, and installing `update` (user-local Linux installs).
+    /// Start downloading, signature and SHA-256 verifying, and installing `update` (user-local Linux
+    /// installs).
     pub fn start_self_update(&mut self, update: AvailableUpdate, egui_ctx: egui::Context) {
         if self.is_busy() || !update.can_self_update {
             return;
@@ -328,10 +344,15 @@ impl UpdaterState {
                                     ctx.open_url(egui::OpenUrl::new_tab(&update.release_url));
                                 }
                             });
-                            if !update.can_self_update {
+                            if update.missing_signing_key {
                                 ui.small(
-                                    "In-app install only updates a user install made by install-user.sh on Linux: \
-                                     download the new version from GitHub Releases.",
+                                    "This build has no update signing key, so it cannot install updates \
+                                     itself: download the new version from GitHub Releases.",
+                                );
+                            } else if !update.can_self_update {
+                                ui.small(
+                                    "In-app install only updates a user install made by install-user.sh on Linux, from a signed \
+                                     release: download the new version from GitHub Releases.",
                                 );
                             }
                         }
@@ -450,13 +471,54 @@ fn exe_is_install_target(
     exe == target
 }
 
-/// In-place self-update is possible only on Linux x86_64, with HTTPS release assets, when the
-/// running executable is exactly the binary `install-user.sh` installs.
-fn compute_can_self_update(linux_tarball_url: Option<&str>, checksums_url: Option<&str>) -> bool {
+/// Parse an update signing public key in `minisign.pub` format. A placeholder file (any line
+/// containing [`PLACEHOLDER_KEY_MARKER`]), an empty file or an invalid key all mean "no key".
+fn parse_update_public_key(text: &str) -> Option<PublicKey> {
+    if text.lines().any(|line| line.contains(PLACEHOLDER_KEY_MARKER)) {
+        return None;
+    }
+    PublicKey::decode(text.trim()).ok()
+}
+
+/// The update signing key embedded in this build, if it is configured and valid.
+fn embedded_public_key() -> Option<PublicKey> {
+    parse_update_public_key(EMBEDDED_PUBLIC_KEY)
+}
+
+/// Verify the minisign signature `minisig` over the exact bytes `checksums` with `key`. Only
+/// pre-hashed (current minisign) signatures are accepted; legacy ones are refused.
+fn verify_checksums_signature(key: &PublicKey, checksums: &[u8], minisig: &str) -> Result<(), String> {
+    let signature = Signature::decode(minisig).map_err(|e| format!("Invalid {SIGNATURE_ASSET}: {e}"))?;
+    key.verify(checksums, &signature, false)
+        .map_err(|e| format!("Signature check of {CHECKSUMS_ASSET} failed: {e}"))
+}
+
+/// Whether the build and release have everything a signed self-update needs: an embedded signing
+/// key, and the tarball, sums file and signature all from the trusted release-download prefix.
+fn release_allows_self_update(
+    has_signing_key: bool,
+    linux_tarball_url: Option<&str>,
+    checksums_url: Option<&str>,
+    signature_url: Option<&str>,
+) -> bool {
+    has_signing_key
+        && [linux_tarball_url, checksums_url, signature_url]
+            .into_iter()
+            .all(|url| url.is_some_and(is_trusted_asset_url))
+}
+
+/// In-place self-update is possible only on Linux x86_64, with a signing key and signed HTTPS
+/// release assets, when the running executable is exactly the binary `install-user.sh` installs.
+fn compute_can_self_update(
+    has_signing_key: bool,
+    linux_tarball_url: Option<&str>,
+    checksums_url: Option<&str>,
+    signature_url: Option<&str>,
+) -> bool {
     if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         return false;
     }
-    if !linux_tarball_url.is_some_and(is_trusted_asset_url) || !checksums_url.is_some_and(is_trusted_asset_url) {
+    if !release_allows_self_update(has_signing_key, linux_tarball_url, checksums_url, signature_url) {
         return false;
     }
     let Ok(exe) = std::env::current_exe() else {
@@ -537,7 +599,14 @@ fn fetch_latest_release() -> Result<Option<AvailableUpdate>, String> {
     };
     let linux_tarball_url = trusted_asset(LINUX_TARBALL_ASSET);
     let checksums_url = trusted_asset(CHECKSUMS_ASSET);
-    let can_self_update = compute_can_self_update(linux_tarball_url.as_deref(), checksums_url.as_deref());
+    let signature_url = trusted_asset(SIGNATURE_ASSET);
+    let has_signing_key = embedded_public_key().is_some();
+    let can_self_update = compute_can_self_update(
+        has_signing_key,
+        linux_tarball_url.as_deref(),
+        checksums_url.as_deref(),
+        signature_url.as_deref(),
+    );
     // Only open GitHub pages in the browser.
     let release_url = if rel.html_url.starts_with("https://github.com/") {
         rel.html_url
@@ -551,7 +620,10 @@ fn fetch_latest_release() -> Result<Option<AvailableUpdate>, String> {
         notes: rel.body,
         linux_tarball_url,
         checksums_url,
+        signature_url,
         can_self_update,
+        // The note only matters where self-update could otherwise run.
+        missing_signing_key: !has_signing_key && cfg!(all(target_os = "linux", target_arch = "x86_64")),
     }))
 }
 
@@ -659,11 +731,18 @@ fn run_linux_self_update(update: &AvailableUpdate, mut on_progress: impl FnMut(S
         .checksums_url
         .as_deref()
         .ok_or_else(|| "Release has no SHA256SUMS.txt for verification".to_owned())?;
-    for url in [tarball_url, checksums_url] {
+    let signature_url = update
+        .signature_url
+        .as_deref()
+        .ok_or_else(|| format!("Release has no {SIGNATURE_ASSET}: it is unsigned"))?;
+    for url in [tarball_url, checksums_url, signature_url] {
         if !is_trusted_asset_url(url) {
             return Err(format!("Refusing to download from an unexpected URL: {url}"));
         }
     }
+    // Never install without a valid embedded key: there is no unsigned fallback.
+    let public_key =
+        embedded_public_key().ok_or_else(|| "This build has no update signing key configured".to_owned())?;
 
     let config = ureq::Agent::config_builder()
         .https_only(true)
@@ -674,8 +753,8 @@ fn run_linux_self_update(update: &AvailableUpdate, mut on_progress: impl FnMut(S
         .build();
     let agent = ureq::Agent::new_with_config(config);
 
-    on_progress("Downloading SHA256SUMS.txt...".to_owned());
-    let checksums_text = agent
+    on_progress(format!("Downloading {CHECKSUMS_ASSET}..."));
+    let checksums_bytes = agent
         .get(checksums_url)
         .header("User-Agent", &user_agent())
         .call()
@@ -683,8 +762,26 @@ fn run_linux_self_update(update: &AvailableUpdate, mut on_progress: impl FnMut(S
         .body_mut()
         .with_config()
         .limit(MAX_CHECKSUMS_BYTES)
-        .read_to_string()
+        .read_to_vec()
         .map_err(|e| format!("Failed to read checksums: {e}"))?;
+
+    on_progress(format!("Downloading {SIGNATURE_ASSET}..."));
+    let signature_text = agent
+        .get(signature_url)
+        .header("User-Agent", &user_agent())
+        .call()
+        .map_err(|e| format!("Failed to download {SIGNATURE_ASSET}: {e}"))?
+        .body_mut()
+        .with_config()
+        .limit(MAX_SIGNATURE_BYTES)
+        .read_to_string()
+        .map_err(|e| format!("Failed to read {SIGNATURE_ASSET}: {e}"))?;
+
+    // Verify the signature over the exact downloaded bytes before trusting any hash in them.
+    on_progress(format!("Verifying the signature on {CHECKSUMS_ASSET}..."));
+    verify_checksums_signature(&public_key, &checksums_bytes, &signature_text)?;
+    let checksums_text =
+        String::from_utf8(checksums_bytes).map_err(|_| format!("{CHECKSUMS_ASSET} is not valid UTF-8"))?;
 
     let expected_hash = parse_sha256_for_file(&checksums_text, LINUX_TARBALL_ASSET)
         .ok_or_else(|| format!("{LINUX_TARBALL_ASSET} not listed in {CHECKSUMS_ASSET}"))?;
@@ -1121,5 +1218,137 @@ mod tests {
         let path = a.path().to_path_buf();
         drop(a);
         assert!(!path.exists());
+    }
+
+    // Test vectors for the signature checks. Throwaway Ed25519 test keys, never used for releases:
+    // generated offline with `openssl genpkey -algorithm ed25519` and signed with
+    // `openssl pkeyutl -sign -rawin`, assembled into minisign's format with Python's hashlib:
+    // public key = base64("Ed" || key id || pk); signature line = base64("ED" || key id ||
+    // Ed25519(BLAKE2b-512(message))); global signature = Ed25519(signature || trusted comment).
+    // The private keys were deleted after signing.
+    const TEST_SUMS: &[u8] =
+        b"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  quickbrick-linux-x86_64.tar.gz\n";
+    /// Key id 0102030405060708; signed [`TEST_SUMS`].
+    const TEST_PUB_A: &str = "untrusted comment: minisign public key 0807060504030201\n\
+        RWQBAgMEBQYHCJnmUBHeLWu7P3HvtH9QDsZOyqpJAuPEm9nJ/tQPqPbM\n";
+    /// A different key, key id 1112131415161718.
+    const TEST_PUB_B: &str = "untrusted comment: minisign public key 1817161514131211\n\
+        RWQREhMUFRYXGHUPkg1N13Kt24eCtaNMJfXDH/FqICz8t9lwZ5hX+L3O\n";
+    /// Key B's public key under key A's id, so the key id check passes and the Ed25519 check fails.
+    const TEST_PUB_B_WITH_A_ID: &str = "untrusted comment: minisign public key 0807060504030201\n\
+        RWQBAgMEBQYHCHUPkg1N13Kt24eCtaNMJfXDH/FqICz8t9lwZ5hX+L3O\n";
+    const TEST_MINISIG: &str = "untrusted comment: signature from minisign secret key\n\
+        RUQBAgMEBQYHCItZ3HvBIbacErLuEupG0rCLqr/TYeBHaZU4L1J5Xun6ajhoMSXNrdGm8rXxdoaaOVvt41umDYUeK1jh/pw0Tgw=\n\
+        trusted comment: timestamp:1765000000\tfile:SHA256SUMS.txt\thashed\n\
+        FuPzed45mElFSHE9gs4gmZfHg/XEr6+vOZfzaTJW8ElRvvKchLNN7Ru+zKze+1KtLZum1RyDh+0dk2sZ/isAAQ==\n";
+
+    fn test_key(text: &str) -> PublicKey {
+        parse_update_public_key(text).unwrap()
+    }
+
+    #[test]
+    fn updater_signature_valid_passes() {
+        verify_checksums_signature(&test_key(TEST_PUB_A), TEST_SUMS, TEST_MINISIG).unwrap();
+    }
+
+    /// A signature made by the real minisign 0.12 CLI with a throwaway `-G -W` key (secret key
+    /// discarded), exactly as the release workflow signs: `minisign -S -s key -m SHA256SUMS.txt`.
+    #[test]
+    fn updater_signature_from_minisign_cli_passes() {
+        const CLI_PUB: &str = "untrusted comment: minisign public key 4EA34049C2D0619C\n\
+            RWScYdDCSUCjTkE/0Z9ywG0Fh5EkGOrZ7X7J4dpo0EBfKiKH37CmxUWt\n";
+        const CLI_MSG: &[u8] = b"abc  file\n";
+        const CLI_MINISIG: &str = "untrusted comment: signature from minisign secret key\n\
+            RUScYdDCSUCjThHzlHovkldovHKHjl/5vHxW7au0Idj+6WJxqfidC1CHkoR3x30aRzmYgiuMs9iM6G7akYJEkVWJnmpcvxShug4=\n\
+            trusted comment: timestamp:1796682028\tfile:SHA256SUMS.txt\thashed\n\
+            Na/T8XRhY+abgWOT/GuITri9ez5y+GRwY/LCTnh/JVA+XMBW+lkyzkGy4I6p7sTi/tldfBu4zUHD4er8JNKgAA==\n";
+        verify_checksums_signature(&test_key(CLI_PUB), CLI_MSG, CLI_MINISIG).unwrap();
+        assert!(verify_checksums_signature(&test_key(CLI_PUB), b"abd  file\n", CLI_MINISIG).is_err());
+    }
+
+    #[test]
+    fn updater_embedded_key_is_configured() {
+        assert!(
+            embedded_public_key().is_some(),
+            "packaging/minisign.pub must hold a valid key"
+        );
+    }
+
+    #[test]
+    fn updater_signature_rejects_tampered_sums() {
+        let mut tampered = TEST_SUMS.to_vec();
+        tampered[0] = b'c';
+        assert!(verify_checksums_signature(&test_key(TEST_PUB_A), &tampered, TEST_MINISIG).is_err());
+        let mut extended = TEST_SUMS.to_vec();
+        extended.extend_from_slice(b"0000  evil.tar.gz\n");
+        assert!(verify_checksums_signature(&test_key(TEST_PUB_A), &extended, TEST_MINISIG).is_err());
+    }
+
+    #[test]
+    fn updater_signature_rejects_wrong_key() {
+        assert!(verify_checksums_signature(&test_key(TEST_PUB_B), TEST_SUMS, TEST_MINISIG).is_err());
+        assert!(verify_checksums_signature(&test_key(TEST_PUB_B_WITH_A_ID), TEST_SUMS, TEST_MINISIG).is_err());
+    }
+
+    #[test]
+    fn updater_signature_rejects_malformed_minisig() {
+        let key = test_key(TEST_PUB_A);
+        let edited_comment = TEST_MINISIG.replace("timestamp:1765000000", "timestamp:1765000001");
+        let no_global = TEST_MINISIG.lines().take(3).collect::<Vec<_>>().join("\n");
+        let legacy = TEST_MINISIG.replacen("RUQB", "RWQB", 1);
+        for bad in [
+            "",
+            "untrusted comment: only one line\n",
+            "untrusted comment: x\nnot base64!!\ntrusted comment: y\nAAAA\n",
+            // Valid lines but the trusted comment edited: the global signature no longer matches.
+            edited_comment.as_str(),
+            // Global signature line dropped.
+            no_global.as_str(),
+            // Legacy (non-prehashed) algorithm id "Ed" is refused.
+            legacy.as_str(),
+        ] {
+            assert!(
+                verify_checksums_signature(&key, TEST_SUMS, bad).is_err(),
+                "accepted: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn updater_placeholder_or_missing_key_disables_self_update() {
+        let placeholder = "untrusted comment: PLACEHOLDER: no QuickBrick update signing key is configured yet; see docs/book/src/installing.md\n";
+        assert!(parse_update_public_key(placeholder).is_none());
+        assert!(parse_update_public_key("").is_none());
+        assert!(parse_update_public_key("untrusted comment: minisign public key\nnot-a-key\n").is_none());
+        // A real key carrying the marker is still treated as a placeholder.
+        assert!(parse_update_public_key(&format!("{TEST_PUB_A}# {PLACEHOLDER_KEY_MARKER}\n")).is_none());
+        assert!(parse_update_public_key(TEST_PUB_A).is_some());
+        // The committed file: while it is the placeholder, this build has no key.
+        if EMBEDDED_PUBLIC_KEY.contains(PLACEHOLDER_KEY_MARKER) {
+            assert!(embedded_public_key().is_none());
+        } else {
+            assert!(
+                embedded_public_key().is_some(),
+                "packaging/minisign.pub is not a valid key"
+            );
+        }
+
+        let base = "https://github.com/morelandjo/quickbrick/releases/download/v9.0.0/";
+        let tarball = format!("{base}quickbrick-linux-x86_64.tar.gz");
+        let sums = format!("{base}SHA256SUMS.txt");
+        let sig = format!("{base}SHA256SUMS.txt.minisig");
+        let (tarball, sums, sig) = (Some(tarball.as_str()), Some(sums.as_str()), Some(sig.as_str()));
+        assert!(release_allows_self_update(true, tarball, sums, sig));
+        // No key: never self-update, even for a fully signed release.
+        assert!(!release_allows_self_update(false, tarball, sums, sig));
+        assert!(!compute_can_self_update(false, tarball, sums, sig));
+        // Release without a .minisig (or one from an untrusted URL): fall back to the release page.
+        assert!(!release_allows_self_update(true, tarball, sums, None));
+        assert!(!release_allows_self_update(
+            true,
+            tarball,
+            sums,
+            Some("https://evil.example/SHA256SUMS.txt.minisig")
+        ));
     }
 }
