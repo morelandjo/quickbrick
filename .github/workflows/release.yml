@@ -35,7 +35,7 @@ jobs:
         run: |
           mkdir -p dist/quickbrick-linux-x86_64
           cp target/release/quickbrick target/release/quickbrick-cli dist/quickbrick-linux-x86_64/
-          cp packaging/linux/quickbrick.desktop packaging/linux/quickbrick.svg packaging/linux/quickbrick.xml dist/quickbrick-linux-x86_64/
+          cp packaging/linux/quickbrick.desktop packaging/linux/quickbrick.png packaging/linux/quickbrick.svg packaging/linux/quickbrick.xml dist/quickbrick-linux-x86_64/
           cp packaging/linux/install-user.sh packaging/linux/uninstall-user.sh dist/quickbrick-linux-x86_64/
           cp LICENSE-MIT LICENSE-APACHE dist/quickbrick-linux-x86_64/
           tar -C dist -czf dist/quickbrick-linux-x86_64.tar.gz quickbrick-linux-x86_64

@@ -62,15 +62,35 @@ impl SelectionState {
     }
 
     /// Select all placements sharing the same [`quickbrick_core::ColorId`] as `seed`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn select_by_colour(&mut self, model: &Model, seed: PlacementId, additive: bool) {
-        let Some(target_color) = model.get(seed).map(|p| p.color) else {
+        self.select_by_colour_filtered(model, seed, additive, |_| true);
+    }
+
+    /// Select all recolourable placements sharing the same [`quickbrick_core::ColorId`] as `seed`.
+    ///
+    /// Non-recolourable parts (stickers and fixed-colour assemblies) are never pulled into a
+    /// colour-based selection of a coloured brick, and clicking one selects only itself.
+    pub fn select_by_colour_filtered(
+        &mut self,
+        model: &Model,
+        seed: PlacementId,
+        additive: bool,
+        mut is_recolourable: impl FnMut(&str) -> bool,
+    ) {
+        let Some(seed_p) = model.get(seed) else {
             return;
         };
         if !additive {
             self.selected.clear();
         }
+        if !is_recolourable(seed_p.part.as_str()) {
+            self.selected.insert(seed);
+            return;
+        }
+        let target_color = seed_p.color;
         for p in model.placements() {
-            if p.color == target_color {
+            if p.color == target_color && is_recolourable(p.part.as_str()) {
                 self.selected.insert(p.id);
             }
         }

@@ -23,8 +23,30 @@ pub struct ColorCatalogUi<'a> {
     pub error: Option<&'a str>,
     /// Part currently being placed (ghost) or selected, if any.
     pub context_part: Option<&'a str>,
+    /// Number of parts in the current context (ghost or selection) that cannot be recoloured
+    /// (stickers and fixed-colour assemblies).
+    pub fixed_count: usize,
+    /// Total number of parts in the current context (ghost counts as one).
+    pub context_count: usize,
     /// Produced LDraw colours for `context_part` when known by the catalog.
     pub allowed_colors: Option<&'a [ColorId]>,
+}
+
+/// Warning line for fixed-colour parts (stickers) in the current context, if any.
+///
+/// `fixed` of `total` parts cannot be recoloured. The palette stays visible either way; applying a
+/// colour skips the fixed parts.
+#[must_use]
+pub fn fixed_color_warning(fixed: usize, total: usize) -> Option<String> {
+    if fixed == 0 || total == 0 {
+        None
+    } else if fixed >= total {
+        Some("Stickers keep their printed colours.".to_owned())
+    } else if fixed == 1 {
+        Some("1 sticker in the selection keeps its colours.".to_owned())
+    } else {
+        Some(format!("{fixed} stickers in the selection keep their colours."))
+    }
 }
 
 /// Colour picker state shared across new-part placement, paint, and eyedropper tools.
@@ -129,13 +151,9 @@ impl ColorPickerState {
         let mut request_download = false;
         ui.heading("Colours");
 
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.tool, ActiveTool::Select, "Select");
-            ui.selectable_value(&mut self.tool, ActiveTool::Paint, "Paint");
-            ui.selectable_value(&mut self.tool, ActiveTool::Eyedropper, "Eyedrop");
-        });
-
-        ui.separator();
+        if let Some(warning) = fixed_color_warning(catalog.fixed_count, catalog.context_count) {
+            ui.colored_label(egui::Color32::from_rgb(245, 190, 65), warning);
+        }
 
         // Active / initial colour preview + favourite toggle.
         let active = self.active_color;
@@ -341,6 +359,24 @@ fn fallback_palette() -> Vec<(ColorId, String, egui::Color32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixed_color_warning_states() {
+        assert_eq!(fixed_color_warning(0, 0), None);
+        assert_eq!(fixed_color_warning(0, 3), None);
+        assert_eq!(
+            fixed_color_warning(2, 2).as_deref(),
+            Some("Stickers keep their printed colours.")
+        );
+        assert_eq!(
+            fixed_color_warning(1, 3).as_deref(),
+            Some("1 sticker in the selection keeps its colours.")
+        );
+        assert_eq!(
+            fixed_color_warning(2, 3).as_deref(),
+            Some("2 stickers in the selection keep their colours.")
+        );
+    }
     use quickbrick_core::{Affine3A, PartId};
 
     #[test]

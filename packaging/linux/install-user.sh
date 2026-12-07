@@ -27,18 +27,27 @@ case "${XDG_DATA_HOME:-}" in
     /*) DATA_DIR="$XDG_DATA_HOME" ;;
     *) DATA_DIR="$HOME/.local/share" ;;
 esac
+# Same rule for XDG_CACHE_HOME.
+case "${XDG_CACHE_HOME:-}" in
+    /*) CACHE_DIR="$XDG_CACHE_HOME" ;;
+    *) CACHE_DIR="$HOME/.cache" ;;
+esac
 APP_DIR="$DATA_DIR/applications"
-ICON_DIR="$DATA_DIR/icons/hicolor/scalable/apps"
+ICON_PNG_DIR="$DATA_DIR/icons/hicolor/256x256/apps"
+ICON_SVG_DIR="$DATA_DIR/icons/hicolor/scalable/apps"
 MIME_DIR="$DATA_DIR/mime/packages"
 
 install -Dm755 "$BIN_SRC/quickbrick" "$BIN_DIR/quickbrick"
 install -Dm755 "$BIN_SRC/quickbrick-cli" "$BIN_DIR/quickbrick-cli"
-install -Dm644 "$ASSET_SRC/quickbrick.svg" "$ICON_DIR/quickbrick.svg"
+if [[ -f "$ASSET_SRC/quickbrick.png" ]]; then
+    install -Dm644 "$ASSET_SRC/quickbrick.png" "$ICON_PNG_DIR/quickbrick.png"
+fi
+install -Dm644 "$ASSET_SRC/quickbrick.svg" "$ICON_SVG_DIR/quickbrick.svg"
 install -Dm644 "$ASSET_SRC/quickbrick.xml" "$MIME_DIR/quickbrick.xml"
 
 mkdir -p "$APP_DIR"
-# Point Exec directly at $BIN_DIR/quickbrick so graphical launchers find it even if
-# ~/.local/bin is not in the desktop session's PATH.
+# Point Exec directly at $BIN_DIR/quickbrick and Icon at the installed PNG so graphical
+# launchers find both even if ~/.local/bin is not in PATH or hicolor/index.theme is absent.
 # The path is quoted per the Desktop Entry spec (backslash and double quote escaped; the
 # spec also requires doubling backslashes inside quoted strings, and escaping $ and `).
 exec_path="$BIN_DIR/quickbrick"
@@ -49,6 +58,8 @@ exec_path="${exec_path//\`/\\\`}"
 while IFS= read -r line || [[ -n "$line" ]]; do
     if [[ "$line" == "Exec=quickbrick "* ]]; then
         printf 'Exec="%s" %s\n' "$exec_path" "${line#Exec=quickbrick }"
+    elif [[ "$line" == "Icon=quickbrick" && -f "$ICON_PNG_DIR/quickbrick.png" ]]; then
+        printf 'Icon=%s\n' "$ICON_PNG_DIR/quickbrick.png"
     else
         printf '%s\n' "$line"
     fi
@@ -57,6 +68,16 @@ chmod 644 "$APP_DIR/quickbrick.desktop"
 
 if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database "$APP_DIR" || true
+fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -f -t "$DATA_DIR/icons/hicolor" || true
+fi
+if command -v kbuildsycoca6 >/dev/null 2>&1; then
+    rm -f "$CACHE_DIR/icon-cache.kcache"
+    kbuildsycoca6 --noincremental >/dev/null 2>&1 || true
+elif command -v kbuildsycoca5 >/dev/null 2>&1; then
+    rm -f "$CACHE_DIR/icon-cache.kcache"
+    kbuildsycoca5 --noincremental >/dev/null 2>&1 || true
 fi
 if command -v update-mime-database >/dev/null 2>&1; then
     update-mime-database "$DATA_DIR/mime" || true

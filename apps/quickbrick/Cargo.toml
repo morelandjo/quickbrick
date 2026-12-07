@@ -14,9 +14,11 @@ quickbrick-ldraw.workspace = true
 quickbrick-render.workspace = true
 anyhow.workspace = true
 eframe = { workspace = true, features = ["wgpu", "wayland", "x11", "default_fonts", "clipboard", "links"] }
+png.workspace = true
 rfd.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+ureq.workspace = true
 
 [lints]
 workspace = true
@@ -34,6 +36,7 @@ assets = [
     ["target/release/quickbrick", "usr/bin/quickbrick", "755"],
     ["target/release/quickbrick-cli", "usr/bin/quickbrick-cli", "755"],
     ["../../packaging/linux/quickbrick.desktop", "usr/share/applications/quickbrick.desktop", "644"],
+    ["../../packaging/linux/quickbrick.png", "usr/share/icons/hicolor/256x256/apps/quickbrick.png", "644"],
     ["../../packaging/linux/quickbrick.svg", "usr/share/icons/hicolor/scalable/apps/quickbrick.svg", "644"],
     ["../../packaging/linux/quickbrick.xml", "usr/share/mime/packages/quickbrick.xml", "644"],
     ["../../LICENSE-MIT", "usr/share/doc/quickbrick/LICENSE-MIT", "644"],

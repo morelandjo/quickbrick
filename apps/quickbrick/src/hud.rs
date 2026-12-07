@@ -1,6 +1,6 @@
 //! Translucent viewport HUD overlays: Blender-style left-edge tool rail and top-right view bar.
 
-use eframe::egui::{self, Align2, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
+use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 use quickbrick_render::{Camera, CameraPreset, GroundMode, Projection};
 
 /// Unified viewport tool mode so users can cleanly enter and exit Move / Rotate / Paint / Eyedropper.
@@ -91,12 +91,36 @@ pub fn show_tool_rail(ctx: &egui::Context, viewport_rect: Rect, active: Viewport
     clicked
 }
 
-/// Estimated view-bar width: 4 icon buttons (28 px) + 6 text pills (26 px), 3 px gaps between the
-/// 10 buttons plus the separator, frame margins, separator width and a right-edge margin.
-const VIEW_BAR_BUTTONS: f32 = 10.0;
-const VIEW_BAR_WIDTH: f32 = 28.0 * 4.0 + 26.0 * 6.0 + 3.0 * (VIEW_BAR_BUTTONS + 1.0) + 12.0 + 12.0 + 16.0;
+/// Height of the single-row View bar (28px icons + 10px vertical margin + 12px bottom inset).
+const VIEW_BAR_BOTTOM_OFFSET: f32 = 50.0;
 
-/// Render the translucent floating View bar anchored at the top-right of `viewport_rect`.
+/// Left inset of the View bar from the viewport edge.
+const VIEW_BAR_LEFT: f32 = 12.0;
+/// Approximate width of the full bar: 10 icon buttons (28 px), 9 gaps (3 px), separator and margins.
+const VIEW_BAR_FULL_WIDTH: f32 = 340.0;
+/// Viewport height below which the bar would overlap the tool rail (5 x 32 px at top + 12) and is hidden.
+const VIEW_BAR_MIN_VIEWPORT_HEIGHT: f32 = 250.0;
+
+/// Whether the View bar should show every toggle, only the essentials, or nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ViewBarLayout {
+    Full,
+    /// Drops the six face-view buttons, keeping Isometric, projection, ground and fit.
+    Compact,
+    Hidden,
+}
+
+fn view_bar_layout(viewport: Vec2) -> ViewBarLayout {
+    if viewport.y < VIEW_BAR_MIN_VIEWPORT_HEIGHT {
+        ViewBarLayout::Hidden
+    } else if viewport.x < VIEW_BAR_FULL_WIDTH + 2.0 * VIEW_BAR_LEFT {
+        ViewBarLayout::Compact
+    } else {
+        ViewBarLayout::Full
+    }
+}
+
+/// Render the translucent floating View bar docked at the bottom-left of `viewport_rect`.
 pub fn show_view_bar(
     ctx: &egui::Context,
     viewport_rect: Rect,
@@ -104,6 +128,10 @@ pub fn show_view_bar(
     ground_mode: GroundMode,
 ) -> Option<ViewAction> {
     let mut action = None;
+    let layout = view_bar_layout(viewport_rect.size());
+    if layout == ViewBarLayout::Hidden {
+        return None;
+    }
     let frame = egui::Frame::NONE
         .fill(HUD_BG)
         .stroke(Stroke::new(1.0, HUD_BORDER))
@@ -113,10 +141,9 @@ pub fn show_view_bar(
     let is_ortho = matches!(camera.projection, Projection::Orthographic { .. });
 
     egui::Area::new(egui::Id::unique("viewport_view_bar"))
-        .anchor(Align2::LEFT_TOP, Vec2::ZERO)
         .fixed_pos(Pos2::new(
-            (viewport_rect.right() - VIEW_BAR_WIDTH).max(viewport_rect.left() + 58.0),
-            viewport_rect.top() + 12.0,
+            viewport_rect.left() + VIEW_BAR_LEFT,
+            (viewport_rect.bottom() - VIEW_BAR_BOTTOM_OFFSET).max(viewport_rect.top() + 12.0),
         ))
         .order(egui::Order::Foreground)
         .interactable(true)
@@ -128,15 +155,22 @@ pub fn show_view_bar(
                     if icon_button(ui, Vec2::splat(28.0), false, "Isometric View", draw_iso_cube_glyph) {
                         action = Some(ViewAction::Preset(CameraPreset::Isometric));
                     }
-                    for (short, tip, preset) in [
-                        ("F", "Front View", CameraPreset::Front),
-                        ("Bk", "Back View", CameraPreset::Back),
-                        ("L", "Left View", CameraPreset::Left),
-                        ("R", "Right View", CameraPreset::Right),
-                        ("T", "Top View", CameraPreset::Top),
-                        ("Bt", "Bottom View", CameraPreset::Bottom),
-                    ] {
-                        if text_pill_button(ui, short, false, tip) {
+                    let face_views: &[(&str, CameraPreset)] = if layout == ViewBarLayout::Full {
+                        &[
+                            ("Front View", CameraPreset::Front),
+                            ("Back View", CameraPreset::Back),
+                            ("Left View", CameraPreset::Left),
+                            ("Right View", CameraPreset::Right),
+                            ("Top View", CameraPreset::Top),
+                            ("Bottom View", CameraPreset::Bottom),
+                        ]
+                    } else {
+                        &[]
+                    };
+                    for &(tip, preset) in face_views {
+                        if icon_button(ui, Vec2::splat(28.0), false, tip, |p, r, c| {
+                            draw_cube_face_glyph(p, r, preset, c);
+                        }) {
                             action = Some(ViewAction::Preset(preset));
                         }
                     }
@@ -198,25 +232,83 @@ fn icon_button(
     resp.on_hover_text(tooltip).clicked()
 }
 
-fn text_pill_button(ui: &mut egui::Ui, text: &str, active: bool, tooltip: &str) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(26.0, 28.0), Sense::click());
-    let bg = if active {
-        BTN_ACTIVE
-    } else if resp.hovered() {
-        BTN_HOVER
-    } else {
-        Color32::TRANSPARENT
-    };
-    let fg = if active { ICON_ACTIVE } else { ICON_IDLE };
-    ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        text,
-        egui::FontId::proportional(11.5),
-        fg,
-    );
-    resp.on_hover_text(tooltip).clicked()
+/// Draw an isometric cube with the face corresponding to `preset` highlighted.
+fn draw_cube_face_glyph(p: &egui::Painter, r: Rect, preset: CameraPreset, c: Color32) {
+    let dim = Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 110);
+    let outline = Stroke::new(1.3, dim);
+    let accent = Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 235);
+    let back_fill = Color32::from_rgba_unmultiplied(56, 189, 248, 175);
+
+    let cx = r.center().x;
+    let cy = r.center().y;
+    let dx = r.width() * 0.44;
+    let dy = r.height() * 0.24;
+    let top = Pos2::new(cx, r.top() + 0.5);
+    let mid = Pos2::new(cx, cy);
+    let bot = Pos2::new(cx, r.bottom() - 0.5);
+    let tl = Pos2::new(cx - dx, cy - dy);
+    let tr = Pos2::new(cx + dx, cy - dy);
+    let bl = Pos2::new(cx - dx, cy + dy);
+    let br = Pos2::new(cx + dx, cy + dy);
+    // Interior back vertex (opposite `mid`) for Back/Bottom/Left-rear face icons.
+
+    // Fill the highlighted face first so crisp outlines draw on top.
+    match preset {
+        CameraPreset::Top => {
+            p.add(egui::Shape::convex_polygon(
+                vec![top, tr, mid, tl],
+                accent,
+                Stroke::NONE,
+            ));
+        }
+        CameraPreset::Bottom => {
+            let b_top = Pos2::new(cx, cy + dy * 0.15);
+            p.add(egui::Shape::convex_polygon(
+                vec![b_top, br, bot, bl],
+                back_fill,
+                Stroke::NONE,
+            ));
+        }
+        CameraPreset::Front => {
+            // Front-left face (camera looks from +Z/+X isometric orientation)
+            p.add(egui::Shape::convex_polygon(
+                vec![tl, mid, bot, bl],
+                accent,
+                Stroke::NONE,
+            ));
+        }
+        CameraPreset::Right => {
+            p.add(egui::Shape::convex_polygon(
+                vec![mid, tr, br, bot],
+                accent,
+                Stroke::NONE,
+            ));
+        }
+        CameraPreset::Back => {
+            // Rear-right face behind the front-left face (shown in translucent cyan)
+            let rear_c = Pos2::new(cx, top.y + (bot.y - top.y) * 0.52);
+            p.add(egui::Shape::convex_polygon(
+                vec![top, tr, br, rear_c],
+                back_fill,
+                Stroke::NONE,
+            ));
+        }
+        CameraPreset::Left => {
+            // Rear-left face (shown in translucent cyan)
+            let rear_c = Pos2::new(cx, top.y + (bot.y - top.y) * 0.52);
+            p.add(egui::Shape::convex_polygon(
+                vec![top, rear_c, bl, tl],
+                back_fill,
+                Stroke::NONE,
+            ));
+        }
+        CameraPreset::Isometric => {}
+    }
+
+    p.add(egui::Shape::closed_line(vec![top, tr, br, bot, bl, tl], outline));
+    p.line_segment([tl, mid], outline);
+    p.line_segment([tr, mid], outline);
+    p.line_segment([mid, bot], outline);
 }
 
 fn draw_tool_glyph(p: &egui::Painter, r: Rect, tool: ViewportTool, c: Color32) {
@@ -373,4 +465,16 @@ fn draw_fit_glyph(p: &egui::Painter, r: Rect, c: Color32) {
         s,
         StrokeKind::Middle,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn view_bar_layout_degrades_with_viewport_size() {
+        assert_eq!(view_bar_layout(Vec2::new(1200.0, 800.0)), ViewBarLayout::Full);
+        assert_eq!(view_bar_layout(Vec2::new(300.0, 800.0)), ViewBarLayout::Compact);
+        assert_eq!(view_bar_layout(Vec2::new(1200.0, 200.0)), ViewBarLayout::Hidden);
+    }
 }
