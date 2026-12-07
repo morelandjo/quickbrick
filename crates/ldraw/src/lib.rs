@@ -11,6 +11,7 @@ pub mod flatten;
 pub mod library;
 pub mod model_io;
 pub mod parser;
+pub mod search;
 pub mod writer;
 
 pub use ast::{
@@ -34,4 +35,5 @@ pub use library::{
 };
 pub use model_io::{open_model_bytes, open_model_document, open_model_str, save_model_document, save_model_mpd};
 pub use parser::{parse_bytes, parse_line, parse_str};
+pub use search::{CategoryCount, PartSearchIndex};
 pub use writer::{write_document, write_document_to, write_file_lines, write_line};

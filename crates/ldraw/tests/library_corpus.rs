@@ -9,7 +9,8 @@
 
 use quickbrick_core::{ColorId, Vec3};
 use quickbrick_ldraw::{
-    BakedMeshCache, LibrarySource, PartIndex, PartKind, flatten_part, parse_bytes, parse_str, write_document,
+    BakedMeshCache, LibrarySource, PartIndex, PartKind, PartSearchIndex, flatten_part, parse_bytes, parse_str,
+    write_document,
 };
 use std::fs::File;
 use std::io::Read;
@@ -207,4 +208,35 @@ fn benchmark_library_parse_and_bake() {
     assert_eq!(cold.failed, 0);
     assert_eq!(warm.cache_hits, sample.len());
     let _ = std::fs::remove_dir_all(&cache_root);
+}
+
+#[test]
+#[ignore = "requires local LDraw complete.zip (run `cargo xtask fetch-library`)"]
+fn benchmark_part_search_under_50ms() {
+    use std::time::Instant;
+
+    let zip_path = locate_complete_zip();
+    let index = PartIndex::build(LibrarySource::from_path(&zip_path).unwrap()).unwrap();
+    let t_build = Instant::now();
+    let search = PartSearchIndex::from_part_index(&index);
+    let build_ms = t_build.elapsed().as_secs_f64() * 1000.0;
+
+    let queries = ["brick 2 x 4", "3001", "slope 45", "technic pin"];
+    let mut worst_ms = 0.0_f64;
+    for q in queries {
+        let t = Instant::now();
+        let hits = search.search(&index, q, None, 50);
+        let ms = t.elapsed().as_secs_f64() * 1000.0;
+        if ms > worst_ms {
+            worst_ms = ms;
+        }
+        println!("SEARCH_BENCH: query={q:?} hits={} ms={ms:.2}", hits.len());
+        assert!(!hits.is_empty(), "expected hits for {q:?}");
+    }
+    println!(
+        "SEARCH_BENCH_SUMMARY: parts={} categories={} build_ms={build_ms:.1} worst_query_ms={worst_ms:.2}",
+        search.len(),
+        search.categories().len(),
+    );
+    assert!(worst_ms < 50.0, "search exceeded 50 ms target: worst={worst_ms:.2} ms");
 }

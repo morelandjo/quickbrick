@@ -3,12 +3,15 @@
 //! Renders LDraw models through an `egui_wgpu` paint callback (#16) with ground grid/baseplate
 //! toggle (#17) and live file-watch reload for MCP edits (#36, D9).
 
+mod color_picker;
 mod viewport;
 mod watcher;
 
+use color_picker::{ActiveTool, ColorPickerState};
 use eframe::egui;
 use eframe::egui_wgpu;
-use quickbrick_core::{ColorId, ColorTable, Model, Vec3};
+use quickbrick_connect::{DEFAULT_INWARD_TOLERANCE, Obb, PickTarget, Ray, pick_ray};
+use quickbrick_core::{ColorId, ColorTable, CommandStack, Model, PlacementId, Vec3};
 use quickbrick_ldraw::{
     FlattenedMesh, PartIndex, PartResolver, flatten_part, line_color_for_placement, locate_library, open_model_bytes,
 };
@@ -58,6 +61,9 @@ impl PartMeshCache {
 
 struct QuickBrickApp {
     model: Model,
+    command_stack: CommandStack,
+    selected: Option<PlacementId>,
+    color_picker: ColorPickerState,
     library: Option<PartIndex>,
     part_meshes: PartMeshCache,
     colors: ColorTable,
@@ -97,6 +103,9 @@ impl QuickBrickApp {
     fn with_library(library: Option<PartIndex>, colors: ColorTable) -> Self {
         Self {
             model: Model::new(),
+            command_stack: CommandStack::new(),
+            selected: None,
+            color_picker: ColorPickerState::default(),
             library,
             part_meshes: PartMeshCache::default(),
             colors,
@@ -247,6 +256,64 @@ impl QuickBrickApp {
 
         model_bounds
     }
+
+    /// Cast a screen-space pick ray from `(ndc_x, ndc_y)` into the current model.
+    fn pick_at_ndc(&mut self, ndc_x: f32, ndc_y: f32, aspect: f32) -> Option<PlacementId> {
+        let (origin, dir) = self.camera.screen_ray(ndc_x, ndc_y, aspect);
+        let ray = Ray::new(origin, dir);
+
+        // Pre-fetch triangles & bounds for every placement so PickTarget borrows cleanly.
+        let mut owned_tris: Vec<Vec<[Vec3; 3]>> = Vec::with_capacity(self.model.len());
+        let mut obbs: Vec<Obb> = Vec::with_capacity(self.model.len());
+
+        for placement in self.model.placements() {
+            let key = placement.part.as_str().to_ascii_lowercase();
+            let mesh = self.part_meshes.get(&key, self.library.as_ref());
+            let (bmin, bmax) = mesh
+                .as_ref()
+                .and_then(|m| m.bounds)
+                .unwrap_or((Vec3::new(-40.0, 0.0, -20.0), Vec3::new(40.0, 24.0, 20.0)));
+            obbs.push(Obb::from_local_bounds(
+                bmin,
+                bmax,
+                placement.transform,
+                DEFAULT_INWARD_TOLERANCE,
+            ));
+            let tris = mesh
+                .map(|m| m.triangles.iter().map(|t| t.vertices).collect())
+                .unwrap_or_default();
+            owned_tris.push(tris);
+        }
+
+        let targets: Vec<PickTarget<'_>> = self
+            .model
+            .placements()
+            .iter()
+            .enumerate()
+            .map(|(i, p)| PickTarget {
+                placement_id: p.id,
+                transform: p.transform,
+                obb: obbs[i],
+                local_triangles: (!owned_tris[i].is_empty()).then_some(owned_tris[i].as_slice()),
+            })
+            .collect();
+
+        pick_ray(&ray, &targets).map(|hit| hit.placement_id)
+    }
+
+    fn undo(&mut self) {
+        if let Ok(true) = self.command_stack.undo(&mut self.model) {
+            self.rebuild_scene();
+            self.status_message = "Undid last edit".to_owned();
+        }
+    }
+
+    fn redo(&mut self) {
+        if let Ok(true) = self.command_stack.redo(&mut self.model) {
+            self.rebuild_scene();
+            self.status_message = "Redid edit".to_owned();
+        }
+    }
 }
 
 /// Surface colour of a part placed in `color`.
@@ -316,6 +383,20 @@ impl eframe::App for QuickBrickApp {
                         ui.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                 });
+                ui.menu_button("Edit", |ui| {
+                    if ui
+                        .add_enabled(self.command_stack.can_undo(), egui::Button::new("Undo (Ctrl+Z)"))
+                        .clicked()
+                    {
+                        self.undo();
+                    }
+                    if ui
+                        .add_enabled(self.command_stack.can_redo(), egui::Button::new("Redo (Ctrl+Y)"))
+                        .clicked()
+                    {
+                        self.redo();
+                    }
+                });
                 ui.menu_button("View", |ui| {
                     for (label, preset) in [
                         ("Isometric", CameraPreset::Isometric),
@@ -356,16 +437,67 @@ impl eframe::App for QuickBrickApp {
         });
 
         egui::Panel::right("properties").show(ui, |ui| {
+            self.color_picker.ui(ui, &self.colors);
+            ui.separator();
             ui.heading("Camera");
             ui.label(format!("Distance: {:.0} LDU", self.camera.distance));
-            ui.label("Left-drag: orbit");
-            ui.label("Right-drag: pan");
-            ui.label("Scroll: zoom");
+            ui.label("Left-drag: orbit | Click: pick/paint");
+            ui.label("Right-drag: pan | Scroll: zoom");
+            if let Some(sel) = self.selected {
+                ui.separator();
+                ui.label(format!("Selected: #{sel}"));
+            }
         });
+
+        // Keyboard shortcuts for Undo / Redo.
+        if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Z)) {
+            if ui.input(|i| i.modifiers.shift) {
+                self.redo();
+            } else {
+                self.undo();
+            }
+        } else if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Y)) {
+            self.redo();
+        }
 
         egui::CentralPanel::default().show(ui, |ui| {
             let avail = ui.available_size();
             let (rect, response) = ui.allocate_exact_size(avail, egui::Sense::click_and_drag());
+
+            if response.clicked_by(egui::PointerButton::Primary)
+                && let Some(pos) = response.interact_pointer_pos()
+                && rect.width() > 0.0
+                && rect.height() > 0.0
+            {
+                let ndc_x = ((pos.x - rect.left()) / rect.width()) * 2.0 - 1.0;
+                let ndc_y = 1.0 - ((pos.y - rect.top()) / rect.height()) * 2.0;
+                let aspect = rect.width() / rect.height();
+                if let Some(hit_id) = self.pick_at_ndc(ndc_x, ndc_y, aspect) {
+                    match self.color_picker.tool {
+                        ActiveTool::Select => {
+                            self.selected = Some(hit_id);
+                            self.status_message = format!("Selected placement #{hit_id}");
+                        }
+                        ActiveTool::Paint => {
+                            if let Ok(true) =
+                                self.color_picker
+                                    .paint_placement(&mut self.model, &mut self.command_stack, hit_id)
+                            {
+                                self.rebuild_scene();
+                                self.status_message =
+                                    format!("Painted #{hit_id} with colour {}", self.color_picker.active_color.0);
+                            }
+                        }
+                        ActiveTool::Eyedropper => {
+                            if let Some(col) = self.color_picker.eyedrop_placement(&self.model, hit_id) {
+                                self.status_message = format!("Picked colour {} from #{hit_id}", col.0);
+                            }
+                        }
+                    }
+                } else if self.color_picker.tool == ActiveTool::Select {
+                    self.selected = None;
+                }
+            }
 
             if response.dragged_by(egui::PointerButton::Primary) {
                 let d = response.drag_delta();

@@ -93,7 +93,7 @@ gizmos). M5 only needs core commands, so the CLI half can start after M1.
   - Categories from `!CATEGORY` ("Building palette", "Default palettes").
   - Thumbnails rendered once and cached.
   - Colour picker, initial colour for new parts, favourite colours, recents ("Color palette", "Initial color", "Recently used parts").
-- **Exit criteria:** search returns results in under 50 ms over the full library (target, unmeasured); thumbnails for the whole library generate in the background without blocking the UI.
+- **Exit criteria:** search over the full library (`ldraw/complete.zip`, 25,235 parts / 135 categories, measured on Linux `--release` 2026-12-06) builds in **11.3 ms** and returns results in **0.33–2.92 ms** (under the 50 ms target); thumbnails for the whole library generate in the background without blocking the UI.
 - **Depends on:** M1 for data; M3 for placing from the palette.
 
 ## M5 MCP and CLI
