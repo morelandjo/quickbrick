@@ -54,8 +54,8 @@ fn benchmark_5000_real_3001_lod() {
     }
     assert_eq!(instances.len(), 5_000);
 
-    let mut camera = Camera::default();
-    camera.fit_to_bounds(
+    let mut start_camera = Camera::default();
+    start_camera.fit_to_bounds(
         Vec3::new(-40.0, -240.0, -20.0),
         Vec3::new(2000.0, 24.0, 800.0),
         width as f32 / height as f32,
@@ -71,6 +71,8 @@ fn benchmark_5000_real_3001_lod() {
         ("Simplified", StudDetail::Simplified),
         ("Omitted", StudDetail::Omitted),
     ] {
+        // Same starting pose for every tier so tiers are comparable.
+        let mut camera = start_camera;
         let flat = flatten_part_with_lod("3001.dat", ColorId::MAIN, &index, detail)
             .expect("3001.dat must exist in LDraw library");
         let tris_per_brick = flat.triangles.len();

@@ -6,7 +6,7 @@ use quickbrick_core::Vec3;
 use quickbrick_render::{
     Camera, ConditionalLineVertex, EdgeVertex, GpuMesh, GroundConfig, GroundMode, InstancedRenderer, LineRenderer,
     MeshVertex, RenderInstance, StudLodConfig, StudLodLevel, build_baseplate, build_ground_grid_vertices,
-    select_stud_lod,
+    select_stud_lod, select_stud_lod_with_hysteresis,
 };
 use std::sync::Arc;
 
@@ -167,6 +167,8 @@ pub struct ViewportResources {
     scene_instance_count: usize,
     /// Per-frame scratch buffer with per-instance LOD offsets applied.
     lod_instances: Vec<RenderInstance>,
+    /// Previous frame's LOD tier per part instance (parallel to `instances`), for hysteresis.
+    lod_levels: Vec<StudLodLevel>,
     /// Scene version, ground and per-instance "Full tier" flags the line buffers were last
     /// uploaded for; lines are re-assembled only when one of them changes.
     lines_uploaded: Option<(u64, GroundConfig)>,
@@ -262,6 +264,7 @@ impl ViewportResources {
             instances: Vec::new(),
             scene_instance_count: 0,
             lod_instances: Vec::new(),
+            lod_levels: Vec::new(),
             lines_uploaded: None,
             line_tiers_uploaded: Vec::new(),
             line_tiers: Vec::new(),
@@ -370,6 +373,7 @@ impl ViewportResources {
         }
 
         self.uploaded = Some(key);
+        self.lod_levels.clear();
     }
 
     /// Upload ground, part and overlay lines, choosing each part instance's line set from its
@@ -419,6 +423,10 @@ pub fn lod_tier_offset(level: StudLodLevel) -> usize {
 /// Populate `out` with `instances`, offsetting `mesh_id` for the first `scene_instance_count`
 /// part instances according to `mode` and projected stud size in `camera`.
 ///
+/// `levels` holds the previous tier per part instance. In `Auto` mode it is fed to the hysteresis
+/// selector so tiers do not flicker at a threshold; when its length does not match the part count
+/// (fresh scene) it is reseeded from the stateless selector.
+///
 /// Trailing non-part instances (such as the baseplate) keep their `mesh_id` unchanged.
 pub fn resolve_lod_instances(
     instances: &[RenderInstance],
@@ -426,24 +434,28 @@ pub fn resolve_lod_instances(
     camera: &Camera,
     viewport_height_px: f32,
     mode: StudLodMode,
+    levels: &mut Vec<StudLodLevel>,
     out: &mut Vec<RenderInstance>,
 ) {
     out.clear();
     out.extend_from_slice(instances);
     let config = StudLodConfig::default();
     let count = scene_instance_count.min(out.len());
-    for inst in &mut out[..count] {
+    let fresh = levels.len() != count;
+    if fresh {
+        levels.clear();
+        levels.resize(count, StudLodLevel::Full);
+    }
+    for (inst, prev) in out[..count].iter_mut().zip(levels.iter_mut()) {
+        let pos = Vec3::from(inst.transform.translation);
         let level = match mode {
-            StudLodMode::Auto => select_stud_lod(
-                camera,
-                Vec3::from(inst.transform.translation),
-                viewport_height_px,
-                &config,
-            ),
+            StudLodMode::Auto if fresh => select_stud_lod(camera, pos, viewport_height_px, &config),
+            StudLodMode::Auto => select_stud_lod_with_hysteresis(camera, pos, viewport_height_px, &config, *prev),
             StudLodMode::ForceFull => StudLodLevel::Full,
             StudLodMode::ForceSimplified => StudLodLevel::Simplified,
             StudLodMode::ForceOmitted => StudLodLevel::Omitted,
         };
+        *prev = level;
         inst.mesh_id += lod_tier_offset(level);
     }
 }
@@ -482,6 +494,7 @@ impl egui_wgpu::CallbackTrait for ViewportCallback {
             &self.camera,
             h as f32,
             self.stud_lod,
+            &mut res.lod_levels,
             &mut res.lod_instances,
         );
         res.sync_lines(device, queue, &self.scene, &self.ground);
@@ -556,32 +569,71 @@ mod tests {
             ..Camera::default()
         };
         let mut out = Vec::new();
+        let mut levels = Vec::new();
 
         // Close up -> Full (+0)
-        resolve_lod_instances(&instances, 2, &cam, 800.0, StudLodMode::Auto, &mut out);
+        resolve_lod_instances(&instances, 2, &cam, 800.0, StudLodMode::Auto, &mut levels, &mut out);
         assert_eq!(out[0].mesh_id, 0);
         assert_eq!(out[1].mesh_id, 3);
         assert_eq!(out[2].mesh_id, 6, "baseplate must not be LOD-offset");
 
         // Mid distance -> Simplified (+1)
         cam.distance = 2_000.0;
-        resolve_lod_instances(&instances, 2, &cam, 800.0, StudLodMode::Auto, &mut out);
+        resolve_lod_instances(&instances, 2, &cam, 800.0, StudLodMode::Auto, &mut levels, &mut out);
         assert_eq!(out[0].mesh_id, 1);
         assert_eq!(out[1].mesh_id, 4);
         assert_eq!(out[2].mesh_id, 6);
 
         // Far away -> Omitted (+2)
         cam.distance = 8_000.0;
-        resolve_lod_instances(&instances, 2, &cam, 800.0, StudLodMode::Auto, &mut out);
+        resolve_lod_instances(&instances, 2, &cam, 800.0, StudLodMode::Auto, &mut levels, &mut out);
         assert_eq!(out[0].mesh_id, 2);
         assert_eq!(out[1].mesh_id, 5);
         assert_eq!(out[2].mesh_id, 6);
 
         // Manual override ignores camera distance.
-        resolve_lod_instances(&instances, 2, &cam, 800.0, StudLodMode::ForceFull, &mut out);
+        resolve_lod_instances(
+            &instances,
+            2,
+            &cam,
+            800.0,
+            StudLodMode::ForceFull,
+            &mut levels,
+            &mut out,
+        );
         assert_eq!(out[0].mesh_id, 0);
         assert_eq!(out[1].mesh_id, 3);
         assert_eq!(out[2].mesh_id, 6);
+    }
+
+    #[test]
+    fn resolve_lod_hysteresis_keeps_tier_when_size_oscillates_at_threshold() {
+        let instances = vec![dummy_instance(0, Vec3::ZERO)];
+        let cfg = StudLodConfig::default();
+        let mut cam = Camera {
+            target: Vec3::ZERO,
+            ..Camera::default()
+        };
+        // Find the distance where the stateless selector flips Full -> Simplified.
+        let flip = (1..20_000)
+            .map(|d| d as f32)
+            .find(|&d| {
+                cam.distance = d;
+                select_stud_lod(&cam, Vec3::ZERO, 800.0, &cfg) != StudLodLevel::Full
+            })
+            .unwrap_or(20_000.0);
+        let mut levels = Vec::new();
+        let mut out = Vec::new();
+        cam.distance = flip - 10.0;
+        resolve_lod_instances(&instances, 1, &cam, 800.0, StudLodMode::Auto, &mut levels, &mut out);
+        let start = out[0].mesh_id;
+        assert_eq!(start, 0, "starts Full just inside the threshold");
+        // Jitter by about +/-1% around the threshold, well inside the 10% band.
+        for i in 0..20 {
+            cam.distance = flip * if i % 2 == 0 { 1.01 } else { 0.99 };
+            resolve_lod_instances(&instances, 1, &cam, 800.0, StudLodMode::Auto, &mut levels, &mut out);
+            assert_eq!(out[0].mesh_id, start, "tier flickered at frame {i}");
+        }
     }
 
     #[test]
