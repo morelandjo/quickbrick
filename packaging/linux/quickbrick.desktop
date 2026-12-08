@@ -1,11 +1,11 @@
 [Desktop Entry]
 Type=Application
 Name=QuickBrick
-Comment=Open-source LEGO-compatible brick designer
+Comment=Open-source brick designer
 Exec=quickbrick %f
 Icon=quickbrick
 Terminal=false
 Categories=Graphics;3DGraphics;
 MimeType=application/x-ldraw;
-Keywords=lego;brick;ldraw;cad;3d;
+Keywords=brick;ldraw;cad;3d;
 StartupWMClass=quickbrick

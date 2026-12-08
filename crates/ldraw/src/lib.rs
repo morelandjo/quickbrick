@@ -9,6 +9,7 @@ pub mod color_catalog;
 pub mod download;
 pub mod error;
 pub mod flatten;
+pub mod import;
 pub mod library;
 pub mod model_io;
 pub mod parser;
@@ -27,20 +28,28 @@ pub use color_catalog::{
 };
 pub use download::{
     DownloadError, DownloadProgress, DownloadResult, LDCAD_SHADOW_ZIP_URL, LDRAW_COMPLETE_ZIP_URL,
-    download_ldraw_library, download_shadow_library, download_zip_resumable, download_zip_resumable_cancellable,
-    use_existing_library,
+    LDRAW_UNOFFICIAL_ZIP_URL, download_ldraw_library, download_shadow_library, download_zip_resumable,
+    download_zip_resumable_cancellable, use_existing_library,
 };
 pub use error::{ParseError, ParseErrorKind};
 pub use flatten::{
     FlattenWarning, FlattenedEdge, FlattenedMesh, FlattenedOptionalLine, FlattenedTriangle, MemoryResolver,
-    PartResolver, StudDetail, SubfileVisit, flatten_document, flatten_part, flatten_part_with_lod,
+    OverlayResolver, PartResolver, StudDetail, SubfileVisit, flatten_document, flatten_part, flatten_part_with_lod,
     line_color_for_placement,
+};
+pub use import::{
+    ImportError, ModelFormat, extract_studio_io_custom_parts, ldd_material_to_ldraw_color, open_any_model_bytes,
+    open_lxf_bytes, open_lxfml_bytes, open_studio_io_bytes,
 };
 pub use library::{
     LibraryError, LibrarySource, PartEntry, PartIndex, PartKind, SHADOW_ZIP_NAME, ShadowLibrary,
-    default_user_library_dir, default_user_library_path, locate_library, locate_shadow_library,
+    default_custom_parts_dir, default_unofficial_library_path, default_user_library_dir, default_user_library_path,
+    locate_library, locate_shadow_library,
 };
-pub use model_io::{open_model_bytes, open_model_document, open_model_str, save_model_document, save_model_mpd};
+pub use model_io::{
+    extract_mpd_custom_parts, open_model_bytes, open_model_document, open_model_str, save_model_document,
+    save_model_document_with_custom_parts, save_model_mpd, save_model_mpd_with_custom_parts,
+};
 pub use parser::{parse_bytes, parse_line, parse_str};
 pub use search::{CategoryCount, PartSearchIndex};
 pub use writer::{write_document, write_document_to, write_file_lines, write_line};

@@ -27,7 +27,7 @@ use crate::error::{ParseError, ParseErrorKind};
 use crate::parser::parse_str_checked;
 use crate::writer::write_document;
 use quickbrick_core::{Affine3A, ColorId, Model, PartId, transform_to_ldraw};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 const MAX_SUBMODEL_DEPTH: usize = 64;
 
@@ -97,7 +97,7 @@ fn open_model_document_named(doc: &Document, source: Option<&str>) -> Result<Mod
 }
 
 /// Check one placement transform against the rules in the module docs.
-fn validate_placement_transform(file: &str, transform: Affine3A) -> Result<(), ParseErrorKind> {
+pub(crate) fn validate_placement_transform(file: &str, transform: Affine3A) -> Result<(), ParseErrorKind> {
     let m = transform.matrix3;
     let finite =
         m.x_axis.is_finite() && m.y_axis.is_finite() && m.z_axis.is_finite() && transform.translation.is_finite();
@@ -161,6 +161,7 @@ fn flatten_file_into_model(
 
         if doc.is_mpd
             && let Some(embedded) = doc.find_file(&sub.file)
+            && !is_geometry_part_block(embedded)
         {
             let key = normalise_key(&sub.file);
             if visited.insert(key.clone()) {
@@ -177,37 +178,116 @@ fn flatten_file_into_model(
     Ok(())
 }
 
+/// Returns `true` when an embedded MPD block defines raw geometry (triangles, quads, edges, or
+/// optional lines) — i.e., an embedded custom part rather than a pure submodel assembly.
+fn is_geometry_part_block(block: &LdrFile) -> bool {
+    block.lines.iter().any(|l| {
+        matches!(
+            l,
+            Line::Triangle(_) | Line::Quad(_) | Line::LineSegment(_) | Line::OptionalLine(_)
+        )
+    })
+}
+
+/// Extract embedded custom part blocks (non-main `0 FILE` blocks containing raw geometry lines)
+/// from an `.mpd` byte slice, keyed by normalised lowercase part name.
+#[must_use]
+pub fn extract_mpd_custom_parts(bytes: &[u8]) -> HashMap<String, Document> {
+    let text = String::from_utf8_lossy(bytes);
+    let Ok(doc) = crate::parser::parse_str(&text, None) else {
+        return HashMap::new();
+    };
+    if !doc.is_mpd {
+        return HashMap::new();
+    }
+    let mut out = HashMap::new();
+    for block in doc.files.iter().skip(1) {
+        if !is_geometry_part_block(block) {
+            continue;
+        }
+        let Some(name) = block.name.as_deref() else {
+            continue;
+        };
+        let key = normalise_key(name);
+        out.insert(
+            key,
+            Document {
+                files: vec![block.clone()],
+                is_mpd: false,
+            },
+        );
+    }
+    out
+}
+
 fn normalise_key(name: &str) -> String {
     name.trim().replace('\\', "/").to_ascii_lowercase()
 }
 
 /// Convert a [`Model`] into a valid MPD [`Document`].
 pub fn save_model_document(model: &Model, file_name: &str) -> Document {
+    save_model_document_with_custom_parts(model, file_name, &HashMap::new())
+}
+
+/// Convert a [`Model`] into a valid MPD [`Document`], embedding any referenced custom parts from
+/// `custom_parts` as trailing `0 FILE <part>` blocks so the saved `.mpd` is self-contained.
+pub fn save_model_document_with_custom_parts(
+    model: &Model,
+    file_name: &str,
+    custom_parts: &HashMap<String, Document>,
+) -> Document {
     let mut lines = Vec::with_capacity(model.len() + 3);
     lines.push(Line::Meta(Meta::Comment(file_name.to_owned())));
     lines.push(Line::Meta(Meta::Name(file_name.to_owned())));
     lines.push(Line::Meta(Meta::Author("QuickBrick".to_owned())));
 
+    let mut referenced_custom: Vec<String> = Vec::new();
     for placement in model.placements() {
+        let part_str = placement.part.as_str();
+        let key = normalise_key(part_str);
+        if custom_parts.contains_key(&key) && !referenced_custom.contains(&key) {
+            referenced_custom.push(key);
+        }
         lines.push(Line::SubfileRef(SubfileRef {
             color: placement.color,
             transform: transform_to_ldraw(placement.transform),
-            file: placement.part.as_str().to_owned(),
+            file: part_str.to_owned(),
         }));
     }
+    referenced_custom.sort();
 
-    Document {
-        files: vec![LdrFile {
-            name: Some(file_name.to_owned()),
-            lines,
-        }],
-        is_mpd: true,
+    let mut files = Vec::with_capacity(1 + referenced_custom.len());
+    files.push(LdrFile {
+        name: Some(file_name.to_owned()),
+        lines,
+    });
+    for key in referenced_custom {
+        if let Some(doc) = custom_parts.get(&key)
+            && let Some(main) = doc.main_file()
+        {
+            files.push(LdrFile {
+                name: Some(key),
+                lines: main.lines.clone(),
+            });
+        }
     }
+
+    Document { files, is_mpd: true }
 }
 
 /// Serialise a [`Model`] directly to a valid `.mpd` string.
 pub fn save_model_mpd(model: &Model, file_name: &str) -> String {
     let doc = save_model_document(model, file_name);
+    write_document(&doc)
+}
+
+/// Serialise a [`Model`] and any referenced embedded custom parts into a self-contained `.mpd` string.
+pub fn save_model_mpd_with_custom_parts(
+    model: &Model,
+    file_name: &str,
+    custom_parts: &HashMap<String, Document>,
+) -> String {
+    let doc = save_model_document_with_custom_parts(model, file_name, custom_parts);
     write_document(&doc)
 }
 
@@ -273,5 +353,32 @@ mod tests {
         assert_eq!(err.line, 0);
         assert_eq!(err.block.as_deref(), Some("sub.ldr"));
         assert!(matches!(err.kind, ParseErrorKind::TransformScaleTooLarge { .. }));
+    }
+
+    #[test]
+    fn mpd_round_trips_embedded_custom_parts() {
+        let mut model = Model::new();
+        model.insert(PartId::from("3001.dat"), ColorId(4), Affine3A::IDENTITY);
+        model.insert(PartId::from("bl_5850.dat"), ColorId(72), Affine3A::IDENTITY);
+
+        let custom_doc =
+            crate::parser::parse_str("0 Custom Arch\n3 16 0 0 0 10 0 0 0 10 0\n", Some("bl_5850.dat")).unwrap();
+        let mut custom_parts = HashMap::new();
+        custom_parts.insert("bl_5850.dat".to_owned(), custom_doc);
+
+        let saved = save_model_mpd_with_custom_parts(&model, "test.mpd", &custom_parts);
+        let reloaded = open_model_str(&saved, Some("test.mpd")).unwrap();
+        assert_eq!(reloaded.len(), 2);
+        assert_eq!(reloaded.placements()[1].part.as_str(), "bl_5850.dat");
+
+        let extracted = extract_mpd_custom_parts(saved.as_bytes());
+        assert!(extracted.contains_key("bl_5850.dat"));
+        let mesh = crate::flatten_document(
+            extracted.get("bl_5850.dat").unwrap(),
+            ColorId(72),
+            &crate::MemoryResolver::default(),
+        )
+        .unwrap();
+        assert_eq!(mesh.triangles.len(), 1);
     }
 }

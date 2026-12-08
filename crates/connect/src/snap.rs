@@ -37,6 +37,36 @@ impl GridMode {
             (pos.z / h).round() * h,
         )
     }
+
+    /// Snap `pos` to the grid while aligning a reference connector (rotated offset `anchor`) to
+    /// the center of a 20 LDU stud square `(20k + 10, 20m + 10)` on full-stud horizontal grids
+    /// (`Coarse`, `MediumPlate`) or to half-stud steps (`10k`) on `Medium`.
+    ///
+    /// This ensures odd-dimension parts (1×1, 1×2, 2×3, etc.) sit cleanly inside the 20×20 LDU
+    /// grid squares instead of straddling the grid lines, and keeps all parts on the same stud
+    /// lattice regardless of parity. Falls back to [`Self::snap_position`] when `anchor` is
+    /// `None` or in `Fine` mode.
+    pub fn snap_position_with_anchor(self, pos: Vec3, anchor: Option<Vec3>) -> Vec3 {
+        let Some(a) = anchor else {
+            return self.snap_position(pos);
+        };
+        let (h, v) = self.steps();
+        let y = (pos.y / v).round() * v;
+        match self {
+            Self::Coarse | Self::MediumPlate => {
+                let half = h * 0.5;
+                let x = ((pos.x + a.x - half) / h).round() * h + half - a.x;
+                let z = ((pos.z + a.z - half) / h).round() * h + half - a.z;
+                Vec3::new(x, y, z)
+            }
+            Self::Medium => {
+                let x = ((pos.x + a.x) / h).round() * h - a.x;
+                let z = ((pos.z + a.z) / h).round() * h - a.z;
+                Vec3::new(x, y, z)
+            }
+            Self::Fine => self.snap_position(pos),
+        }
+    }
 }
 
 /// A connector transformed into world space, tagged with its owning [`PlacementId`].
@@ -152,8 +182,21 @@ impl SnapSolver {
             return found;
         }
 
-        // Grid-mode fallback.
-        let snapped_pos = grid_mode.snap_position(target_pos);
+        // Grid-mode fallback: anchor a vertical bottom tube (or top stud if there are no bottom
+        // tubes, e.g. baseplates) to the center of a 20×20 LDU grid square so parts sit inside
+        // grid squares rather than on grid lines.
+        let grid_anchor = incoming_local
+            .iter()
+            .filter(|(_, _, axis)| axis.y.abs() > 0.9)
+            .find(|(c, _, _)| c.kind == ConnectorKind::Tube)
+            .or_else(|| {
+                incoming_local
+                    .iter()
+                    .filter(|(_, _, axis)| axis.y.abs() > 0.9)
+                    .find(|(c, _, _)| c.kind == ConnectorKind::Stud)
+            })
+            .map(|(_, offset, _)| *offset);
+        let snapped_pos = grid_mode.snap_position_with_anchor(target_pos, grid_anchor);
         SnapResult {
             transform: Affine3A {
                 matrix3: rot,

@@ -2,9 +2,9 @@
 
 use crate::ast::{BfcCommand, Document, LdrFile, Line, Meta, Winding};
 use crate::library::{LibraryError, PartIndex};
-use crate::parser::parse_bytes;
 use quickbrick_core::{Affine3A, ColorId, PartId, Vec3};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 const MAX_FLATTEN_DEPTH: usize = 64;
 
@@ -107,18 +107,23 @@ impl FlattenedMesh {
 /// Resolves LDraw part/subpart/primitive references by name during flattening.
 pub trait PartResolver {
     fn load_part(&self, name: &str) -> Result<Option<Document>, LibraryError>;
+
+    /// Load a shared parsed [`Document`], avoiding cloning when the resolver caches ASTs.
+    fn load_part_shared(&self, name: &str) -> Result<Option<Arc<Document>>, LibraryError> {
+        Ok(self.load_part(name)?.map(Arc::new))
+    }
 }
 
 impl PartResolver for PartIndex {
     fn load_part(&self, name: &str) -> Result<Option<Document>, LibraryError> {
-        match self.read_entry_bytes(name) {
-            Ok(bytes) => {
-                let doc = parse_bytes(&bytes, Some(name))?;
-                Ok(Some(doc))
-            }
-            Err(LibraryError::NotFound(_)) => Ok(None),
-            Err(err) => Err(err),
+        match self.load_document_cached(name)? {
+            Some(doc) => Ok(Some((*doc).clone())),
+            None => Ok(None),
         }
+    }
+
+    fn load_part_shared(&self, name: &str) -> Result<Option<Arc<Document>>, LibraryError> {
+        self.load_document_cached(name)
     }
 }
 
@@ -144,6 +149,29 @@ impl PartResolver for MemoryResolver {
     }
 }
 
+/// [`PartResolver`] that checks an in-memory `overlay` map (for example, custom parts extracted
+/// from a `.io` archive) before falling back to `base` (typically a [`PartIndex`]).
+pub struct OverlayResolver<'a, P> {
+    pub overlay: &'a HashMap<String, Document>,
+    pub base: &'a P,
+}
+
+impl<P: PartResolver> PartResolver for OverlayResolver<'_, P> {
+    fn load_part(&self, name: &str) -> Result<Option<Document>, LibraryError> {
+        if let Some(doc) = self.overlay.get(&normalise_part_name(name)) {
+            return Ok(Some(doc.clone()));
+        }
+        self.base.load_part(name)
+    }
+
+    fn load_part_shared(&self, name: &str) -> Result<Option<Arc<Document>>, LibraryError> {
+        if let Some(doc) = self.overlay.get(&normalise_part_name(name)) {
+            return Ok(Some(Arc::new(doc.clone())));
+        }
+        self.base.load_part_shared(name)
+    }
+}
+
 fn normalise_part_name(name: &str) -> String {
     name.trim().replace('\\', "/").to_ascii_lowercase()
 }
@@ -164,7 +192,7 @@ pub fn flatten_part_with_lod<R: PartResolver>(
     resolver: &R,
     stud_detail: StudDetail,
 ) -> Result<FlattenedMesh, LibraryError> {
-    let Some(doc) = resolver.load_part(name)? else {
+    let Some(doc) = resolver.load_part_shared(name)? else {
         return Err(LibraryError::NotFound(name.to_owned()));
     };
     flatten_root(&doc, Some(name), root_color, resolver, stud_detail)
@@ -348,7 +376,7 @@ fn flatten_file<R: PartResolver>(
                     );
                     stack.pop();
                     result?;
-                } else if let Some(child_doc) = resolver.load_part(&sub.file)? {
+                } else if let Some(child_doc) = resolver.load_part_shared(&sub.file)? {
                     if let Some(child_main) = child_doc.main_file() {
                         stack.push(key);
                         let result = flatten_file(

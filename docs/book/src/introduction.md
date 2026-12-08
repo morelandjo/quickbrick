@@ -1,6 +1,6 @@
 # Introduction
 
-QuickBrick is an open-source (MIT OR Apache-2.0) LEGO-compatible brick designer written in Rust.
+QuickBrick is an open-source (MIT OR Apache-2.0) brick designer written in Rust.
 It aims to be fast and small, to run on Windows, macOS and Linux on any GPU, and to let AI agents
 build models through MCP. Parts come from the LDraw library.
 

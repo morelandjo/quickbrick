@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
   <mime-type type="application/x-ldraw">
-    <comment>LDraw LEGO model</comment>
+    <comment>LDraw model</comment>
     <glob pattern="*.ldr"/>
     <glob pattern="*.mpd"/>
   </mime-type>

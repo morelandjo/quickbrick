@@ -8,8 +8,9 @@
 use eframe::egui;
 use quickbrick_core::ColorTable;
 use quickbrick_ldraw::{
-    DownloadError, DownloadProgress, LDRAW_COMPLETE_ZIP_URL, LibrarySource, PartIndex, default_user_library_dir,
-    default_user_library_path, download_zip_resumable_cancellable,
+    DownloadError, DownloadProgress, LDRAW_COMPLETE_ZIP_URL, LDRAW_UNOFFICIAL_ZIP_URL, LibrarySource, PartIndex,
+    default_custom_parts_dir, default_unofficial_library_path, default_user_library_dir, default_user_library_path,
+    download_zip_resumable_cancellable,
 };
 use std::fs;
 use std::io;
@@ -68,6 +69,10 @@ pub struct LibrarySetup {
     cancel: Arc<AtomicBool>,
     /// Path of the library currently loaded in the app, if any.
     loaded_path: Option<PathBuf>,
+    /// User-added custom part library ZIPs or folders layered behind the official library.
+    extra_libraries: Vec<PathBuf>,
+    /// Set to `true` when `extra_libraries` changed via the UI and should be persisted.
+    extra_libraries_dirty: bool,
     /// The user clicked "Re-download" and has not yet confirmed or backed out.
     confirm_redownload: bool,
 }
@@ -81,6 +86,32 @@ impl LibrarySetup {
     /// Record which library the app has loaded, shown in the dialog.
     pub fn set_loaded_path(&mut self, path: Option<PathBuf>) {
         self.loaded_path = path;
+    }
+
+    /// Set the list of user-imported custom library ZIPs/folders (loaded from preferences).
+    pub fn set_extra_libraries(&mut self, paths: Vec<PathBuf>) {
+        self.extra_libraries = paths;
+        self.extra_libraries_dirty = false;
+    }
+
+    /// Return the updated `extra_libraries` list once when modified through the UI.
+    pub fn take_extra_libraries_changed(&mut self) -> Option<Vec<PathBuf>> {
+        if self.extra_libraries_dirty {
+            self.extra_libraries_dirty = false;
+            Some(self.extra_libraries.clone())
+        } else {
+            None
+        }
+    }
+
+    /// Destination path for the optional LDraw Unofficial Parts archive (`ldrawunf.zip`).
+    pub fn default_unofficial_path() -> PathBuf {
+        default_unofficial_library_path().unwrap_or_else(|| PathBuf::from("ldraw/ldrawunf.zip"))
+    }
+
+    /// Default folder for standalone user custom `.dat` parts.
+    pub fn default_custom_dir() -> PathBuf {
+        default_custom_parts_dir().unwrap_or_else(|| PathBuf::from("custom-parts"))
     }
 
     /// Ask the running download to stop. It stops between reads and keeps the `.part` file.
@@ -160,6 +191,7 @@ impl LibrarySetup {
             return;
         }
         let dest = Self::default_download_path();
+        let extras = self.extra_libraries.clone();
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
         self.confirm_redownload = false;
@@ -182,7 +214,7 @@ impl LibrarySetup {
                 Ok(dl) => {
                     let _ = tx.send(SetupEvent::Indexing(dl.path.clone()));
                     egui_ctx.request_repaint();
-                    index_and_send(LibrarySource::Zip(dl.path), &tx, &egui_ctx);
+                    index_and_send(LibrarySource::Zip(dl.path), &extras, &tx, &egui_ctx);
                 }
                 Err(DownloadError::Cancelled) => {
                     let _ = tx.send(SetupEvent::Cancelled);
@@ -198,22 +230,85 @@ impl LibrarySetup {
         });
     }
 
+    /// Download the optional LDraw Unofficial Parts archive (`ldrawunf.zip`, CC BY 4.0) and
+    /// re-index the loaded library with it merged as an overlay.
+    pub fn start_download_unofficial(&mut self, egui_ctx: egui::Context) {
+        if self.is_busy() {
+            return;
+        }
+        let Some(primary_path) = self.loaded_path.clone() else {
+            self.status = LibrarySetupStatus::Failed(
+                "Load or download the official LDraw library before adding Unofficial Parts.".to_owned(),
+            );
+            return;
+        };
+        let dest = Self::default_unofficial_path();
+        let extras = self.extra_libraries.clone();
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel = Arc::clone(&cancel);
+        self.status = LibrarySetupStatus::Downloading {
+            downloaded_bytes: 0,
+            total_bytes: None,
+            dest: dest.clone(),
+        };
+
+        thread::spawn(move || {
+            let progress_tx = tx.clone();
+            let progress_ctx = egui_ctx.clone();
+            let result = download_zip_resumable_cancellable(LDRAW_UNOFFICIAL_ZIP_URL, &dest, &cancel, move |p| {
+                let _ = progress_tx.send(SetupEvent::Progress(p));
+                progress_ctx.request_repaint();
+            });
+            match result {
+                Ok(_) => {
+                    let _ = tx.send(SetupEvent::Indexing(primary_path.clone()));
+                    egui_ctx.request_repaint();
+                    match LibrarySource::from_path(&primary_path) {
+                        Ok(source) => index_and_send(source, &extras, &tx, &egui_ctx),
+                        Err(err) => {
+                            let _ = tx.send(SetupEvent::Failed(format!("Failed to reload primary library ({err})")));
+                            egui_ctx.request_repaint();
+                        }
+                    }
+                }
+                Err(DownloadError::Cancelled) => {
+                    let _ = tx.send(SetupEvent::Cancelled);
+                    egui_ctx.request_repaint();
+                }
+                Err(err) => {
+                    let _ = tx.send(SetupEvent::Failed(format!("Unofficial parts download failed: {err}.")));
+                    egui_ctx.request_repaint();
+                }
+            }
+        });
+    }
+
     /// Load and index an existing local `complete.zip` or unpacked LDraw folder in the background.
     pub fn start_load_path(&mut self, path: PathBuf, egui_ctx: egui::Context) {
         if self.is_busy() {
             return;
         }
+        let extras = self.extra_libraries.clone();
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
         self.status = LibrarySetupStatus::Indexing { path: path.clone() };
 
         thread::spawn(move || match LibrarySource::from_path(&path) {
-            Ok(source) => index_and_send(source, &tx, &egui_ctx),
+            Ok(source) => index_and_send(source, &extras, &tx, &egui_ctx),
             Err(err) => {
                 let _ = tx.send(SetupEvent::Failed(format!("Not a valid LDraw zip or folder ({err})")));
                 egui_ctx.request_repaint();
             }
         });
+    }
+
+    /// Re-index the currently loaded primary library with all overlays (unofficial + custom).
+    fn reload_current_library(&mut self, egui_ctx: egui::Context) {
+        if let Some(primary) = self.loaded_path.clone() {
+            self.start_load_path(primary, egui_ctx);
+        }
     }
 
     /// Render the inline library setup controls (used in the empty Parts panel and setup dialog).
@@ -236,6 +331,9 @@ impl LibrarySetup {
             LibrarySetupStatus::Idle => {
                 self.ui_download_button(ui, &egui_ctx);
                 self.ui_existing_path(ui, &egui_ctx);
+                if self.loaded_path.is_some() {
+                    self.ui_additional_libraries(ui, &egui_ctx);
+                }
             }
             LibrarySetupStatus::Cancelled => {
                 ui.label("Download cancelled");
@@ -357,12 +455,162 @@ impl LibrarySetup {
             }
         });
     }
+
+    fn ui_additional_libraries(&mut self, ui: &mut egui::Ui, egui_ctx: &egui::Context) {
+        ui.add_space(8.0);
+        ui.separator();
+        ui.strong("Unofficial & Custom Parts");
+        ui.add_space(4.0);
+
+        // 1. Official LDraw Unofficial Parts archive (ldrawunf.zip, CC BY 4.0)
+        let unf_path = Self::default_unofficial_path();
+        let unf_installed = unf_path.is_file();
+        ui.horizontal(|ui| {
+            let label = if unf_installed {
+                "Update Unofficial Parts (ldrawunf.zip)"
+            } else {
+                "Download Unofficial Parts (ldrawunf.zip)"
+            };
+            if ui
+                .button(label)
+                .on_hover_text("Optional LDraw Unofficial Parts archive (CC BY 4.0) with newer in-review parts.")
+                .clicked()
+            {
+                self.start_download_unofficial(egui_ctx.clone());
+            }
+            if unf_installed
+                && ui
+                    .small_button("Remove")
+                    .on_hover_text("Delete local ldrawunf.zip and reload")
+                    .clicked()
+            {
+                let _ = fs::remove_file(&unf_path);
+                self.reload_current_library(egui_ctx.clone());
+            }
+        });
+        ui.small(if unf_installed {
+            format!("Unofficial parts installed at {}", unf_path.display())
+        } else {
+            "Adds thousands of newer LDraw parts not yet in complete.zip (CC BY 4.0).".to_owned()
+        });
+
+        ui.add_space(6.0);
+
+        // 2. Local custom-parts folder + custom library ZIP/folder imports
+        let custom_dir = Self::default_custom_dir();
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button("Import .dat Part...")
+                .on_hover_text(format!("Copy custom .dat part file(s) into {}", custom_dir.display()))
+                .clicked()
+                && let Some(files) = rfd::FileDialog::new()
+                    .set_title("Import Custom LDraw Parts")
+                    .add_filter("LDraw Part (*.dat)", &["dat"])
+                    .pick_files()
+                && !files.is_empty()
+                && fs::create_dir_all(&custom_dir).is_ok()
+            {
+                let mut copied = false;
+                for src in files {
+                    if let Some(name) = src.file_name() {
+                        let dest = custom_dir.join(name);
+                        if fs::copy(&src, &dest).is_ok() {
+                            copied = true;
+                        }
+                    }
+                }
+                if copied {
+                    self.reload_current_library(egui_ctx.clone());
+                }
+            }
+            if ui
+                .button("Add Library ZIP...")
+                .on_hover_text("Layer a custom part library .zip behind the official LDraw library")
+                .clicked()
+                && let Some(zip_path) = rfd::FileDialog::new()
+                    .set_title("Add Custom Part Library ZIP")
+                    .add_filter("ZIP Archive (*.zip)", &["zip"])
+                    .pick_file()
+            {
+                if !self.extra_libraries.contains(&zip_path) {
+                    self.extra_libraries.push(zip_path);
+                    self.extra_libraries_dirty = true;
+                }
+                self.reload_current_library(egui_ctx.clone());
+            }
+            if ui
+                .button("Add Library Folder...")
+                .on_hover_text("Layer a folder of custom .dat parts behind the official LDraw library")
+                .clicked()
+                && let Some(dir_path) = rfd::FileDialog::new()
+                    .set_title("Add Custom Part Library Folder")
+                    .pick_folder()
+            {
+                if !self.extra_libraries.contains(&dir_path) {
+                    self.extra_libraries.push(dir_path);
+                    self.extra_libraries_dirty = true;
+                }
+                self.reload_current_library(egui_ctx.clone());
+            }
+        });
+        ui.small(format!("Custom parts folder: {}", custom_dir.display()));
+
+        if !self.extra_libraries.is_empty() {
+            ui.add_space(4.0);
+            let mut remove_idx: Option<usize> = None;
+            for (i, path) in self.extra_libraries.iter().enumerate() {
+                let label = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| path.display().to_string());
+                ui.horizontal(|ui| {
+                    if ui.small_button("x").on_hover_text("Remove custom library").clicked() {
+                        remove_idx = Some(i);
+                    }
+                    ui.add(egui::Label::new(egui::RichText::new(&label).small()).truncate())
+                        .on_hover_text(path.display().to_string());
+                });
+            }
+            if let Some(i) = remove_idx {
+                self.extra_libraries.remove(i);
+                self.extra_libraries_dirty = true;
+                self.reload_current_library(egui_ctx.clone());
+            }
+        }
+    }
 }
 
-fn index_and_send(source: LibrarySource, tx: &mpsc::Sender<SetupEvent>, egui_ctx: &egui::Context) {
+/// Merge all configured overlay sources (optional `ldrawunf.zip`, user `custom-parts/` folder,
+/// and user-added custom library ZIPs/folders) behind `index`.
+pub fn merge_all_overlays(index: &mut PartIndex, extra_libraries: &[PathBuf]) {
+    if let Some(unf) = default_unofficial_library_path()
+        && unf.is_file()
+    {
+        let _ = index.merge_overlay_path(&unf);
+    }
+    if let Some(custom_dir) = default_custom_parts_dir()
+        && custom_dir.is_dir()
+    {
+        let _ = index.merge_overlay_path(&custom_dir);
+    }
+    for extra in extra_libraries {
+        if extra.exists() {
+            let _ = index.merge_overlay_path(extra);
+        }
+    }
+}
+
+fn index_and_send(
+    source: LibrarySource,
+    extra_libraries: &[PathBuf],
+    tx: &mpsc::Sender<SetupEvent>,
+    egui_ctx: &egui::Context,
+) {
     let source_path = source.path().to_path_buf();
     match PartIndex::build(source) {
-        Ok(index) => {
+        Ok(mut index) => {
+            merge_all_overlays(&mut index, extra_libraries);
             let (colors, warning) = match index.load_color_table() {
                 Ok(colors) => (colors, None),
                 Err(err) => (

@@ -1,15 +1,17 @@
 //! LDraw library locator and in-place part index for `complete.zip` or an unpacked folder (issue #6),
 //! plus a locator for the LDCad Shadow Library, whose `parts/` and `p/` tree mirrors LDraw (D5).
 
+use crate::ast::Document;
 use crate::color::parse_ldconfig_bytes;
 use crate::error::ParseError;
+use crate::parser::parse_bytes;
 use quickbrick_core::{ColorTable, PartId};
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use thiserror::Error;
 
 /// Errors when locating, indexing, or reading from an LDraw parts library.
@@ -144,6 +146,16 @@ pub fn default_user_library_path() -> Option<PathBuf> {
     default_user_library_dir().map(|dir| dir.join("complete.zip"))
 }
 
+/// Default per-user path for the optional LDraw Unofficial Parts archive (`ldrawunf.zip`).
+pub fn default_unofficial_library_path() -> Option<PathBuf> {
+    default_user_library_dir().map(|dir| dir.join("ldrawunf.zip"))
+}
+
+/// Default per-user directory for standalone custom `.dat` parts (`<data dir>/quickbrick/custom-parts`).
+pub fn default_custom_parts_dir() -> Option<PathBuf> {
+    Some(default_user_library_dir()?.parent()?.join("custom-parts"))
+}
+
 /// Locate an LDraw library from an explicit path, environment variables, or standard OS locations.
 pub fn locate_library(explicit: Option<&Path>) -> Option<LibrarySource> {
     if let Some(p) = explicit {
@@ -214,15 +226,26 @@ pub struct PartEntry {
     pub archive_path: String,
 }
 
-/// In-memory metadata index over an LDraw library (ZIP or folder), built in place.
 #[derive(Debug, Clone)]
-pub struct PartIndex {
+struct IndexedSource {
     source: LibrarySource,
-    entries: Vec<PartEntry>,
-    by_id: HashMap<String, usize>,
-    ldconfig_path: Option<String>,
     /// Opened ZIP kept for the index lifetime so reads skip re-parsing the central directory.
     zip_archive: Option<Arc<Mutex<zip::ZipArchive<File>>>>,
+}
+
+/// In-memory metadata index over an LDraw library (ZIP or folder) plus optional layered overlay
+/// libraries (unofficial parts, custom-parts folders, or custom ZIP packs), built in place.
+#[derive(Debug, Clone)]
+pub struct PartIndex {
+    sources: Vec<IndexedSource>,
+    entries: Vec<PartEntry>,
+    /// Index into `sources` for each entry in `entries` (`0` = primary library, `1..` = overlays).
+    entry_source: Vec<usize>,
+    by_id: HashMap<String, usize>,
+    ldconfig_path: Option<String>,
+    /// Parsed LDraw AST cache keyed by canonical part/subpart/primitive ID so heavily reused
+    /// primitives (`stud.dat`, `4-4cyli.dat`, etc.) are decompressed and parsed once per session.
+    doc_cache: Arc<RwLock<HashMap<String, Arc<Document>>>>,
 }
 
 impl PartIndex {
@@ -267,26 +290,100 @@ impl PartIndex {
                 zip_archive = Some(Arc::new(Mutex::new(archive)));
             }
             LibrarySource::Folder(root) => {
-                walk_folder(root, root, &mut entries, &mut ldconfig_path)?;
+                walk_folder(root, root, &mut entries, &mut ldconfig_path, false)?;
             }
         }
 
+        let entry_source = vec![0usize; entries.len()];
         let mut by_id = HashMap::with_capacity(entries.len());
         for (idx, entry) in entries.iter().enumerate() {
             by_id.insert(entry.id.as_str().to_owned(), idx);
         }
 
         Ok(Self {
-            source,
+            sources: vec![IndexedSource { source, zip_archive }],
             entries,
+            entry_source,
             by_id,
             ldconfig_path,
-            zip_archive,
+            doc_cache: Arc::new(RwLock::new(HashMap::new())),
         })
     }
 
+    /// Merge an overlay library (ZIP archive or folder — standard LDraw layout or flat `.dat`
+    /// directory) behind existing entries. Entries whose canonical ID is already present are
+    /// skipped so official parts always take precedence. Returns the number of new entries added.
+    pub fn merge_overlay_path(&mut self, path: &Path) -> Result<usize, LibraryError> {
+        let source = if path.is_file() {
+            LibrarySource::Zip(path.to_path_buf())
+        } else if path.is_dir() {
+            LibrarySource::Folder(path.to_path_buf())
+        } else {
+            return Err(LibraryError::InvalidSource(path.to_path_buf()));
+        };
+
+        let mut overlay_entries = Vec::new();
+        let mut unused_ldconfig = None;
+        let mut zip_archive = None;
+
+        match &source {
+            LibrarySource::Zip(zip_path) => {
+                let file = File::open(zip_path)?;
+                let mut archive = zip::ZipArchive::new(file)?;
+                for i in 0..archive.len() {
+                    let entry = archive.by_index(i)?;
+                    if entry.is_dir() {
+                        continue;
+                    }
+                    let raw_name = entry.name()?.into_owned();
+                    let norm = raw_name.replace('\\', "/");
+                    let Some((kind, canonical_id)) = classify_overlay_path(&norm) else {
+                        continue;
+                    };
+                    let header = parse_part_header(BufReader::new(entry), kind);
+                    overlay_entries.push(PartEntry {
+                        id: PartId::new(canonical_id),
+                        description: header.description,
+                        category: header.category,
+                        keywords: header.keywords,
+                        kind,
+                        archive_path: raw_name,
+                    });
+                }
+                zip_archive = Some(Arc::new(Mutex::new(archive)));
+            }
+            LibrarySource::Folder(root) => {
+                walk_folder(root, root, &mut overlay_entries, &mut unused_ldconfig, true)?;
+            }
+        }
+
+        let source_idx = self.sources.len();
+        self.sources.push(IndexedSource { source, zip_archive });
+        let mut added = 0usize;
+        for entry in overlay_entries {
+            let key = entry.id.as_str().to_owned();
+            if self.by_id.contains_key(&key) {
+                continue;
+            }
+            let idx = self.entries.len();
+            self.entries.push(entry);
+            self.entry_source.push(source_idx);
+            self.by_id.insert(key, idx);
+            added += 1;
+        }
+        if added > 0 {
+            self.doc_cache.write().unwrap_or_else(PoisonError::into_inner).clear();
+        }
+        Ok(added)
+    }
+
     pub fn source(&self) -> &LibrarySource {
-        &self.source
+        &self.sources[0].source
+    }
+
+    /// Primary library source followed by all merged overlay sources in priority order.
+    pub fn all_sources(&self) -> impl Iterator<Item = &LibrarySource> {
+        self.sources.iter().map(|s| &s.source)
     }
 
     pub fn len(&self) -> usize {
@@ -350,19 +447,47 @@ impl PartIndex {
         matches.into_iter().take(limit).map(|(_, e)| e).collect()
     }
 
-    /// Read the raw bytes of an indexed part/subpart/primitive from the backing ZIP or folder.
+    /// Read the raw bytes of an indexed part/subpart/primitive from its backing ZIP or folder.
     pub fn read_entry_bytes(&self, id: &str) -> Result<Vec<u8>, LibraryError> {
-        let entry = self.get(id).ok_or_else(|| LibraryError::NotFound(id.to_owned()))?;
-        self.read_archive_path(&entry.archive_path)
+        let norm = normalise_part_id(id);
+        let Some(&idx) = self.by_id.get(&norm) else {
+            return Err(LibraryError::NotFound(id.to_owned()));
+        };
+        let entry = &self.entries[idx];
+        let src_idx = self.entry_source[idx];
+        self.read_from_source(src_idx, &entry.archive_path)
     }
 
-    /// Read the raw bytes of `LDConfig.ldr` from the backing library.
+    /// Load and parse an indexed part/subpart/primitive, caching the parsed [`Document`] in memory
+    /// so shared primitives and subparts are never re-decompressed or re-parsed across parts.
+    pub fn load_document_cached(&self, id: &str) -> Result<Option<Arc<Document>>, LibraryError> {
+        let norm = normalise_part_id(id);
+        let Some(&idx) = self.by_id.get(&norm) else {
+            return Ok(None);
+        };
+        let entry = &self.entries[idx];
+        let key = entry.id.as_str();
+        {
+            let guard = self.doc_cache.read().unwrap_or_else(PoisonError::into_inner);
+            if let Some(doc) = guard.get(key) {
+                return Ok(Some(Arc::clone(doc)));
+            }
+        }
+        let src_idx = self.entry_source[idx];
+        let bytes = self.read_from_source(src_idx, &entry.archive_path)?;
+        let doc = Arc::new(parse_bytes(&bytes, Some(key))?);
+        let mut guard = self.doc_cache.write().unwrap_or_else(PoisonError::into_inner);
+        guard.insert(key.to_owned(), Arc::clone(&doc));
+        Ok(Some(doc))
+    }
+
+    /// Read the raw bytes of `LDConfig.ldr` from the primary library.
     pub fn read_ldconfig_bytes(&self) -> Result<Vec<u8>, LibraryError> {
         let path = self
             .ldconfig_path
             .as_deref()
             .ok_or_else(|| LibraryError::NotFound("LDConfig.ldr".to_owned()))?;
-        self.read_archive_path(path)
+        self.read_from_source(0, path)
     }
 
     /// Load and parse `LDConfig.ldr` from the library into a [`ColorTable`].
@@ -371,8 +496,9 @@ impl PartIndex {
         Ok(parse_ldconfig_bytes(&bytes)?)
     }
 
-    fn read_archive_path(&self, archive_path: &str) -> Result<Vec<u8>, LibraryError> {
-        read_source_path(&self.source, self.zip_archive.as_ref(), archive_path)
+    fn read_from_source(&self, source_idx: usize, archive_path: &str) -> Result<Vec<u8>, LibraryError> {
+        let handle = &self.sources[source_idx];
+        read_source_path(&handle.source, handle.zip_archive.as_ref(), archive_path)
     }
 }
 
@@ -535,23 +661,29 @@ fn walk_folder(
     dir: &Path,
     entries: &mut Vec<PartEntry>,
     ldconfig_path: &mut Option<String>,
+    overlay_mode: bool,
 ) -> Result<(), LibraryError> {
     for item in fs::read_dir(dir)? {
         let item = item?;
         let path = item.path();
         if path.is_dir() {
-            walk_folder(root, &path, entries, ldconfig_path)?;
+            walk_folder(root, &path, entries, ldconfig_path, overlay_mode)?;
             continue;
         }
         let Ok(rel) = path.strip_prefix(root) else {
             continue;
         };
         let rel_str = rel.to_string_lossy().replace('\\', "/");
-        if rel_str.eq_ignore_ascii_case("ldconfig.ldr") {
+        if !overlay_mode && rel_str.eq_ignore_ascii_case("ldconfig.ldr") {
             *ldconfig_path = Some(rel_str);
             continue;
         }
-        let Some((kind, canonical_id)) = classify_library_path(&rel_str) else {
+        let classified = if overlay_mode {
+            classify_overlay_path(&rel_str)
+        } else {
+            classify_library_path(&rel_str)
+        };
+        let Some((kind, canonical_id)) = classified else {
             continue;
         };
         let file = File::open(&path)?;
@@ -600,6 +732,38 @@ fn classify_library_path(rel: &str) -> Option<(PartKind, String)> {
     }
     if let Some(rest) = lower.strip_prefix("p/") {
         return Some((PartKind::Primitive, rest.to_owned()));
+    }
+    None
+}
+
+/// Classify a path from an overlay library (unofficial archive, custom ZIP pack, or flat custom
+/// parts folder). Accepts standard LDraw trees (`parts/`, `p/`, with an optional single wrapper
+/// folder) as well as flat `.dat` files and `s/` / `48/` / `8/` subdirectories.
+fn classify_overlay_path(rel: &str) -> Option<(PartKind, String)> {
+    let trimmed = rel.trim_start_matches('/');
+    if let Some(found) = classify_library_path(strip_ldraw_root(trimmed)) {
+        return Some(found);
+    }
+    if let Some((_, rest)) = trimmed.split_once('/')
+        && let Some(found) = classify_library_path(rest)
+    {
+        return Some(found);
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.ends_with(".dat") {
+        return None;
+    }
+    if let Some(rest) = lower.strip_prefix("s/") {
+        return Some((PartKind::Subpart, format!("s/{rest}")));
+    }
+    if let Some(rest) = lower.strip_prefix("48/") {
+        return Some((PartKind::HiResPrimitive, format!("48/{rest}")));
+    }
+    if let Some(rest) = lower.strip_prefix("8/") {
+        return Some((PartKind::LowResPrimitive, format!("8/{rest}")));
+    }
+    if !lower.contains('/') {
+        return Some((PartKind::Part, lower));
     }
     None
 }
@@ -811,5 +975,58 @@ mod tests {
                 Some("ldraw")
             );
         }
+    }
+
+    #[test]
+    fn merge_overlay_adds_custom_folder_and_zip_without_overwriting_primary() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+
+        let base = std::env::temp_dir().join(format!("quickbrick-overlay-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let primary_dir = base.join("primary");
+        fs::create_dir_all(primary_dir.join("parts")).unwrap();
+        fs::write(
+            primary_dir.join("parts/3001.dat"),
+            "0 Official Brick 2x4\n3 16 0 0 0 10 0 0 0 10 0\n",
+        )
+        .unwrap();
+
+        let custom_dir = base.join("custom-parts");
+        fs::create_dir_all(&custom_dir).unwrap();
+        fs::write(
+            custom_dir.join("3001.dat"),
+            "0 Override Attempt\n3 16 0 0 0 1 0 0 0 1 0\n",
+        )
+        .unwrap();
+        fs::write(
+            custom_dir.join("custom1.dat"),
+            "0 Custom Flat Part\n3 16 0 0 0 5 0 0 0 5 0\n",
+        )
+        .unwrap();
+
+        let custom_zip = base.join("pack.zip");
+        {
+            let file = File::create(&custom_zip).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            zip.start_file("unofficial/parts/99999.dat", SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(b"0 Unofficial Pack Part\n3 16 0 0 0 8 0 0 0 8 0\n")
+                .unwrap();
+            zip.finish().unwrap();
+        }
+
+        let mut index = PartIndex::build(LibrarySource::Folder(primary_dir)).unwrap();
+        assert_eq!(index.len(), 1);
+        assert_eq!(index.merge_overlay_path(&custom_dir).unwrap(), 1);
+        assert_eq!(index.merge_overlay_path(&custom_zip).unwrap(), 1);
+        assert_eq!(index.len(), 3);
+        assert_eq!(index.get("3001.dat").unwrap().description, "Official Brick 2x4");
+        assert_eq!(index.get("custom1.dat").unwrap().description, "Custom Flat Part");
+        assert_eq!(index.get("99999.dat").unwrap().description, "Unofficial Pack Part");
+        assert!(index.read_entry_bytes("custom1.dat").is_ok());
+        assert!(index.read_entry_bytes("99999.dat").is_ok());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

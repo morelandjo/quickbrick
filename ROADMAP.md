@@ -5,7 +5,7 @@ Status as of 2026-12-05. Progress numbers are rough and are not a promise. For t
 
 ## What QuickBrick is
 
-An open-source, LEGO-compatible brick designer in Rust. The goals are speed, a small footprint,
+An open-source brick designer in Rust. The goals are speed, a small footprint,
 Windows, macOS and Linux on any GPU (through wgpu), and first-class MCP so AI agents can build
 models. The feature target is parity with the design features of BrickLink Stud.io. Parts come from
 the LDraw library, downloaded on first run and not bundled.
