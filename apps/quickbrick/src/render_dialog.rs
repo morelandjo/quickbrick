@@ -102,7 +102,7 @@ impl Default for RenderDialog {
         Self {
             open: false,
             resolution: ResolutionPreset::Hd720,
-            samples: 64,
+            samples: 256,
             max_bounces: 5,
             backend: RenderBackend::Auto,
             studio: StudioPreset::StudioLight,
@@ -213,7 +213,9 @@ impl RenderDialog {
                 }
                 let batch_size = if session.is_gpu() { 4 } else { 1 };
                 let step = batch_size.min(config.samples - done);
-                done = session.step_samples(&scene, step, Some(&cancel));
+                // step_samples returns the batch size; track the session's running total.
+                session.step_samples(&scene, step, Some(&cancel));
+                done = session.samples_done();
                 match session.readback_rgba8() {
                     Ok(rgba) => {
                         let _ = tx.send(RenderMsg::Frame {
@@ -381,7 +383,8 @@ impl RenderDialog {
                         .selected_text(format!("{} spp", self.samples))
                         .width(86.0)
                         .show_ui(ui, |ui| {
-                            for n in [16u32, 32, 64, 128, 256, 512] {
+                            // Powers of two: the sampler's index shuffle stratifies at these counts.
+                            for n in [16u32, 32, 64, 128, 256, 512, 1024, 2048, 4096] {
                                 ui.selectable_value(&mut self.samples, n, format!("{n} spp"));
                             }
                         });
