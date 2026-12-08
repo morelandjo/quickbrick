@@ -1,6 +1,15 @@
 # LDD Exchange Format (`.lxf`, `.lxfml`)
 
-Status: read-only import specification for `quickbrick-ldraw`.
+Status: read-only import specification for `quickbrick-ldraw`. **LDD import is experimental.**
+
+## Known limitations
+
+- **No per-part origin offsets.** LDD and LDraw put the origin of some parts in different places.
+  The importer applies no per-part correction, so those parts land offset or rotated.
+- **Design IDs map straight to `<designID>.dat`.** LDD design IDs and LDraw part numbers usually
+  agree but not always; there is no renaming table, so some parts do not resolve.
+- Every LDD import adds an "experimental" warning to its import report, and, when the caller passes
+  a library lookup, the number of distinct part IDs that did not resolve in the library.
 
 ## Sources and clean-room statement
 

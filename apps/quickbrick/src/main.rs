@@ -845,8 +845,14 @@ impl QuickBrickApp {
         } else {
             None
         };
+        let part_exists = |id: &str| {
+            self.library
+                .as_ref()
+                .is_some_and(|lib| lib.get(&id.to_ascii_lowercase()).is_some())
+        };
         let options = ImportOptions {
             ldd_colors: ldd_colors.as_ref(),
+            part_exists: self.library.is_some().then_some(&part_exists as &dyn Fn(&str) -> bool),
         };
         match open_any_model_bytes_with(bytes, name, &options) {
             Ok((model, format, report)) => {

@@ -100,6 +100,9 @@ pub struct ImportOptions<'a> {
     /// ([`LddColorMap::from_ldconfig_bytes`]). Without it, LDD import uses a small built-in table of
     /// common colours.
     pub ldd_colors: Option<&'a LddColorMap>,
+    /// Returns `true` when a part ID (for example `3001.dat`) is in the parts library. When given,
+    /// LDD import reports how many of its part IDs did not resolve.
+    pub part_exists: Option<&'a dyn Fn(&str) -> bool>,
 }
 
 /// Non-fatal findings from an import, for showing to the user.
@@ -109,6 +112,9 @@ pub struct ImportReport {
     pub warnings: Vec<String>,
     /// LDD material IDs that had no LDraw colour and were imported as colour 16, ascending.
     pub unmapped_ldd_materials: Vec<u32>,
+    /// Distinct LDD part IDs not found in the library (only counted when
+    /// [`ImportOptions::part_exists`] is given).
+    pub unresolved_parts: usize,
 }
 
 impl ImportReport {
@@ -138,6 +144,22 @@ pub fn open_any_model_bytes_with(
             };
             let colors = LddColorResolver::new(options.ldd_colors);
             let (model, unmapped) = parse_lxfml(&lxfml, &colors)?;
+            report.warnings.push(
+                "LDD import is experimental: design IDs map straight to <id>.dat and no per-part origin \
+                 offsets are applied, so some parts may be missing or misplaced."
+                    .to_owned(),
+            );
+            if let Some(part_exists) = options.part_exists {
+                let distinct: BTreeSet<&str> = model.placements().iter().map(|p| p.part.as_str()).collect();
+                report.unresolved_parts = distinct.iter().filter(|id| !part_exists(id)).count();
+                if report.unresolved_parts > 0 {
+                    report.warnings.push(format!(
+                        "{} of {} distinct LDD part(s) are not in the parts library.",
+                        report.unresolved_parts,
+                        distinct.len()
+                    ));
+                }
+            }
             if options.ldd_colors.is_some_and(LddColorMap::is_empty) {
                 report
                     .warnings
@@ -923,7 +945,10 @@ mod tests {
   <Part designID="3001" materials="7777"><Bone transformation="1,0,0,0,1,0,0,0,1,2.4,0,0"/></Part>
 </LXFML>"#;
         let map = LddColorMap::from_ldconfig_str(LDCONFIG_SNIPPET);
-        let opts = ImportOptions { ldd_colors: Some(&map) };
+        let opts = ImportOptions {
+            ldd_colors: Some(&map),
+            ..ImportOptions::default()
+        };
         let (model, fmt, report) = open_any_model_bytes_with(lxfml.as_bytes(), Some("a.lxfml"), &opts).unwrap();
         assert_eq!(fmt, ModelFormat::Lxfml);
         let colors: Vec<ColorId> = model.placements().iter().map(|p| p.color).collect();
@@ -931,6 +956,8 @@ mod tests {
         assert_eq!(colors, [ColorId(272), ColorId(15), ColorId(4), ColorId::MAIN]);
         assert_eq!(report.unmapped_ldd_materials, [7777]);
         assert!(report.summary().contains("7777"), "{}", report.summary());
+        assert!(report.summary().contains("experimental"), "{}", report.summary());
+        assert_eq!(report.unresolved_parts, 0, "not counted without part_exists");
 
         // Without LDConfig the fallback table is used; 426 is not in it.
         let (_, _, report) =
@@ -941,9 +968,44 @@ mod tests {
         let empty = LddColorMap::default();
         let opts = ImportOptions {
             ldd_colors: Some(&empty),
+            ..ImportOptions::default()
         };
         let (_, _, report) = open_any_model_bytes_with(lxfml.as_bytes(), Some("a.lxfml"), &opts).unwrap();
         assert!(report.summary().contains("LEGOID"), "{}", report.summary());
+    }
+
+    #[test]
+    fn lxfml_import_reports_unresolved_parts() {
+        let lxfml = r#"<LXFML>
+  <Part designID="3001" materials="21"><Bone transformation="1,0,0,0,1,0,0,0,1,0,0,0"/></Part>
+  <Part designID="3001" materials="21"><Bone transformation="1,0,0,0,1,0,0,0,1,0.8,0,0"/></Part>
+  <Part designID="99999" materials="21"><Bone transformation="1,0,0,0,1,0,0,0,1,1.6,0,0"/></Part>
+  <Part designID="88888" materials="21"><Bone transformation="1,0,0,0,1,0,0,0,1,2.4,0,0"/></Part>
+</LXFML>"#;
+        let exists = |id: &str| id == "3001.dat";
+        let opts = ImportOptions {
+            part_exists: Some(&exists),
+            ..ImportOptions::default()
+        };
+        let lxf = make_zip(&[("IMAGE100.LXFML", lxfml.as_bytes())]);
+        let (model, _, report) = open_any_model_bytes_with(&lxf, Some("a.lxf"), &opts).unwrap();
+        assert_eq!(model.len(), 4);
+        assert_eq!(report.unresolved_parts, 2);
+        assert!(report.summary().contains("2 of 3 distinct"), "{}", report.summary());
+
+        let all = |_: &str| true;
+        let opts = ImportOptions {
+            part_exists: Some(&all),
+            ..ImportOptions::default()
+        };
+        let (_, _, report) = open_any_model_bytes_with(&lxf, Some("a.lxf"), &opts).unwrap();
+        assert_eq!(report.unresolved_parts, 0);
+        assert_eq!(
+            report.warnings.len(),
+            1,
+            "only the experimental note: {:?}",
+            report.warnings
+        );
     }
 
     #[test]

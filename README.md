@@ -22,6 +22,10 @@ Honestly, not much, and nothing user-facing:
 
 `cargo run -p quickbrick` opens an empty placeholder window with a menu bar. It is not a designer.
 
+Model import exists in the library crate: LDraw `.ldr`/`.mpd`, Stud.io `.io` (read-only), and LDD
+`.lxf`/`.lxfml` (read-only and **experimental**: no per-part origin offsets, so some parts are
+misplaced or missing). See [docs/formats/](docs/formats/).
+
 ## Why QuickBrick
 
 - **Linux support.** Linux, macOS and Windows are all first-class targets. Stud.io has no Linux build.
