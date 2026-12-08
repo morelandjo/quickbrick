@@ -908,7 +908,6 @@ mod tests {
         Some(OsStr::new(s))
     }
 
-    #[cfg(not(windows))]
     #[test]
     fn walk_folder_skips_symlinks_and_stops_at_max_depth() {
         let base = std::env::temp_dir().join(format!("quickbrick-walk-test-{}", std::process::id()));
@@ -936,6 +935,7 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn xdg_absolute_data_home_is_used() {
         let env = DataDirEnv {
