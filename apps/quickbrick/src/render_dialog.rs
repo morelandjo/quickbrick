@@ -39,6 +39,10 @@ impl ResolutionPreset {
 }
 
 enum RenderMsg {
+    /// Scene preparation (mesh flattening + BVH build) finished; the path tracer is initialising.
+    Prepared {
+        bvh_ms: f64,
+    },
     Frame {
         width: u32,
         height: u32,
@@ -83,7 +87,11 @@ pub struct RenderDialog {
 
     in_progress: bool,
     cancel: Arc<AtomicBool>,
+    /// True from the start of a run until the scene has been built on the worker thread.
+    preparing: bool,
     rx: Option<mpsc::Receiver<RenderMsg>>,
+    /// Result of an in-flight background PNG save (`Ok` = status text, `Err` = error text).
+    save_rx: Option<mpsc::Receiver<Result<String, String>>>,
 
     samples_done: u32,
     samples_target: u32,
@@ -112,7 +120,9 @@ impl Default for RenderDialog {
             lighting: PtLighting::default(),
             in_progress: false,
             cancel: Arc::new(AtomicBool::new(false)),
+            preparing: false,
             rx: None,
+            save_rx: None,
             samples_done: 0,
             samples_target: 0,
             backend_label: String::new(),
@@ -149,14 +159,19 @@ impl RenderDialog {
         self.backend = backend;
     }
 
-    pub fn start_render(&mut self, scene: PtScene, camera: Camera, floor_y: f32, ctx: egui::Context) {
+    /// Start a render. `build_scene` runs on the worker thread (flattening meshes and building the
+    /// BVH can take seconds on large models) and returns the scene plus the floor height.
+    pub fn start_render<F>(&mut self, build_scene: F, camera: Camera, ctx: egui::Context)
+    where
+        F: FnOnce() -> (PtScene, f32) + Send + 'static,
+    {
         // Cancel any previous run.
         self.cancel.store(true, Ordering::Relaxed);
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel = Arc::clone(&cancel);
 
         let (width, height) = self.resolution.dims();
-        let config = PtConfig {
+        let base_config = PtConfig {
             width,
             height,
             samples: self.samples,
@@ -165,26 +180,44 @@ impl RenderDialog {
             background: self.background,
             background_color: self.background_color,
             show_floor: self.show_floor,
-            floor_y,
+            floor_y: 0.0,
             backend: self.backend,
             lighting: self.lighting,
         };
 
         self.in_progress = true;
+        self.preparing = true;
         self.samples_done = 0;
-        self.samples_target = config.samples;
+        self.samples_target = base_config.samples;
         self.backend_label.clear();
         self.fallback_notice = None;
-        self.bvh_ms = scene.bvh_build_time.as_secs_f64() * 1000.0;
+        self.bvh_ms = 0.0;
         self.elapsed = Duration::ZERO;
         self.error = None;
-        self.status = "Initialising path tracer...".to_owned();
+        self.status = "Preparing scene...".to_owned();
 
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
 
         thread::spawn(move || {
+            let (scene, floor_y) = build_scene();
+            let config = PtConfig { floor_y, ..base_config };
             let bvh_ms = scene.bvh_build_time.as_secs_f64() * 1000.0;
+            if cancel.load(Ordering::Relaxed) {
+                let _ = tx.send(RenderMsg::Done {
+                    samples_done: 0,
+                    samples_target: config.samples,
+                    backend_label: String::new(),
+                    fallback_notice: None,
+                    bvh_ms,
+                    elapsed: Duration::ZERO,
+                    cancelled: true,
+                });
+                ctx.request_repaint();
+                return;
+            }
+            let _ = tx.send(RenderMsg::Prepared { bvh_ms });
+            ctx.request_repaint();
             let mut session = match PtSession::new(&scene, &camera, config) {
                 Ok(s) => s,
                 Err(err) => {
@@ -262,8 +295,26 @@ impl RenderDialog {
         let mut latest_frame: Option<(u32, u32, Vec<u8>)> = None;
 
         if let Some(rx) = &self.rx {
-            while let Ok(msg) = rx.try_recv() {
+            loop {
+                let msg = match rx.try_recv() {
+                    Ok(msg) => msg,
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        // The worker exited without a final message (it panicked).
+                        self.in_progress = false;
+                        self.preparing = false;
+                        finished = true;
+                        self.error = Some("Render worker stopped unexpectedly.".to_owned());
+                        self.status = "Render failed.".to_owned();
+                        break;
+                    }
+                };
                 match msg {
+                    RenderMsg::Prepared { bvh_ms } => {
+                        self.preparing = false;
+                        self.bvh_ms = bvh_ms;
+                        self.status = "Initialising path tracer...".to_owned();
+                    }
                     RenderMsg::Frame {
                         width,
                         height,
@@ -275,6 +326,7 @@ impl RenderDialog {
                         bvh_ms,
                         elapsed,
                     } => {
+                        self.preparing = false;
                         self.samples_done = samples_done;
                         self.samples_target = samples_target;
                         self.backend_label = backend_label;
@@ -308,6 +360,7 @@ impl RenderDialog {
                         self.bvh_ms = bvh_ms;
                         self.elapsed = elapsed;
                         self.in_progress = false;
+                        self.preparing = false;
                         finished = true;
                         self.status = if cancelled {
                             format!(
@@ -324,6 +377,7 @@ impl RenderDialog {
                     }
                     RenderMsg::Error(err) => {
                         self.in_progress = false;
+                        self.preparing = false;
                         finished = true;
                         self.error = Some(err);
                         self.status = "Render failed.".to_owned();
@@ -345,6 +399,27 @@ impl RenderDialog {
 
         if finished {
             self.rx = None;
+        }
+
+        if let Some(rx) = &self.save_rx {
+            match rx.try_recv() {
+                Ok(Ok(text)) => {
+                    self.status = text;
+                    self.error = None;
+                    self.save_rx = None;
+                }
+                Ok(Err(err)) => {
+                    self.error = Some(err);
+                    self.status = "Save failed.".to_owned();
+                    self.save_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.error = Some("PNG save stopped unexpectedly.".to_owned());
+                    self.status = "Save failed.".to_owned();
+                    self.save_rx = None;
+                }
+            }
         }
     }
 
@@ -486,9 +561,9 @@ impl RenderDialog {
                         action.start_render = true;
                     }
 
-                    let can_save = self.latest_rgba.is_some();
+                    let can_save = self.latest_rgba.is_some() && self.save_rx.is_none();
                     if ui.add_enabled(can_save, egui::Button::new("Save PNG...")).clicked() {
-                        self.save_png_dialog(default_save_stem, default_dir);
+                        self.save_png_dialog(ctx, default_save_stem, default_dir);
                     }
 
                     ui.separator();
@@ -499,7 +574,7 @@ impl RenderDialog {
                     ui.label(&self.status);
                 });
 
-                if self.in_progress && self.samples_target > 0 {
+                if self.in_progress && !self.preparing && self.samples_target > 0 {
                     let frac = (self.samples_done as f32) / (self.samples_target as f32);
                     ui.add(egui::ProgressBar::new(frac).show_percentage());
                 }
@@ -540,7 +615,7 @@ impl RenderDialog {
         action
     }
 
-    fn save_png_dialog(&mut self, default_save_stem: &str, default_dir: Option<&Path>) {
+    fn save_png_dialog(&mut self, ctx: &egui::Context, default_save_stem: &str, default_dir: Option<&Path>) {
         let Some((w, h, ref rgba)) = self.latest_rgba else {
             return;
         };
@@ -557,19 +632,21 @@ impl RenderDialog {
         if path.extension().is_none() {
             path.set_extension("png");
         }
-        match encode_png(w, h, rgba) {
-            Ok(bytes) => match fs::write(&path, bytes) {
-                Ok(()) => {
-                    self.status = format!("Saved {}", path.display());
-                    self.error = None;
-                }
-                Err(err) => {
-                    self.error = Some(format!("Failed to write {}: {err}", path.display()));
-                }
-            },
-            Err(err) => {
-                self.error = Some(format!("Failed to encode PNG: {err}"));
-            }
-        }
+        // Encode and write off the UI thread; the result comes back through `save_rx`.
+        let rgba = rgba.clone();
+        let (tx, rx) = mpsc::channel();
+        self.save_rx = Some(rx);
+        self.status = format!("Saving {}...", path.display());
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let result = match encode_png(w, h, &rgba) {
+                Ok(bytes) => fs::write(&path, bytes)
+                    .map(|()| format!("Saved {}", path.display()))
+                    .map_err(|err| format!("Failed to write {}: {err}", path.display())),
+                Err(err) => Err(format!("Failed to encode PNG: {err}")),
+            };
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
     }
 }

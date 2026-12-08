@@ -1839,9 +1839,47 @@ impl QuickBrickApp {
         }
     }
 
-    /// Build a flat 2-level BVH [`PtScene`] from the current model, cached full-detail meshes, and
+    /// Snapshot everything [`PathtraceInputs::build`] needs so the scene can be built on a worker
+    /// thread. Cheap: meshes are `Arc`s; only the placements, colour table, library index and
+    /// custom parts are cloned.
+    fn pathtrace_inputs(&self) -> PathtraceInputs {
+        let cached_meshes = self
+            .part_meshes
+            .meshes
+            .iter()
+            .filter(|((_, detail), _)| *detail == StudDetail::Full)
+            .map(|((key, _), mesh)| (key.clone(), mesh.clone()))
+            .collect();
+        PathtraceInputs {
+            placements: self.model.placements().to_vec(),
+            colors: self.colors.clone(),
+            library: self.library.clone(),
+            custom_parts: self.custom_parts.clone(),
+            cached_meshes,
+            fallback_floor_y: self.ground.y_level,
+        }
+    }
+}
+
+/// Owned inputs for building the path-tracer scene off the UI thread.
+struct PathtraceInputs {
+    placements: Vec<quickbrick_core::Placement>,
+    colors: ColorTable,
+    library: Option<PartIndex>,
+    custom_parts: HashMap<String, Document>,
+    /// Already-flattened full-detail meshes from the UI's [`PartMeshCache`], by lower-case part name.
+    cached_meshes: HashMap<String, Option<Arc<FlattenedMesh>>>,
+    fallback_floor_y: f32,
+}
+
+impl PathtraceInputs {
+    /// Build a flat 2-level BVH [`PtScene`] from the model placements, full-detail meshes, and
     /// `LDConfig` colour table. Returns `(scene, floor_y)`.
-    fn build_pathtrace_scene(&mut self) -> (PtScene, f32) {
+    fn build(self) -> (PtScene, f32) {
+        let mut part_meshes = PartMeshCache::default();
+        for (key, mesh) in self.cached_meshes {
+            part_meshes.meshes.insert((key, StudDetail::Full), mesh);
+        }
         let mut part_buckets: HashMap<String, Vec<(ColorId, usize)>> = HashMap::new();
         let mut meshes: Vec<PtMeshInput> = Vec::new();
         let mut material_map: HashMap<ColorId, usize> = HashMap::new();
@@ -1863,14 +1901,11 @@ impl QuickBrickApp {
         };
 
         let mut placements: Vec<PtPlacementInput> = Vec::new();
-        for placement in self.model.placements() {
+        for placement in &self.placements {
             let key = placement.part.as_str().to_ascii_lowercase();
             if !part_buckets.contains_key(&key) {
                 let mut buckets = Vec::new();
-                if let Some(flat) = self
-                    .part_meshes
-                    .get_with_custom(&key, self.library.as_ref(), &self.custom_parts)
-                {
+                if let Some(flat) = part_meshes.get_with_custom(&key, self.library.as_ref(), &self.custom_parts) {
                     let mut by_color: BTreeMap<ColorId, Vec<([Vec3; 3], Vec3)>> = BTreeMap::new();
                     for tri in &flat.triangles {
                         by_color.entry(tri.color).or_default().push((tri.vertices, tri.normal));
@@ -1905,7 +1940,7 @@ impl QuickBrickApp {
         }
 
         let scene = PtScene::build(&meshes, materials, &placements);
-        let floor_y = scene.bounds.map_or(self.ground.y_level, |(_, max)| max.y);
+        let floor_y = scene.bounds.map_or(self.fallback_floor_y, |(_, max)| max.y);
         (scene, floor_y)
     }
 }
@@ -2842,9 +2877,9 @@ impl eframe::App for QuickBrickApp {
             self.save_preferences();
         }
         if render_action.start_render {
-            let (scene, floor_y) = self.build_pathtrace_scene();
+            let inputs = self.pathtrace_inputs();
             self.render_dialog
-                .start_render(scene, self.camera, floor_y, ui.ctx().clone());
+                .start_render(move || inputs.build(), self.camera, ui.ctx().clone());
         }
         if let Some(extras) = self.library_setup.take_extra_libraries_changed() {
             self.extra_libraries = extras;
