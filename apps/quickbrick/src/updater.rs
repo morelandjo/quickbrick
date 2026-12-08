@@ -128,6 +128,12 @@ impl UpdaterState {
         std::mem::take(&mut self.restart_requested)
     }
 
+    /// Simulate a "Restart Now" click.
+    #[cfg(test)]
+    pub fn set_restart_requested(&mut self) {
+        self.restart_requested = true;
+    }
+
     /// Load the automatic-check preference and, when it is on and not disabled by
     /// `QUICKBRICK_NO_UPDATE_CHECK`, start a silent background check.
     pub fn startup_check(&mut self, egui_ctx: egui::Context) {

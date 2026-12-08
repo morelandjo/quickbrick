@@ -600,6 +600,17 @@ impl QuickBrickApp {
         self.loaded_path.as_deref().or(self.imported_source.as_deref())
     }
 
+    /// Handle a pending "Restart Now" click. The click stays pending while another question is
+    /// open (`request_doc_action` would drop it), so it is handled once that question closes.
+    /// Returns `true` if the click was consumed.
+    fn poll_restart_request(&mut self) -> bool {
+        if self.prompt.is_some() || !self.updater.take_restart_requested() {
+            return false;
+        }
+        self.request_doc_action(DocAction::Restart);
+        true
+    }
+
     /// Spawn the updated QuickBrick binary and close this instance cleanly.
     fn action_restart(&mut self) {
         let Some(exe) = updater::relaunch_executable_path() else {
@@ -2735,8 +2746,7 @@ impl eframe::App for QuickBrickApp {
             self.save_preferences();
         }
         self.updater.ui_windows(ui.ctx());
-        if self.updater.take_restart_requested() {
-            self.request_doc_action(DocAction::Restart);
+        if self.poll_restart_request() {
             ui.ctx().request_repaint();
         }
         self.ui_path_prompt(ui.ctx());
@@ -3283,6 +3293,24 @@ mod tests {
 
         app.loaded_path = Some(PathBuf::from("ship.mpd"));
         assert_eq!(app.relaunch_model_path(), Some(Path::new("ship.mpd")));
+    }
+
+    #[test]
+    fn restart_click_waits_while_another_question_is_open() {
+        let mut app = QuickBrickApp::with_library(None, ColorTable::default(), egui::Context::default());
+        add_brick(&mut app);
+        app.prompt = Some(DocPrompt::Unsaved(DocAction::New));
+        app.updater.set_restart_requested();
+
+        // The open question blocks the restart but the click is kept.
+        assert!(!app.poll_restart_request());
+        assert_eq!(app.prompt, Some(DocPrompt::Unsaved(DocAction::New)));
+
+        // Once the question closes, the pending click is handled (here: asks to save first).
+        app.answer_unsaved(DocAction::New, UnsavedChoice::Cancel);
+        assert!(app.poll_restart_request());
+        assert_eq!(app.prompt, Some(DocPrompt::Unsaved(DocAction::Restart)));
+        assert!(!app.poll_restart_request(), "the click is consumed once");
     }
 
     #[test]
