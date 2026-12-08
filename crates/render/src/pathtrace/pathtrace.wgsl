@@ -74,15 +74,15 @@ fn pcg_next(state_in: u32) -> u32 {
     return (word >> 22u) ^ word;
 }
 
-fn pcg_init(x: u32, y: u32, sample: u32) -> u32 {
-    var s = (x * 1973u + y * 9277u + sample * 26699u) | 1u;
-    s = pcg_next(s);
-    return pcg_next(s);
+// Decorrelating per-pixel/per-sample seed; must match `hash_seed` in cpu.rs bit for bit.
+fn hash_seed(x: u32, y: u32, n: u32) -> u32 {
+    return pcg_next(x + pcg_next(y + pcg_next(n)));
 }
 
 fn rand_f32(rng: ptr<function, u32>) -> f32 {
     *rng = pcg_next(*rng);
-    return f32(*rng) * (1.0 / 4294967296.0);
+    // Top 24 bits only, so the result is exactly representable and always < 1.0.
+    return f32(*rng >> 8u) * (1.0 / 16777216.0);
 }
 
 fn random_in_unit_sphere(rng: ptr<function, u32>) -> vec3<f32> {
@@ -113,13 +113,39 @@ fn sample_cosine_hemisphere_uv(n: vec3<f32>, u1: f32, u2: f32) -> vec3<f32> {
     return normalize(basis[0] * x + basis[1] * y + n * z);
 }
 
-// 2D R2 low-discrepancy quasi-Monte Carlo sequence with per-pixel Cranley-Patterson shift.
-fn r2_sample(px: u32, py: u32, sample_idx: u32, stream: u32) -> vec2<f32> {
-    var h = pcg_init(px, py, stream * 4099u + 17u);
-    let ox = rand_f32(&h);
-    let oy = rand_f32(&h);
-    let sf = f32(sample_idx + 1u);
-    return fract(vec2<f32>(ox + sf * 0.7548776662, oy + sf * 0.5698402910));
+// Laine-Karras style hash-based Owen scramble of a bit-reversed index.
+fn lk_permute(x_in: u32, seed: u32) -> u32 {
+    var x = x_in + seed;
+    x ^= x * 0x6c50b47cu;
+    x ^= x * 0xb82f1e52u;
+    x ^= x * 0xc7afe638u;
+    x ^= x * 0x8d22f6e6u;
+    return x;
+}
+
+// 2D low-discrepancy sample: per-pixel, per-stream shuffled index into a fixed-point R2 sequence
+// with a per-pixel, per-stream offset, so the sampled dimensions are decorrelated. Must match
+// `ld_sample` in cpu.rs bit for bit.
+fn ld_sample(px: u32, py: u32, sample_idx: u32, stream: u32) -> vec2<f32> {
+    let seed = hash_seed(px, py, 0xA511E9B3u + stream);
+    let ox = pcg_next(seed);
+    let oy = pcg_next(ox);
+    let idx = reverseBits(lk_permute(reverseBits(sample_idx), pcg_next(oy)));
+    let x = ox + idx * 3242174889u;
+    let y = oy + idx * 2447445414u;
+    return vec2<f32>(f32(x >> 8u), f32(y >> 8u)) * (1.0 / 16777216.0);
+}
+
+// Deterministic triangular dither in (-0.5, 0.5) LSB; must match `dither_lsb` in cpu.rs.
+fn dither_lsb(px: u32, py: u32) -> f32 {
+    let h = hash_seed(px, py, 0xD1B54A32u);
+    let a = f32(h & 0xFFFFu) * (1.0 / 65536.0);
+    let b = f32(h >> 16u) * (1.0 / 65536.0);
+    return (a + b - 1.0) * 0.5;
+}
+
+fn quantize_u8(c: f32, d: f32) -> u32 {
+    return u32(clamp(floor(c * 255.0 + 0.5 + d), 0.0, 255.0));
 }
 
 fn safe_inv(d: vec3<f32>) -> vec3<f32> {
@@ -618,11 +644,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     for (var s: u32 = 0u; s < u.batch_samples; s++) {
         let sample_idx = u.start_sample + s;
-        var rng = pcg_init(gid.x, gid.y, sample_idx);
-        let pix_uv = r2_sample(gid.x, gid.y, sample_idx, 0u);
-        let shadow_uv0 = r2_sample(gid.x, gid.y, sample_idx, 1u);
-        let hemi_uv0 = r2_sample(gid.x, gid.y, sample_idx, 2u);
-        let lobe_u0 = r2_sample(gid.x, gid.y, sample_idx, 3u).x;
+        var rng = hash_seed(gid.x, gid.y, sample_idx);
+        let pix_uv = ld_sample(gid.x, gid.y, sample_idx, 0u);
+        let shadow_uv0 = ld_sample(gid.x, gid.y, sample_idx, 1u);
+        let hemi_uv0 = ld_sample(gid.x, gid.y, sample_idx, 2u);
+        let lobe_u0 = ld_sample(gid.x, gid.y, sample_idx, 3u).x;
         let ndc_x = ((f32(gid.x) + pix_uv.x) / wf) * 2.0 - 1.0;
         let ndc_y = 1.0 - ((f32(gid.y) + pix_uv.y) / hf) * 2.0;
         let near4 = u.inv_view_proj * vec4<f32>(ndc_x, ndc_y, 0.0, 1.0);
@@ -642,8 +668,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     accum[idx] = vec4<f32>(total, total_samples);
 
     let mapped = aces_tonemap((total / max(total_samples, 1.0)) * u.exposure_scale);
-    let r = u32(round(linear_to_srgb_ch(mapped.x) * 255.0));
-    let g = u32(round(linear_to_srgb_ch(mapped.y) * 255.0));
-    let b = u32(round(linear_to_srgb_ch(mapped.z) * 255.0));
+    let d = dither_lsb(gid.x, gid.y);
+    let r = quantize_u8(linear_to_srgb_ch(mapped.x), d);
+    let g = quantize_u8(linear_to_srgb_ch(mapped.y), d);
+    let b = quantize_u8(linear_to_srgb_ch(mapped.z), d);
     rgba_out[idx] = r | (g << 8u) | (b << 16u) | (255u << 24u);
 }

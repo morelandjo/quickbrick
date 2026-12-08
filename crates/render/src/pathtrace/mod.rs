@@ -573,7 +573,7 @@ mod tests {
     use crate::camera::CameraPreset;
     use quickbrick_core::ColorFinish;
 
-    fn unit_cube_mesh() -> PtMeshInput {
+    pub(super) fn unit_cube_mesh() -> PtMeshInput {
         let lo = Vec3::new(-20.0, 0.0, -20.0);
         let hi = Vec3::new(20.0, 24.0, 20.0);
         let faces = [

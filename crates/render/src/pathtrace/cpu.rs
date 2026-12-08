@@ -15,6 +15,9 @@ pub struct CpuPathTracer {
     height: u32,
     accum: Vec<[f32; 3]>,
     samples_done: u32,
+    /// Extra seed salt for independent sample sequences; always 0 outside tests so CPU output
+    /// matches the GPU backend.
+    seed_salt: u32,
 }
 
 impl CpuPathTracer {
@@ -26,7 +29,15 @@ impl CpuPathTracer {
             height,
             accum: vec![[0.0; 3]; len],
             samples_done: 0,
+            seed_salt: 0,
         }
+    }
+
+    /// Test-only: decorrelate this tracer's random sequences from the default (salt 0) ones.
+    #[cfg(test)]
+    pub(crate) const fn with_seed_salt(mut self, salt: u32) -> Self {
+        self.seed_salt = salt;
+        self
     }
 
     #[must_use]
@@ -71,6 +82,7 @@ impl CpuPathTracer {
         };
         let effective_floor = show_floor && background == BackgroundMode::Cyclorama;
         let start_sample = self.samples_done;
+        let salt = self.seed_salt;
         let threads = std::thread::available_parallelism()
             .map(std::num::NonZeroUsize::get)
             .unwrap_or(1)
@@ -91,11 +103,12 @@ impl CpuPathTracer {
                             let mut sum = Vec3::ZERO;
                             for s in 0..batch_samples {
                                 let sample_idx = start_sample + s;
-                                let mut rng = pcg_init(px as u32, py as u32, sample_idx);
-                                let (jx, jy) = r2_sample(px as u32, py as u32, sample_idx, 0);
-                                let shadow_uv0 = r2_sample(px as u32, py as u32, sample_idx, 1);
-                                let hemi_uv0 = r2_sample(px as u32, py as u32, sample_idx, 2);
-                                let lobe_u0 = r2_sample(px as u32, py as u32, sample_idx, 3).0;
+                                let (x, y) = (px as u32, py as u32);
+                                let mut rng = hash_seed(x, y, salted(sample_idx, salt));
+                                let (jx, jy) = ld_sample_salted(x, y, sample_idx, 0, salt);
+                                let shadow_uv0 = ld_sample_salted(x, y, sample_idx, 1, salt);
+                                let hemi_uv0 = ld_sample_salted(x, y, sample_idx, 2, salt);
+                                let lobe_u0 = ld_sample_salted(x, y, sample_idx, 3, salt).0;
                                 let (ro, rd) =
                                     camera_ray(inv_view_proj, px as f32 + jx, py as f32 + jy, w as f32, h as f32);
                                 let rad = trace_path(
@@ -137,12 +150,14 @@ impl CpuPathTracer {
     #[must_use]
     pub fn tonemap_rgba8(&self, exposure_scale: f32) -> Vec<u8> {
         let inv_n = exposure_scale / (self.samples_done.max(1) as f32);
+        let w = self.width.max(1) as usize;
         let mut out = Vec::with_capacity(self.accum.len() * 4);
-        for &[r, g, b] in &self.accum {
+        for (i, &[r, g, b]) in self.accum.iter().enumerate() {
             let mapped = aces_tonemap(Vec3::new(r * inv_n, g * inv_n, b * inv_n));
-            out.push((linear_to_srgb(mapped.x) * 255.0).round() as u8);
-            out.push((linear_to_srgb(mapped.y) * 255.0).round() as u8);
-            out.push((linear_to_srgb(mapped.z) * 255.0).round() as u8);
+            let d = dither_lsb((i % w) as u32, (i / w) as u32);
+            out.push(quantize_u8(linear_to_srgb(mapped.x), d));
+            out.push(quantize_u8(linear_to_srgb(mapped.y), d));
+            out.push(quantize_u8(linear_to_srgb(mapped.z), d));
             out.push(255);
         }
         out
@@ -706,15 +721,17 @@ fn aces_tonemap(x: Vec3) -> Vec3 {
     ((x * (a * x + b)) / (x * (c * x + d) + e)).clamp(Vec3::ZERO, Vec3::ONE)
 }
 
+/// Decorrelating per-pixel/per-sample seed: nested PCG hashes (`pcg(x + pcg(y + pcg(n)))`).
+/// Must match `hash_seed` in `pathtrace.wgsl` bit for bit.
 #[inline]
-fn pcg_init(x: u32, y: u32, sample: u32) -> u32 {
-    let mut state = x
-        .wrapping_mul(1_973)
-        .wrapping_add(y.wrapping_mul(9_277))
-        .wrapping_add(sample.wrapping_mul(26_699))
-        | 1;
-    state = pcg_next(state);
-    pcg_next(state)
+fn hash_seed(x: u32, y: u32, n: u32) -> u32 {
+    pcg_next(x.wrapping_add(pcg_next(y.wrapping_add(pcg_next(n)))))
+}
+
+/// Fold the test-only seed salt into a hash input (identity for salt 0, the production value).
+#[inline]
+const fn salted(n: u32, salt: u32) -> u32 {
+    n.wrapping_add(salt.wrapping_mul(0x9E37_79B9))
 }
 
 #[inline]
@@ -727,7 +744,8 @@ fn pcg_next(mut state: u32) -> u32 {
 #[inline]
 fn rand_f32(state: &mut u32) -> f32 {
     *state = pcg_next(*state);
-    (*state as f32) * (1.0 / 4_294_967_296.0)
+    // Top 24 bits only, so the result is exactly representable and always < 1.0.
+    ((*state >> 8) as f32) * (1.0 / 16_777_216.0)
 }
 
 fn random_in_unit_sphere(rng: &mut u32) -> Vec3 {
@@ -758,10 +776,209 @@ fn sample_cosine_hemisphere_uv(n: Vec3, u1: f32, u2: f32) -> Vec3 {
     (t * x + b * y + n * z).normalize_or_zero()
 }
 
-fn r2_sample(px: u32, py: u32, sample_idx: u32, stream: u32) -> (f32, f32) {
-    let mut h = pcg_init(px, py, stream.wrapping_mul(4_099).wrapping_add(17));
-    let ox = rand_f32(&mut h);
-    let oy = rand_f32(&mut h);
-    let sf = (sample_idx + 1) as f32;
-    ((ox + sf * 0.754_877_7).fract(), (oy + sf * 0.569_840_3).fract())
+/// Laine-Karras style hash-based Owen scramble of a bit-reversed index.
+#[inline]
+const fn lk_permute(mut x: u32, seed: u32) -> u32 {
+    x = x.wrapping_add(seed);
+    x ^= x.wrapping_mul(0x6c50_b47c);
+    x ^= x.wrapping_mul(0xb82f_1e52);
+    x ^= x.wrapping_mul(0xc7af_e638);
+    x ^= x.wrapping_mul(0x8d22_f6e6);
+    x
+}
+
+/// 2D low-discrepancy sample `sample_idx` of decorrelated stream `stream` for pixel `(px, py)`:
+/// a per-pixel, per-stream shuffled index into a fixed-point R2 sequence with a per-pixel,
+/// per-stream offset. Each stream gets its own index permutation, so the dimensions (pixel
+/// jitter, shadow, hemisphere, lobe choice) are no longer correlated with each other. The
+/// shuffle stratifies best at power-of-two sample counts. Must match `ld_sample` in
+/// `pathtrace.wgsl` bit for bit.
+#[cfg(test)]
+fn ld_sample(px: u32, py: u32, sample_idx: u32, stream: u32) -> (f32, f32) {
+    ld_sample_salted(px, py, sample_idx, stream, 0)
+}
+
+fn ld_sample_salted(px: u32, py: u32, sample_idx: u32, stream: u32, salt: u32) -> (f32, f32) {
+    let seed = hash_seed(px, py, salted(0xA511_E9B3_u32.wrapping_add(stream), salt));
+    let ox = pcg_next(seed);
+    let oy = pcg_next(ox);
+    let idx = lk_permute(sample_idx.reverse_bits(), pcg_next(oy)).reverse_bits();
+    let x = ox.wrapping_add(idx.wrapping_mul(3_242_174_889));
+    let y = oy.wrapping_add(idx.wrapping_mul(2_447_445_414));
+    (
+        ((x >> 8) as f32) * (1.0 / 16_777_216.0),
+        ((y >> 8) as f32) * (1.0 / 16_777_216.0),
+    )
+}
+
+/// Deterministic triangular dither in `(-0.5, 0.5)` LSB from the pixel coordinates, applied before
+/// 8-bit quantisation to break up banding. Must match `dither_lsb` in `pathtrace.wgsl`.
+fn dither_lsb(px: u32, py: u32) -> f32 {
+    let h = hash_seed(px, py, 0xD1B5_4A32);
+    let a = (h & 0xFFFF) as f32 * (1.0 / 65_536.0);
+    let b = (h >> 16) as f32 * (1.0 / 65_536.0);
+    (a + b - 1.0) * 0.5
+}
+
+/// Quantise an sRGB `[0, 1]` value to 8 bits with dither offset `d` (in LSB).
+fn quantize_u8(c: f32, d: f32) -> u8 {
+    (c * 255.0 + 0.5 + d).floor().clamp(0.0, 255.0) as u8
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The lobe-choice and hemisphere streams must be independent. The old R2 sampler advanced
+    /// every stream by the same step, so `u1 - lobe` was a per-pixel constant and conditioning on
+    /// the specular-skipping lobe band (`lobe >= 0.85`) pinned `u1` to a ~0.15-wide band.
+    #[test]
+    fn ld_sample_streams_are_decorrelated() {
+        for (px, py) in [(0, 0), (17, 5), (63, 63)] {
+            let mut bins = [false; 20];
+            let mut count = 0;
+            for i in 0..1024 {
+                let lobe = ld_sample(px, py, i, 3).0;
+                if lobe >= 0.85 {
+                    let u1 = ld_sample(px, py, i, 2).0;
+                    bins[((u1 * 20.0) as usize).min(19)] = true;
+                    count += 1;
+                }
+            }
+            let covered = bins.iter().filter(|&&b| b).count() as f32 / 20.0;
+            assert!(count > 100, "pixel ({px},{py}): only {count} draws in lobe band");
+            assert!(
+                covered > 0.9,
+                "pixel ({px},{py}): hemisphere u1 covers only {covered} of [0,1]"
+            );
+        }
+    }
+
+    #[test]
+    fn rand_f32_never_reaches_one_and_dither_is_bounded() {
+        // Check the conversion of the largest state directly, plus a sweep.
+        assert!((((u32::MAX) >> 8) as f32) * (1.0 / 16_777_216.0) < 1.0);
+        let mut s = 1_u32;
+        for _ in 0..100_000 {
+            let v = rand_f32(&mut s);
+            assert!((0.0..1.0).contains(&v));
+        }
+        for y in 0..32 {
+            for x in 0..32 {
+                let d = dither_lsb(x, y);
+                assert!((-0.5..0.5).contains(&d));
+            }
+        }
+        assert_eq!(quantize_u8(1.0, 0.49), 255);
+        assert_eq!(quantize_u8(0.0, -0.49), 0);
+    }
+
+    fn render_accum(scene: &PtScene, inv_view_proj: Mat4, spp: u32, salt: u32) -> CpuPathTracer {
+        let mut pt = CpuPathTracer::new(64, 64).with_seed_salt(salt);
+        let mut done = 0;
+        while done < spp {
+            let step = (spp - done).min(64);
+            pt.step_samples(
+                scene,
+                inv_view_proj,
+                StudioPreset::StudioLight,
+                BackgroundMode::Cyclorama,
+                StudioPreset::StudioLight.default_background_color(),
+                4,
+                24.0,
+                true,
+                PtLighting::default(),
+                step,
+                None,
+            );
+            done += step;
+        }
+        pt
+    }
+
+    /// Tonemapped, unquantised sRGB values in 8-bit units, so quantisation does not mask the
+    /// comparison.
+    fn tonemapped(pt: &CpuPathTracer) -> Vec<[f32; 3]> {
+        let inv_n = PtLighting::default().exposure_scale() / pt.samples_done() as f32;
+        pt.accum
+            .iter()
+            .map(|&[r, g, b]| {
+                let m = aces_tonemap(Vec3::new(r, g, b) * inv_n);
+                [
+                    linear_to_srgb(m.x) * 255.0,
+                    linear_to_srgb(m.y) * 255.0,
+                    linear_to_srgb(m.z) * 255.0,
+                ]
+            })
+            .collect()
+    }
+
+    fn rmse(a: &[[f32; 3]], b: &[[f32; 3]], mask: &[bool]) -> f32 {
+        let (mut sum, mut n) = (0.0_f64, 0_u32);
+        for ((pa, pb), &m) in a.iter().zip(b).zip(mask) {
+            if m {
+                for c in 0..3 {
+                    sum += f64::from(pa[c] - pb[c]).powi(2);
+                    n += 1;
+                }
+            }
+        }
+        (sum / f64::from(n.max(1))).sqrt() as f32
+    }
+
+    /// Error against an independent reference must keep falling with more samples. A sampler with
+    /// correlated dimensions converges each pixel to a wrong, seed-dependent value, so a 16x
+    /// longer render is barely closer to an independently seeded reference than a short one.
+    #[test]
+    fn more_samples_converge_toward_independent_reference() {
+        use crate::camera::{Camera, CameraPreset};
+        use crate::pathtrace::{PtPlacementInput, tests::unit_cube_mesh};
+        use quickbrick_core::Affine3A;
+
+        // Dark glossy ABS (the case that showed persistent grain).
+        let material = PtMaterial {
+            albedo: [0.05; 3],
+            roughness: 0.11,
+            metallic: 0.0,
+            transmission: 0.0,
+            ior: 1.5,
+            emission: 0.0,
+        };
+        let scene = PtScene::build(
+            &[unit_cube_mesh()],
+            vec![material],
+            &[PtPlacementInput {
+                mesh_index: 0,
+                material_index: 0,
+                transform: Affine3A::IDENTITY,
+            }],
+        );
+        let mut camera = Camera::default();
+        camera.set_preset(CameraPreset::Isometric);
+        camera.fit_to_bounds(Vec3::new(-20.0, 0.0, -20.0), Vec3::new(20.0, 24.0, 20.0), 1.0);
+        let inv_view_proj = camera.view_proj(1.0).inverse();
+
+        // Cube pixels: the pixel-centre primary ray hits the brick (floor excluded).
+        let mask: Vec<bool> = (0..64 * 64)
+            .map(|i| {
+                let (ro, rd) = camera_ray(inv_view_proj, (i % 64) as f32 + 0.5, (i / 64) as f32 + 0.5, 64.0, 64.0);
+                intersect_scene(&scene, ro, rd, 24.0, false, StudioPreset::StudioLight, Vec3::ONE).is_some()
+            })
+            .collect();
+        let cube_pixels = mask.iter().filter(|&&m| m).count();
+        assert!(cube_pixels > 200, "only {cube_pixels} cube pixels");
+
+        let (low, high) = (LOW_SPP, LOW_SPP * 16);
+        let a = tonemapped(&render_accum(&scene, inv_view_proj, low, 0));
+        let b = tonemapped(&render_accum(&scene, inv_view_proj, high, 0));
+        let r = tonemapped(&render_accum(&scene, inv_view_proj, high, 1));
+        let err_low = rmse(&a, &r, &mask);
+        let err_high = rmse(&b, &r, &mask);
+        let ratio = err_high / err_low.max(1e-6);
+        eprintln!("rmse {low} spp = {err_low:.3}, {high} spp = {err_high:.3}, ratio {ratio:.3}");
+        assert!(ratio < 0.5, "error barely falls with 16x samples: ratio {ratio:.3}");
+    }
+
+    // 64 / 1024 spp keeps the 16x ratio and the test near 10 s in a debug build.
+    const LOW_SPP: u32 = 64;
 }
