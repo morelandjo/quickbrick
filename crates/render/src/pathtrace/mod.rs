@@ -1,0 +1,744 @@
+//! M11 offline & photoreal path tracer (RFC 0002): shared flat 2-level BVH + PBR materials with
+//! both a `wgpu` WGSL compute GPU backend and a multi-core CPU reference/fallback backend.
+
+pub mod bvh;
+pub mod cpu;
+pub mod gpu;
+
+use crate::camera::Camera;
+use crate::harness::{RenderError, encode_png};
+pub use bvh::PtMaterial;
+use bvh::{BvhNode, PtInstance, PtTriangle, build_blas, build_tlas, transform_aabb};
+use cpu::CpuPathTracer;
+use gpu::GpuPathTracer;
+use quickbrick_core::{Affine3A, Vec3};
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
+
+/// Execution backend for path tracing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RenderBackend {
+    /// Prefer high-performance GPU, falling back to integrated/low-power GPU, then multi-core CPU.
+    #[default]
+    Auto,
+    /// Prefer discrete/high-performance GPU, falling back to integrated GPU, then CPU on error.
+    Gpu,
+    /// Prefer integrated/low-power GPU, falling back to multi-core CPU on error.
+    GpuLowPower,
+    /// Run directly on all available CPU cores.
+    Cpu,
+}
+
+impl RenderBackend {
+    pub const ALL: [Self; 4] = [Self::Auto, Self::Gpu, Self::GpuLowPower, Self::Cpu];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (GPU -> iGPU -> CPU)",
+            Self::Gpu => "Discrete GPU (-> iGPU -> CPU)",
+            Self::GpuLowPower => "Integrated GPU (-> CPU)",
+            Self::Cpu => "CPU (Multi-core)",
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Gpu => "gpu",
+            Self::GpuLowPower => "igpu",
+            Self::Cpu => "cpu",
+        }
+    }
+
+    #[must_use]
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "gpu" | "dgpu" | "discrete" => Self::Gpu,
+            "igpu" | "internal" | "integrated" | "low_power" | "low-power" => Self::GpuLowPower,
+            "cpu" => Self::Cpu,
+            _ => Self::Auto,
+        }
+    }
+}
+
+/// Studio lighting and cyclorama floor preset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StudioPreset {
+    #[default]
+    StudioLight,
+    StudioDark,
+    StudioWarm,
+}
+
+impl StudioPreset {
+    #[must_use]
+    pub const fn as_u32(self) -> u32 {
+        match self {
+            Self::StudioLight => 0,
+            Self::StudioDark => 1,
+            Self::StudioWarm => 2,
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::StudioLight => "Studio Light",
+            Self::StudioDark => "Studio Dark",
+            Self::StudioWarm => "Warm Key",
+        }
+    }
+
+    /// Default sRGB background colour for this studio preset.
+    #[must_use]
+    pub const fn default_background_color(self) -> [u8; 3] {
+        match self {
+            Self::StudioLight => [225, 228, 233],
+            Self::StudioDark => [32, 37, 46],
+            Self::StudioWarm => [222, 212, 198],
+        }
+    }
+}
+
+/// Studio backdrop mode behind the rendered model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BackgroundMode {
+    /// Seamless lit studio cyclorama floor + matching backdrop tinted by `background_color`.
+    #[default]
+    Cyclorama,
+    /// Flat static `background_color` behind the model (no studio floor, exact `#RRGGBB` fill).
+    SolidColor,
+}
+
+impl BackgroundMode {
+    pub const ALL: [Self; 2] = [Self::Cyclorama, Self::SolidColor];
+
+    #[must_use]
+    pub const fn as_u32(self) -> u32 {
+        match self {
+            Self::Cyclorama => 0,
+            Self::SolidColor => 1,
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Cyclorama => "Cyclorama",
+            Self::SolidColor => "Static Color",
+        }
+    }
+}
+
+/// Invert the ACES filmic curve for a target linear colour `y` in `[0, 1]` so static-colour
+/// backgrounds survive tonemapping and anti-alias cleanly at brick silhouettes.
+pub(crate) fn inv_aces_linear(rgb: [f32; 3]) -> [f32; 3] {
+    [inv_aces_ch(rgb[0]), inv_aces_ch(rgb[1]), inv_aces_ch(rgb[2])]
+}
+
+fn inv_aces_ch(y_in: f32) -> f32 {
+    let y = y_in.clamp(0.0, 0.992);
+    // Solve (a*x^2 + b*x) / (c*x^2 + d*x + e) = y  =>  (a - c*y)*x^2 + (b - d*y)*x - e*y = 0
+    let qa = 2.51 - 2.43 * y;
+    let qb = 0.03 - 0.59 * y;
+    let qc = -0.14 * y;
+    let disc = (qb * qb - 4.0 * qa * qc).max(0.0);
+    ((-qb + disc.sqrt()) / (2.0 * qa)).max(0.0)
+}
+
+/// Adjustable studio lighting & tonemapping parameters.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PtLighting {
+    /// Exposure compensation in stops (EV), applied as `2^exposure_ev` before ACES tonemapping.
+    pub exposure_ev: f32,
+    /// Multiplier on the studio key light intensity (`0.0` = ambient only, `1.0` = balanced studio).
+    pub key_intensity: f32,
+    /// Horizontal angle of the key light in degrees (`0..=360`).
+    pub key_azimuth_deg: f32,
+    /// Vertical elevation of the key light above the horizon in degrees (`10..=85`).
+    pub key_elevation_deg: f32,
+    /// Angular softness radius of the key light (`0.0` = sharp sun, `0.25` = soft studio softbox).
+    pub shadow_softness: f32,
+    /// Multiplier on the surrounding studio dome / fill environment (`0.0..=2.0`).
+    pub env_intensity: f32,
+}
+
+impl Default for PtLighting {
+    fn default() -> Self {
+        Self {
+            exposure_ev: 0.0,
+            key_intensity: 1.0,
+            key_azimuth_deg: 38.0,
+            key_elevation_deg: 50.0,
+            shadow_softness: 0.18,
+            env_intensity: 0.85,
+        }
+    }
+}
+
+impl PtLighting {
+    /// Unit vector pointing from the scene *toward* the key light in LDraw coordinates (`-Y` is up).
+    #[must_use]
+    pub fn key_direction(self) -> Vec3 {
+        let az = self.key_azimuth_deg.to_radians();
+        let el = self.key_elevation_deg.clamp(5.0, 89.0).to_radians();
+        let cos_el = el.cos();
+        Vec3::new(az.sin() * cos_el, -el.sin(), -az.cos() * cos_el).normalize_or_zero()
+    }
+
+    /// Linear exposure multiplier (`2^exposure_ev`).
+    #[must_use]
+    pub fn exposure_scale(self) -> f32 {
+        2.0_f32.powf(self.exposure_ev.clamp(-4.0, 4.0))
+    }
+}
+
+/// Render parameters for an offline or progressive photoreal render.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PtConfig {
+    pub width: u32,
+    pub height: u32,
+    pub samples: u32,
+    pub max_bounces: u32,
+    pub studio: StudioPreset,
+    pub background: BackgroundMode,
+    pub background_color: [u8; 3],
+    pub show_floor: bool,
+    pub floor_y: f32,
+    pub backend: RenderBackend,
+    pub lighting: PtLighting,
+}
+
+impl Default for PtConfig {
+    fn default() -> Self {
+        Self {
+            width: 1280,
+            height: 720,
+            samples: 64,
+            max_bounces: 5,
+            studio: StudioPreset::StudioLight,
+            background: BackgroundMode::Cyclorama,
+            background_color: StudioPreset::StudioLight.default_background_color(),
+            show_floor: true,
+            floor_y: 24.0,
+            backend: RenderBackend::Auto,
+            lighting: PtLighting::default(),
+        }
+    }
+}
+
+/// Input mesh for building a BLAS in [`PtScene`]: list of `(v0, v1, v2, normal)` triangles.
+#[derive(Debug, Clone, Default)]
+pub struct PtMeshInput {
+    pub triangles: Vec<([Vec3; 3], Vec3)>,
+}
+
+/// Input placement referencing a mesh index and material index.
+#[derive(Debug, Clone, Copy)]
+pub struct PtPlacementInput {
+    pub mesh_index: usize,
+    pub material_index: usize,
+    pub transform: Affine3A,
+}
+
+/// Flat 2-level BVH scene shared identically by GPU compute and CPU backends.
+#[derive(Debug, Clone)]
+pub struct PtScene {
+    pub tlas_nodes: Vec<BvhNode>,
+    pub blas_nodes: Vec<BvhNode>,
+    pub triangles: Vec<PtTriangle>,
+    pub instances: Vec<PtInstance>,
+    pub materials: Vec<PtMaterial>,
+    pub bounds: Option<(Vec3, Vec3)>,
+    pub bvh_build_time: Duration,
+}
+
+impl PtScene {
+    /// Build a 2-level BVH (per-mesh BLAS + scene TLAS) from unique part meshes, materials, and
+    /// placed instances.
+    #[must_use]
+    pub fn build(meshes: &[PtMeshInput], materials: Vec<PtMaterial>, placements: &[PtPlacementInput]) -> Self {
+        let start = Instant::now();
+        let mut blas_nodes = Vec::new();
+        let mut triangles = Vec::new();
+        let mut blas_meta: Vec<Option<(u32, (Vec3, Vec3))>> = Vec::with_capacity(meshes.len());
+
+        for mesh in meshes {
+            if mesh.triangles.is_empty() {
+                blas_meta.push(None);
+                continue;
+            }
+            let base = triangles.len() as u32;
+            for &(verts, normal) in &mesh.triangles {
+                triangles.push(PtTriangle::new(verts[0], verts[1], verts[2], normal));
+            }
+            let slice = &mut triangles[base as usize..];
+            let (root, local_aabb) = build_blas(slice, base, &mut blas_nodes);
+            blas_meta.push(Some((root, local_aabb)));
+        }
+
+        let mut instances = Vec::with_capacity(placements.len());
+        let mut world_aabbs = Vec::with_capacity(placements.len());
+        let mut scene_bounds: Option<(Vec3, Vec3)> = None;
+
+        for p in placements {
+            let Some(Some((blas_root, (lmin, lmax)))) = blas_meta.get(p.mesh_index).copied() else {
+                continue;
+            };
+            let mat_id = (p.material_index.min(materials.len().saturating_sub(1))) as u32;
+            let Some(inst) = PtInstance::from_transform(p.transform, blas_root, mat_id) else {
+                continue;
+            };
+            let (wmin, wmax) = transform_aabb(lmin, lmax, p.transform);
+            scene_bounds = Some(match scene_bounds {
+                Some((cmin, cmax)) => (cmin.min(wmin), cmax.max(wmax)),
+                None => (wmin, wmax),
+            });
+            instances.push(inst);
+            world_aabbs.push((wmin, wmax));
+        }
+
+        let mut tlas_nodes = Vec::new();
+        build_tlas(&mut instances, &world_aabbs, &mut tlas_nodes);
+
+        Self {
+            tlas_nodes,
+            blas_nodes,
+            triangles,
+            instances,
+            materials,
+            bounds: scene_bounds,
+            bvh_build_time: start.elapsed(),
+        }
+    }
+}
+
+/// Summary statistics returned by an offline render.
+#[derive(Debug, Clone)]
+pub struct PtStats {
+    pub backend_used: &'static str,
+    pub adapter_name: Option<String>,
+    pub fallback_reason: Option<String>,
+    pub width: u32,
+    pub height: u32,
+    pub samples: u32,
+    pub instances: usize,
+    pub unique_triangles: usize,
+    pub bvh_build_time: Duration,
+    pub render_time: Duration,
+}
+
+enum SessionInner {
+    GpuHighPerf(Box<GpuPathTracer>),
+    GpuLowPower(Box<GpuPathTracer>),
+    Cpu(CpuPathTracer),
+}
+
+/// Progressive path-tracing session supporting GPU compute (discrete & integrated) and CPU
+/// backends with automatic fallback (`discrete GPU -> integrated GPU -> CPU`).
+pub struct PtSession {
+    inner: SessionInner,
+    config: PtConfig,
+    inv_view_proj: quickbrick_core::Mat4,
+    backend_used: &'static str,
+    adapter_name: Option<String>,
+    fallback_reason: Option<String>,
+}
+
+impl PtSession {
+    /// Create a new progressive render session for `scene`, `camera`, and `config`.
+    ///
+    /// On GPU errors, automatically falls back from discrete/high-performance GPU to
+    /// integrated/low-power GPU, and finally to multi-core CPU.
+    pub fn new(scene: &PtScene, camera: &Camera, config: PtConfig) -> Result<Self, RenderError> {
+        let aspect = (config.width.max(1) as f32) / (config.height.max(1) as f32);
+        let inv_view_proj = camera.view_proj(aspect).inverse();
+
+        let (inner, backend_used, adapter_name, fallback_reason) = match config.backend {
+            RenderBackend::Auto | RenderBackend::Gpu => {
+                match GpuPathTracer::new_high_performance(scene, config.width, config.height) {
+                    Ok(gpu) => {
+                        let name = gpu.adapter_name().to_owned();
+                        (SessionInner::GpuHighPerf(Box::new(gpu)), "gpu", Some(name), None)
+                    }
+                    Err(high_err) => match GpuPathTracer::new_low_power(scene, config.width, config.height) {
+                        Ok(igpu) => {
+                            let name = igpu.adapter_name().to_owned();
+                            (
+                                SessionInner::GpuLowPower(Box::new(igpu)),
+                                "igpu",
+                                Some(name),
+                                Some(format!(
+                                    "High-performance GPU unavailable ({high_err}); fell back to integrated GPU"
+                                )),
+                            )
+                        }
+                        Err(low_err) => (
+                            SessionInner::Cpu(CpuPathTracer::new(config.width, config.height)),
+                            "cpu",
+                            None,
+                            Some(format!(
+                                "GPU unavailable (high-perf: {high_err}; integrated: {low_err}); fell back to CPU"
+                            )),
+                        ),
+                    },
+                }
+            }
+            RenderBackend::GpuLowPower => match GpuPathTracer::new_low_power(scene, config.width, config.height) {
+                Ok(igpu) => {
+                    let name = igpu.adapter_name().to_owned();
+                    (SessionInner::GpuLowPower(Box::new(igpu)), "igpu", Some(name), None)
+                }
+                Err(low_err) => (
+                    SessionInner::Cpu(CpuPathTracer::new(config.width, config.height)),
+                    "cpu",
+                    None,
+                    Some(format!("Integrated GPU unavailable ({low_err}); fell back to CPU")),
+                ),
+            },
+            RenderBackend::Cpu => (
+                SessionInner::Cpu(CpuPathTracer::new(config.width, config.height)),
+                "cpu",
+                None,
+                None,
+            ),
+        };
+
+        Ok(Self {
+            inner,
+            config,
+            inv_view_proj,
+            backend_used,
+            adapter_name,
+            fallback_reason,
+        })
+    }
+
+    #[must_use]
+    pub const fn backend_used(&self) -> &'static str {
+        self.backend_used
+    }
+
+    #[must_use]
+    pub const fn is_gpu(&self) -> bool {
+        matches!(self.inner, SessionInner::GpuHighPerf(_) | SessionInner::GpuLowPower(_))
+    }
+
+    #[must_use]
+    pub fn adapter_name(&self) -> Option<&str> {
+        self.adapter_name.as_deref()
+    }
+
+    #[must_use]
+    pub fn fallback_reason(&self) -> Option<&str> {
+        self.fallback_reason.as_deref()
+    }
+
+    /// If the active GPU backend hit a runtime error, step down to the next fallback tier
+    /// (`discrete GPU -> integrated GPU -> CPU`). Returns `true` if a lower tier is now active.
+    pub fn fallback_on_error(&mut self, scene: &PtScene, err: &RenderError) -> bool {
+        match &self.inner {
+            SessionInner::GpuHighPerf(_) => {
+                match GpuPathTracer::new_low_power(scene, self.config.width, self.config.height) {
+                    Ok(igpu) => {
+                        let name = igpu.adapter_name().to_owned();
+                        self.inner = SessionInner::GpuLowPower(Box::new(igpu));
+                        self.backend_used = "igpu";
+                        self.adapter_name = Some(name);
+                        self.fallback_reason = Some(format!(
+                            "High-performance GPU error ({err}); fell back to integrated GPU"
+                        ));
+                    }
+                    Err(low_err) => {
+                        self.inner = SessionInner::Cpu(CpuPathTracer::new(self.config.width, self.config.height));
+                        self.backend_used = "cpu";
+                        self.adapter_name = None;
+                        self.fallback_reason = Some(format!(
+                            "GPU error ({err}; integrated GPU: {low_err}); fell back to CPU"
+                        ));
+                    }
+                }
+                true
+            }
+            SessionInner::GpuLowPower(_) => {
+                self.inner = SessionInner::Cpu(CpuPathTracer::new(self.config.width, self.config.height));
+                self.backend_used = "cpu";
+                self.adapter_name = None;
+                self.fallback_reason = Some(format!("Integrated GPU error ({err}); fell back to CPU"));
+                true
+            }
+            SessionInner::Cpu(_) => false,
+        }
+    }
+
+    #[must_use]
+    pub fn samples_done(&self) -> u32 {
+        match &self.inner {
+            SessionInner::GpuHighPerf(g) | SessionInner::GpuLowPower(g) => g.samples_done(),
+            SessionInner::Cpu(c) => c.samples_done(),
+        }
+    }
+
+    /// Accumulate `batch_samples` additional samples per pixel.
+    pub fn step_samples(&mut self, scene: &PtScene, batch_samples: u32, cancel: Option<&AtomicBool>) -> u32 {
+        match &mut self.inner {
+            SessionInner::GpuHighPerf(g) | SessionInner::GpuLowPower(g) => g.step_samples(
+                self.inv_view_proj,
+                self.config.studio,
+                self.config.background,
+                self.config.background_color,
+                self.config.max_bounces,
+                self.config.floor_y,
+                self.config.show_floor,
+                self.config.lighting,
+                batch_samples,
+            ),
+            SessionInner::Cpu(c) => c.step_samples(
+                scene,
+                self.inv_view_proj,
+                self.config.studio,
+                self.config.background,
+                self.config.background_color,
+                self.config.max_bounces,
+                self.config.floor_y,
+                self.config.show_floor,
+                self.config.lighting,
+                batch_samples,
+                cancel,
+            ),
+        }
+    }
+
+    /// Return the current tonemapped RGBA8 image.
+    pub fn readback_rgba8(&self) -> Result<Vec<u8>, RenderError> {
+        match &self.inner {
+            SessionInner::GpuHighPerf(g) | SessionInner::GpuLowPower(g) => g.readback_rgba8(),
+            SessionInner::Cpu(c) => Ok(c.tonemap_rgba8(self.config.lighting.exposure_scale())),
+        }
+    }
+}
+
+/// Render `scene` offline to an RGBA8 image buffer plus timing statistics.
+///
+/// Automatically falls back `discrete GPU -> integrated GPU -> CPU` if a GPU error occurs during
+/// initialisation or readback.
+pub fn render_to_rgba8(scene: &PtScene, camera: &Camera, config: PtConfig) -> Result<(Vec<u8>, PtStats), RenderError> {
+    let mut session = PtSession::new(scene, camera, config)?;
+    let start = Instant::now();
+    loop {
+        // Run in small batches (4 samples on GPU, 2 on CPU) so GPUs never hit OS TDR timeouts.
+        let batch = if session.is_gpu() { 4 } else { 2 };
+        let mut remaining = config.samples.max(1);
+        while remaining > 0 {
+            let step = remaining.min(batch);
+            session.step_samples(scene, step, None);
+            remaining -= step;
+        }
+        match session.readback_rgba8() {
+            Ok(rgba) => {
+                let stats = PtStats {
+                    backend_used: session.backend_used(),
+                    adapter_name: session.adapter_name().map(str::to_owned),
+                    fallback_reason: session.fallback_reason().map(str::to_owned),
+                    width: config.width,
+                    height: config.height,
+                    samples: session.samples_done(),
+                    instances: scene.instances.len(),
+                    unique_triangles: scene.triangles.len(),
+                    bvh_build_time: scene.bvh_build_time,
+                    render_time: start.elapsed(),
+                };
+                return Ok((rgba, stats));
+            }
+            Err(err) if session.fallback_on_error(scene, &err) => {
+                // Retry on the lower tier (integrated GPU -> CPU).
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Render `scene` offline directly to encoded PNG bytes plus timing statistics.
+pub fn render_to_png(scene: &PtScene, camera: &Camera, config: PtConfig) -> Result<(Vec<u8>, PtStats), RenderError> {
+    let (rgba, stats) = render_to_rgba8(scene, camera, config)?;
+    let png_bytes = encode_png(config.width, config.height, &rgba)?;
+    Ok((png_bytes, stats))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::camera::CameraPreset;
+    use quickbrick_core::ColorFinish;
+
+    fn unit_cube_mesh() -> PtMeshInput {
+        let lo = Vec3::new(-20.0, 0.0, -20.0);
+        let hi = Vec3::new(20.0, 24.0, 20.0);
+        let faces = [
+            // Top (-Y)
+            (
+                [
+                    Vec3::new(lo.x, lo.y, lo.z),
+                    Vec3::new(hi.x, lo.y, lo.z),
+                    Vec3::new(hi.x, lo.y, hi.z),
+                    Vec3::new(lo.x, lo.y, hi.z),
+                ],
+                Vec3::NEG_Y,
+            ),
+            // Bottom (+Y)
+            (
+                [
+                    Vec3::new(lo.x, hi.y, lo.z),
+                    Vec3::new(lo.x, hi.y, hi.z),
+                    Vec3::new(hi.x, hi.y, hi.z),
+                    Vec3::new(hi.x, hi.y, lo.z),
+                ],
+                Vec3::Y,
+            ),
+            // Front (-Z)
+            (
+                [
+                    Vec3::new(lo.x, lo.y, lo.z),
+                    Vec3::new(lo.x, hi.y, lo.z),
+                    Vec3::new(hi.x, hi.y, lo.z),
+                    Vec3::new(hi.x, lo.y, lo.z),
+                ],
+                Vec3::NEG_Z,
+            ),
+            // Back (+Z)
+            (
+                [
+                    Vec3::new(lo.x, lo.y, hi.z),
+                    Vec3::new(hi.x, lo.y, hi.z),
+                    Vec3::new(hi.x, hi.y, hi.z),
+                    Vec3::new(lo.x, hi.y, hi.z),
+                ],
+                Vec3::Z,
+            ),
+            // Left (-X)
+            (
+                [
+                    Vec3::new(lo.x, lo.y, lo.z),
+                    Vec3::new(lo.x, lo.y, hi.z),
+                    Vec3::new(lo.x, hi.y, hi.z),
+                    Vec3::new(lo.x, hi.y, lo.z),
+                ],
+                Vec3::NEG_X,
+            ),
+            // Right (+X)
+            (
+                [
+                    Vec3::new(hi.x, lo.y, lo.z),
+                    Vec3::new(hi.x, hi.y, lo.z),
+                    Vec3::new(hi.x, hi.y, hi.z),
+                    Vec3::new(hi.x, lo.y, hi.z),
+                ],
+                Vec3::X,
+            ),
+        ];
+        let mut triangles = Vec::with_capacity(12);
+        for (q, n) in faces {
+            triangles.push(([q[0], q[1], q[2]], n));
+            triangles.push(([q[0], q[2], q[3]], n));
+        }
+        PtMeshInput { triangles }
+    }
+
+    #[test]
+    fn cpu_and_gpu_path_tracers_render_valid_png_with_brick_and_floor() {
+        let meshes = vec![unit_cube_mesh()];
+        let materials = vec![PtMaterial::from_rgba_and_finish(
+            [0.79, 0.10, 0.04, 1.0],
+            Some(&ColorFinish::Solid),
+            0,
+        )];
+        let placements = vec![PtPlacementInput {
+            mesh_index: 0,
+            material_index: 0,
+            transform: Affine3A::IDENTITY,
+        }];
+        let scene = PtScene::build(&meshes, materials, &placements);
+        assert_eq!(scene.instances.len(), 1);
+        assert_eq!(scene.triangles.len(), 12);
+
+        let mut camera = Camera::default();
+        camera.set_preset(CameraPreset::Isometric);
+        camera.fit_to_bounds(Vec3::new(-20.0, 0.0, -20.0), Vec3::new(20.0, 24.0, 20.0), 1.0);
+
+        let cfg_cpu = PtConfig {
+            width: 64,
+            height: 64,
+            samples: 4,
+            max_bounces: 4,
+            studio: StudioPreset::StudioLight,
+            show_floor: true,
+            floor_y: 24.0,
+            backend: RenderBackend::Cpu,
+            ..PtConfig::default()
+        };
+        let (png_cpu, stats_cpu) = render_to_png(&scene, &camera, cfg_cpu).unwrap();
+        assert_eq!(stats_cpu.backend_used, "cpu");
+        assert!(png_cpu.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        // Exercise GPU compute backend when a headless wgpu adapter is available.
+        let cfg_gpu = PtConfig {
+            backend: RenderBackend::Gpu,
+            ..cfg_cpu
+        };
+        if let Ok((png_gpu, stats_gpu)) = render_to_png(&scene, &camera, cfg_gpu) {
+            assert!(matches!(stats_gpu.backend_used, "gpu" | "igpu" | "cpu"));
+            assert!(png_gpu.starts_with(b"\x89PNG\r\n\x1a\n"));
+        }
+    }
+
+    #[test]
+    fn backend_string_round_trip_and_fallback_chain() {
+        for backend in RenderBackend::ALL {
+            assert_eq!(RenderBackend::from_str_lossy(backend.as_str()), backend);
+        }
+        assert_eq!(RenderBackend::from_str_lossy("unknown"), RenderBackend::Auto);
+
+        let scene = PtScene::build(
+            &[unit_cube_mesh()],
+            vec![PtMaterial::from_rgba_and_finish(
+                [0.79, 0.10, 0.04, 1.0],
+                Some(&ColorFinish::Solid),
+                0,
+            )],
+            &[PtPlacementInput {
+                mesh_index: 0,
+                material_index: 0,
+                transform: Affine3A::IDENTITY,
+            }],
+        );
+        let camera = Camera::default();
+        let mut session = PtSession::new(
+            &scene,
+            &camera,
+            PtConfig {
+                width: 16,
+                height: 16,
+                samples: 1,
+                backend: RenderBackend::Auto,
+                ..PtConfig::default()
+            },
+        )
+        .unwrap();
+
+        let simulated = RenderError::BufferMap("simulated GPU fault".to_owned());
+        if session.backend_used() == "gpu" {
+            assert!(session.fallback_on_error(&scene, &simulated));
+            assert!(matches!(session.backend_used(), "igpu" | "cpu"));
+            assert!(session.fallback_reason().is_some());
+        }
+        if session.backend_used() == "igpu" {
+            assert!(session.fallback_on_error(&scene, &simulated));
+            assert_eq!(session.backend_used(), "cpu");
+            assert!(session.fallback_reason().is_some());
+        }
+        assert_eq!(session.backend_used(), "cpu");
+        assert!(!session.fallback_on_error(&scene, &simulated));
+    }
+}

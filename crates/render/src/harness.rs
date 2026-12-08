@@ -41,15 +41,27 @@ impl HeadlessContext {
     /// `QUICKBRICK_FORCE_FALLBACK_ADAPTER=1` is set, and falling back to a software adapter
     /// (such as Mesa lavapipe) automatically.
     pub fn new() -> Result<Self, RenderError> {
+        Self::with_power_preference(wgpu::PowerPreference::LowPower)
+    }
+
+    /// Initialise a headless `wgpu` device preferring a high-performance discrete GPU adapter
+    /// (used by compute-heavy workloads like the offline path tracer).
+    pub fn new_high_performance() -> Result<Self, RenderError> {
+        Self::with_power_preference(wgpu::PowerPreference::HighPerformance)
+    }
+
+    fn with_power_preference(power_preference: wgpu::PowerPreference) -> Result<Self, RenderError> {
         let instance = wgpu::Instance::default();
         let prefer_fallback = std::env::var("QUICKBRICK_FORCE_FALLBACK_ADAPTER")
             .ok()
             .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
 
         let adapter = if prefer_fallback {
-            request_adapter(&instance, true).or_else(|_| request_adapter(&instance, false))?
+            request_adapter(&instance, power_preference, true)
+                .or_else(|_| request_adapter(&instance, power_preference, false))?
         } else {
-            request_adapter(&instance, false).or_else(|_| request_adapter(&instance, true))?
+            request_adapter(&instance, power_preference, false)
+                .or_else(|_| request_adapter(&instance, power_preference, true))?
         };
 
         let adapter_info = adapter.get_info();
@@ -64,9 +76,13 @@ impl HeadlessContext {
     }
 }
 
-fn request_adapter(instance: &wgpu::Instance, force_fallback_adapter: bool) -> Result<wgpu::Adapter, RenderError> {
+fn request_adapter(
+    instance: &wgpu::Instance,
+    power_preference: wgpu::PowerPreference,
+    force_fallback_adapter: bool,
+) -> Result<wgpu::Adapter, RenderError> {
     pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::LowPower,
+        power_preference,
         compatible_surface: None,
         force_fallback_adapter,
         apply_limit_buckets: false,

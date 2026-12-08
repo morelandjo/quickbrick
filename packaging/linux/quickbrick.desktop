@@ -6,6 +6,6 @@ Exec=quickbrick %f
 Icon=quickbrick
 Terminal=false
 Categories=Graphics;3DGraphics;
-MimeType=application/x-ldraw;
+MimeType=application/x-ldraw;application/x-bricklink-studio;application/x-ldd-lxf;application/x-ldd-lxfml;
 Keywords=brick;ldraw;cad;3d;
 StartupWMClass=quickbrick

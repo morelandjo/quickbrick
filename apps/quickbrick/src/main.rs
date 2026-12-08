@@ -13,6 +13,7 @@ mod library_setup;
 mod palette;
 mod placement;
 mod preferences;
+mod render_dialog;
 mod selection;
 mod thumbnails;
 mod updater;
@@ -45,10 +46,12 @@ use quickbrick_ldraw::{
     open_any_model_bytes_with, save_model_mpd_with_custom_parts,
 };
 use quickbrick_render::{
-    Camera, CameraPreset, ConditionalLineVertex, EdgeVertex, GroundConfig, GroundMode, MeshVertex, RenderInstance,
+    Camera, CameraPreset, ConditionalLineVertex, EdgeVertex, GroundConfig, GroundMode, MeshVertex, PtMaterial,
+    PtMeshInput, PtPlacementInput, PtScene, RenderBackend, RenderInstance,
 };
+use render_dialog::RenderDialog;
 use selection::{SelectionMode, SelectionState, build_obb_highlight_edges};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
@@ -244,6 +247,7 @@ struct QuickBrickApp {
     /// Embedded custom part geometry extracted from an imported `.io` archive's `model2.ldr`.
     custom_parts: HashMap<String, Document>,
     library_setup: LibrarySetup,
+    render_dialog: RenderDialog,
     updater: UpdaterState,
     part_meshes: PartMeshCache,
     colors: ColorTable,
@@ -390,6 +394,8 @@ impl QuickBrickApp {
         app.color_picker.official_only = prefs.official_colors_only;
         app.extra_libraries = prefs.extra_libraries.clone();
         app.library_setup.set_extra_libraries(prefs.extra_libraries);
+        app.render_dialog
+            .set_backend(RenderBackend::from_str_lossy(&prefs.render_backend));
         app.autosave = AutosaveStore::default_user();
         app.color_catalog = color_catalog_cache_path().and_then(|p| PartColorCatalog::load_tsv(&p).ok());
         app.updater.startup_check(cc.egui_ctx.clone());
@@ -439,6 +445,7 @@ impl QuickBrickApp {
             baked_cache: None,
             custom_parts: HashMap::new(),
             library_setup: LibrarySetup::default(),
+            render_dialog: RenderDialog::default(),
             updater: UpdaterState::default(),
             part_meshes: PartMeshCache::default(),
             colors,
@@ -563,6 +570,7 @@ impl QuickBrickApp {
         let prefs = UserPreferences {
             official_colors_only: self.color_picker.official_only,
             extra_libraries: self.extra_libraries.clone(),
+            render_backend: self.render_dialog.backend().as_str().to_owned(),
         };
         let _ = preferences::save_preferences(path, &prefs);
     }
@@ -1830,6 +1838,76 @@ impl QuickBrickApp {
             }
         }
     }
+
+    /// Build a flat 2-level BVH [`PtScene`] from the current model, cached full-detail meshes, and
+    /// `LDConfig` colour table. Returns `(scene, floor_y)`.
+    fn build_pathtrace_scene(&mut self) -> (PtScene, f32) {
+        let mut part_buckets: HashMap<String, Vec<(ColorId, usize)>> = HashMap::new();
+        let mut meshes: Vec<PtMeshInput> = Vec::new();
+        let mut material_map: HashMap<ColorId, usize> = HashMap::new();
+        let mut materials: Vec<PtMaterial> = Vec::new();
+
+        let colors = &self.colors;
+        let mut intern_material = |color: ColorId| -> usize {
+            if let Some(&id) = material_map.get(&color) {
+                return id;
+            }
+            let mat = match colors.resolve(color, ColorId::MAIN) {
+                Some(resolved) => PtMaterial::from_resolved(&resolved),
+                None => PtMaterial::from_rgba_and_finish(resolve_rgba(colors, color), None, 0),
+            };
+            let id = materials.len();
+            materials.push(mat);
+            material_map.insert(color, id);
+            id
+        };
+
+        let mut placements: Vec<PtPlacementInput> = Vec::new();
+        for placement in self.model.placements() {
+            let key = placement.part.as_str().to_ascii_lowercase();
+            if !part_buckets.contains_key(&key) {
+                let mut buckets = Vec::new();
+                if let Some(flat) = self
+                    .part_meshes
+                    .get_with_custom(&key, self.library.as_ref(), &self.custom_parts)
+                {
+                    let mut by_color: BTreeMap<ColorId, Vec<([Vec3; 3], Vec3)>> = BTreeMap::new();
+                    for tri in &flat.triangles {
+                        by_color.entry(tri.color).or_default().push((tri.vertices, tri.normal));
+                    }
+                    for (tri_color, tris) in by_color {
+                        if tris.is_empty() {
+                            continue;
+                        }
+                        let mesh_idx = meshes.len();
+                        meshes.push(PtMeshInput { triangles: tris });
+                        buckets.push((tri_color, mesh_idx));
+                    }
+                }
+                part_buckets.insert(key.clone(), buckets);
+            }
+
+            if let Some(buckets) = part_buckets.get(&key) {
+                for &(tri_color, mesh_index) in buckets {
+                    let resolved_color = if tri_color == ColorId::MAIN {
+                        placement.color
+                    } else {
+                        tri_color
+                    };
+                    let material_index = intern_material(resolved_color);
+                    placements.push(PtPlacementInput {
+                        mesh_index,
+                        material_index,
+                        transform: placement.transform,
+                    });
+                }
+            }
+        }
+
+        let scene = PtScene::build(&meshes, materials, &placements);
+        let floor_y = scene.bounds.map_or(self.ground.y_level, |(_, max)| max.y);
+        (scene, floor_y)
+    }
 }
 
 /// Append the world-space edges and conditional lines of `mesh` placed at `transform` in
@@ -2012,6 +2090,10 @@ impl eframe::App for QuickBrickApp {
                         ui.close();
                     }
                     ui.separator();
+                    if ui.button("Render Image...").clicked() {
+                        self.render_dialog.open();
+                        ui.close();
+                    }
                     if ui.button("LDraw Library...").clicked() {
                         self.library_setup.open_window();
                         ui.close();
@@ -2741,6 +2823,29 @@ impl eframe::App for QuickBrickApp {
         // Floating dialogs drawn after the viewport HUD so they always sit in front of the
         // Tool rail and View bar.
         self.library_setup.ui_window(ui.ctx());
+        let save_stem = self
+            .loaded_path
+            .as_deref()
+            .or(self.imported_source.as_deref())
+            .and_then(Path::file_stem)
+            .and_then(|s| s.to_str())
+            .unwrap_or("render")
+            .to_owned();
+        let save_dir = self
+            .loaded_path
+            .as_deref()
+            .or(self.imported_source.as_deref())
+            .and_then(Path::parent)
+            .map(Path::to_path_buf);
+        let render_action = self.render_dialog.ui_window(ui.ctx(), &save_stem, save_dir.as_deref());
+        if render_action.backend_changed {
+            self.save_preferences();
+        }
+        if render_action.start_render {
+            let (scene, floor_y) = self.build_pathtrace_scene();
+            self.render_dialog
+                .start_render(scene, self.camera, floor_y, ui.ctx().clone());
+        }
         if let Some(extras) = self.library_setup.take_extra_libraries_changed() {
             self.extra_libraries = extras;
             self.save_preferences();

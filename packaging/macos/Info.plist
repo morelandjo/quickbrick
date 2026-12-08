@@ -37,6 +37,27 @@
             <key>CFBundleTypeRole</key>
             <string>Editor</string>
         </dict>
+        <dict>
+            <key>CFBundleTypeExtensions</key>
+            <array>
+                <string>io</string>
+            </array>
+            <key>CFBundleTypeName</key>
+            <string>Stud.io Model</string>
+            <key>CFBundleTypeRole</key>
+            <string>Viewer</string>
+        </dict>
+        <dict>
+            <key>CFBundleTypeExtensions</key>
+            <array>
+                <string>lxf</string>
+                <string>lxfml</string>
+            </array>
+            <key>CFBundleTypeName</key>
+            <string>LDD Model</string>
+            <key>CFBundleTypeRole</key>
+            <string>Viewer</string>
+        </dict>
     </array>
 </dict>
 </plist>

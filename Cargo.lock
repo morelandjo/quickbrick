@@ -2606,6 +2606,7 @@ dependencies = [
  "quickbrick-core",
  "quickbrick-ldraw",
  "quickbrick-mcp",
+ "quickbrick-render",
  "tokio",
 ]
 

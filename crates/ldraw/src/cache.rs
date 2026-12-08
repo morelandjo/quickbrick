@@ -25,7 +25,7 @@ const CACHE_VERSION: u32 = 2;
 /// Version of the flattening output. Bump it whenever a change to `flatten.rs` (or anything it
 /// calls) changes the meshes it produces, so caches baked by older code are not reused. It is
 /// mixed into the release fingerprint, so a bump moves the cache to a new release directory.
-const FLATTEN_VERSION: u32 = 2;
+const FLATTEN_VERSION: u32 = 3;
 
 /// Summary statistics from a parallel batch bake.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

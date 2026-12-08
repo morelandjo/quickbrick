@@ -5,4 +5,19 @@
     <glob pattern="*.ldr"/>
     <glob pattern="*.mpd"/>
   </mime-type>
+  <mime-type type="application/x-bricklink-studio">
+    <comment>Stud.io model</comment>
+    <sub-class-of type="application/zip"/>
+    <glob pattern="*.io"/>
+  </mime-type>
+  <mime-type type="application/x-ldd-lxf">
+    <comment>LDD model</comment>
+    <sub-class-of type="application/zip"/>
+    <glob pattern="*.lxf"/>
+  </mime-type>
+  <mime-type type="application/x-ldd-lxfml">
+    <comment>LDD LXFML model</comment>
+    <sub-class-of type="application/xml"/>
+    <glob pattern="*.lxfml"/>
+  </mime-type>
 </mime-info>
