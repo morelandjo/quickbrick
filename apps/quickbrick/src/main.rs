@@ -594,6 +594,12 @@ impl QuickBrickApp {
         }
     }
 
+    /// The file the relaunched process should open: the saved model, or else the imported
+    /// source file (`.io`, `.lxf`, ...) of an open import.
+    fn relaunch_model_path(&self) -> Option<&Path> {
+        self.loaded_path.as_deref().or(self.imported_source.as_deref())
+    }
+
     /// Spawn the updated QuickBrick binary and close this instance cleanly.
     fn action_restart(&mut self) {
         let Some(exe) = updater::relaunch_executable_path() else {
@@ -601,7 +607,7 @@ impl QuickBrickApp {
             return;
         };
         let mut cmd = std::process::Command::new(&exe);
-        if let Some(path) = self.loaded_path.as_deref() {
+        if let Some(path) = self.relaunch_model_path() {
             cmd.arg(path);
         }
         match cmd.spawn() {
@@ -3265,6 +3271,18 @@ mod tests {
             CameraFit::KeepView,
         );
         assert_ne!(app.ground.y_level, y_level);
+    }
+
+    #[test]
+    fn restart_relaunches_with_the_saved_or_imported_model() {
+        let mut app = QuickBrickApp::with_library(None, ColorTable::default(), egui::Context::default());
+        assert_eq!(app.relaunch_model_path(), None);
+
+        app.imported_source = Some(PathBuf::from("ship.io"));
+        assert_eq!(app.relaunch_model_path(), Some(Path::new("ship.io")));
+
+        app.loaded_path = Some(PathBuf::from("ship.mpd"));
+        assert_eq!(app.relaunch_model_path(), Some(Path::new("ship.mpd")));
     }
 
     #[test]
