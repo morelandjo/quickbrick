@@ -523,6 +523,54 @@ fn studio_key_light(uv: vec2<f32>) -> array<vec3<f32>, 2> {
     return array<vec3<f32>, 2>(dir, col * u.key_intensity);
 }
 
+// Diffuse / specular weights shared by NEE and the sampled bounce. Mirrors `brdf_weights` in cpu.rs.
+struct BrdfWeights {
+    diffuse: vec3<f32>,
+    specular: vec3<f32>,
+}
+
+fn brdf_weights(albedo: vec3<f32>, metallic: f32, cos_view: f32) -> BrdfWeights {
+    let m = clamp(metallic, 0.0, 1.0);
+    let f0 = mix(vec3<f32>(0.04), albedo, m);
+    let x = clamp(1.0 - cos_view, 0.0, 1.0);
+    let x2 = x * x;
+    let specular = f0 + (vec3<f32>(1.0) - f0) * (x2 * x2 * x);
+    return BrdfWeights(albedo * (1.0 - m), specular);
+}
+
+// Key-light BRDF without n.l. Mirrors `nee_brdf` in cpu.rs.
+fn nee_brdf(mat: PtMaterial, n: vec3<f32>, rd: vec3<f32>, key_dir: vec3<f32>) -> vec3<f32> {
+    let w = brdf_weights(mat.albedo, mat.metallic, max(dot(-rd, n), 0.0));
+    let half_v = normalize(key_dir - rd);
+    let ndoth = max(dot(n, half_v), 0.0);
+    let spec_pow = clamp(2.0 / max(mat.roughness * mat.roughness, 0.002) - 2.0, 4.0, 256.0);
+    let spec_lobe = ((spec_pow + 2.0) * 0.125) * pow(ndoth, spec_pow);
+    return w.diffuse * (1.0 / PI) + w.specular * spec_lobe;
+}
+
+struct BounceLobes {
+    p_spec: f32,
+    spec_throughput: vec3<f32>,
+    diffuse_throughput: vec3<f32>,
+}
+
+// Mirrors `bounce_lobes` in cpu.rs.
+fn bounce_lobes(w: BrdfWeights, roughness: f32, metallic: f32) -> BounceLobes {
+    let luma_w = vec3<f32>(0.299, 0.587, 0.114);
+    let m = clamp(metallic, 0.0, 1.0);
+    var p_spec = 0.0;
+    if roughness < 0.38 {
+        let s = dot(w.specular, luma_w);
+        let d = max(dot(w.diffuse, luma_w), 0.02 * (1.0 - m));
+        p_spec = clamp(s / max(s + d, 1e-6), 0.12, 0.85 + 0.13 * m);
+    }
+    var spec_tp = vec3<f32>(0.0);
+    if p_spec > 0.0 {
+        spec_tp = w.specular / p_spec;
+    }
+    return BounceLobes(p_spec, spec_tp, w.diffuse / (1.0 - p_spec));
+}
+
 fn trace_path(
     ro_in: vec3<f32>,
     rd_in: vec3<f32>,
@@ -559,15 +607,7 @@ fn trace_path(
             let key_col = key[1];
             let ndotl = dot(n, key_dir);
             if ndotl > 0.0 && !occluded(p + n * RAY_EPS, key_dir) {
-                let half_v = normalize(key_dir - rd);
-                let ndoth = max(dot(n, half_v), 0.0);
-                let spec_pow = clamp(2.0 / max(mat.roughness * mat.roughness, 0.002) - 2.0, 4.0, 256.0);
-                let f0 = select(0.04, 0.85, mat.metallic > 0.5);
-                let spec_f = schlick_fresnel(max(dot(-rd, n), 0.0), f0);
-                let spec_term = spec_f * ((spec_pow + 2.0) * 0.125) * pow(ndoth, spec_pow);
-                let diff_col = albedo * (1.0 - mat.metallic) * (1.0 / PI);
-                let spec_col = mix(vec3<f32>(1.0), albedo, mat.metallic) * spec_term;
-                radiance += throughput * (diff_col + spec_col) * key_col * ndotl;
+                radiance += throughput * nee_brdf(mat, n, rd, key_dir) * key_col * ndotl;
             }
         }
 
@@ -596,27 +636,14 @@ fn trace_path(
                 ro = p - n * RAY_EPS;
                 throughput *= mix(albedo, vec3<f32>(1.0), 0.25);
             }
-        } else if mat.metallic > 0.5 {
-            let refl = reflect(rd, n);
-            var next_d = normalize(refl + random_in_unit_sphere(rng) * mat.roughness);
-            if dot(next_d, n) <= 0.0 {
-                next_d = sample_cosine_hemisphere(n, rng);
-            }
-            rd = next_d;
-            ro = p + n * RAY_EPS;
-            throughput *= albedo;
         } else {
-            // Dielectric ABS plastic: luminance-weighted importance sampling between clearcoat
-            // specular and Lambertian diffuse eliminates dark-brick specular sparkle without bias.
-            let fresnel = select(0.0, schlick_fresnel(cos_theta, 0.045), mat.roughness < 0.38);
-            let diff_luma = max(dot(albedo, vec3<f32>(0.299, 0.587, 0.114)), 0.02);
-            let p_spec = select(
-                0.0,
-                clamp(fresnel / (fresnel + (1.0 - fresnel) * diff_luma), 0.12, 0.85),
-                fresnel > 0.0,
-            );
+            // Opaque surfaces: lobe choice divides the same brdf_weights NEE uses by the
+            // selection probability. Not unbiased; see the matching comment in cpu.rs (perturbed
+            // mirror vs Blinn-Phong lobe, unweighted cosine fallback below the horizon, no
+            // specular bounce for roughness >= 0.38, radiance clamp at 16).
+            let lobes = bounce_lobes(brdf_weights(albedo, mat.metallic, cos_theta), mat.roughness, mat.metallic);
             let lobe_u = select(rand_f32(rng), lobe_u0, bounce == 0u);
-            if p_spec > 0.0 && lobe_u < p_spec {
+            if lobes.p_spec > 0.0 && lobe_u < lobes.p_spec {
                 let refl = reflect(rd, n);
                 var next_d = normalize(refl + random_in_unit_sphere(rng) * mat.roughness);
                 if dot(next_d, n) <= 0.0 {
@@ -624,12 +651,12 @@ fn trace_path(
                 }
                 rd = next_d;
                 ro = p + n * RAY_EPS;
-                throughput *= fresnel / p_spec;
+                throughput *= lobes.spec_throughput;
             } else {
                 let huv = select(vec2<f32>(rand_f32(rng), rand_f32(rng)), hemi_uv0, bounce == 0u);
                 rd = sample_cosine_hemisphere_uv(n, huv.x, huv.y);
                 ro = p + n * RAY_EPS;
-                throughput *= albedo * ((1.0 - fresnel) / max(1.0 - p_spec, 1e-4));
+                throughput *= lobes.diffuse_throughput;
             }
         }
     }
@@ -685,6 +712,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let ro = near4.xyz / near4.w;
         let rd = normalize((far4.xyz / far4.w) - ro);
         let rad = trace_path(ro, rd, shadow_uv0, hemi_uv0, lobe_u0, &rng);
+        // Firefly clamp; biased (removes energy from bright paths). Mirrors cpu.rs.
         sum += clamp(rad, vec3<f32>(0.0), vec3<f32>(16.0));
     }
 

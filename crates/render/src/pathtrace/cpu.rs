@@ -126,7 +126,8 @@ impl CpuPathTracer {
                                     lobe_u0,
                                     &mut rng,
                                 );
-                                // Clamp fireflies to keep progressive convergence clean.
+                                // Clamp fireflies to keep progressive convergence clean. This is
+                                // biased: it removes energy from bright paths.
                                 sum += rad.clamp(Vec3::ZERO, Vec3::splat(16.0));
                             }
                             dst[0] += sum.x;
@@ -225,14 +226,7 @@ fn trace_path(
             let (key_dir, key_col) = studio_key_light(studio, lighting, suv);
             let ndotl = n.dot(key_dir);
             if ndotl > 0.0 && !occluded(scene, p + n * RAY_EPS, key_dir, floor_y, false) {
-                let half_v = (key_dir - rd).normalize_or_zero();
-                let ndoth = n.dot(half_v).max(0.0);
-                let spec_pow = (2.0 / (mat.roughness * mat.roughness).max(0.002) - 2.0).clamp(4.0, 256.0);
-                let spec_f = schlick_fresnel((-rd).dot(n).max(0.0), if mat.metallic > 0.5 { 0.85 } else { 0.04 });
-                let spec_term = spec_f * ((spec_pow + 2.0) * 0.125) * ndoth.powf(spec_pow);
-                let diff_col = albedo * (1.0 - mat.metallic) * (1.0 / std::f32::consts::PI);
-                let spec_col = Vec3::ONE.lerp(albedo, mat.metallic) * spec_term;
-                radiance += throughput * (diff_col + spec_col) * key_col * ndotl;
+                radiance += throughput * nee_brdf(&mat, n, rd, key_dir) * key_col * ndotl;
             }
         }
 
@@ -261,37 +255,28 @@ fn trace_path(
                 ro = p - n * RAY_EPS;
                 throughput *= albedo.lerp(Vec3::ONE, 0.25);
             }
-        } else if mat.metallic > 0.5 {
-            let refl = reflect(rd, n);
-            rd = (refl + random_in_unit_sphere(rng) * mat.roughness).normalize_or_zero();
-            if rd.dot(n) <= 0.0 {
-                rd = sample_cosine_hemisphere(n, rng);
-            }
-            ro = p + n * RAY_EPS;
-            throughput *= albedo;
         } else {
-            // Dielectric ABS plastic: luminance-weighted importance sampling between clearcoat
-            // specular and Lambertian diffuse eliminates dark-brick specular sparkle without bias.
-            let fresnel = if mat.roughness < 0.38 {
-                schlick_fresnel(cos_theta, 0.045)
-            } else {
-                0.0
-            };
-            let diff_luma = (0.299 * albedo.x + 0.587 * albedo.y + 0.114 * albedo.z).max(0.02);
-            let p_spec = if fresnel > 0.0 {
-                (fresnel / (fresnel + (1.0 - fresnel) * diff_luma)).clamp(0.12, 0.85)
-            } else {
-                0.0
-            };
+            // Opaque surfaces (plastic, pearl, metal): pick the specular or diffuse lobe with
+            // probability from `bounce_lobes`, which divides the same `brdf_weights` that NEE
+            // uses by that probability. This is NOT unbiased: the perturbed-mirror direction is
+            // not the Blinn-Phong lobe NEE evaluates, a perturbed direction below the horizon
+            // falls back to cosine sampling without reweighting, rough materials
+            // (roughness >= 0.38) skip the specular bounce, and `step_samples` clamps each
+            // sample's radiance at 16.
+            let lobes = bounce_lobes(
+                brdf_weights(albedo, mat.metallic, cos_theta),
+                mat.roughness,
+                mat.metallic,
+            );
             let lobe_u = if bounce == 0 { lobe_u0 } else { rand_f32(rng) };
-            if p_spec > 0.0 && lobe_u < p_spec {
+            if lobes.p_spec > 0.0 && lobe_u < lobes.p_spec {
                 let refl = reflect(rd, n);
                 rd = (refl + random_in_unit_sphere(rng) * mat.roughness).normalize_or_zero();
                 if rd.dot(n) <= 0.0 {
                     rd = sample_cosine_hemisphere(n, rng);
                 }
                 ro = p + n * RAY_EPS;
-                throughput *= fresnel / p_spec;
+                throughput *= lobes.spec_throughput;
             } else {
                 let (u1, u2) = if bounce == 0 {
                     hemi_uv0
@@ -300,12 +285,73 @@ fn trace_path(
                 };
                 rd = sample_cosine_hemisphere_uv(n, u1, u2);
                 ro = p + n * RAY_EPS;
-                throughput *= albedo * ((1.0 - fresnel) / (1.0 - p_spec).max(1e-4));
+                throughput *= lobes.diffuse_throughput;
             }
         }
     }
 
     radiance
+}
+
+/// Diffuse and specular reflectance weights of an opaque material, shared by next-event
+/// estimation and the sampled bounce (and mirrored in `pathtrace.wgsl`) so both see the same
+/// BRDF for every metallic value.
+#[derive(Debug, Clone, Copy)]
+struct BrdfWeights {
+    /// `(1 - metallic) * albedo`: Lambertian weight (NEE divides by pi). Not reduced by
+    /// `1 - F`, so `diffuse + specular` can exceed 1 at grazing angles (a small energy gain):
+    /// with `1 - F`, rough surfaces whose specular bounce is skipped (the studio floor) lost that
+    /// energy instead and rendered visibly darker.
+    diffuse: Vec3,
+    /// Schlick Fresnel `F` with `F0 = lerp(0.04, albedo, metallic)`.
+    specular: Vec3,
+}
+
+fn brdf_weights(albedo: Vec3, metallic: f32, cos_view: f32) -> BrdfWeights {
+    let m = metallic.clamp(0.0, 1.0);
+    let f0 = Vec3::splat(0.04).lerp(albedo, m);
+    let k = (1.0 - cos_view).clamp(0.0, 1.0).powi(5);
+    let specular = f0 + (Vec3::ONE - f0) * k;
+    BrdfWeights {
+        diffuse: albedo * (1.0 - m),
+        specular,
+    }
+}
+
+/// BRDF for the key light (without the `n . l` factor): Lambertian diffuse plus a normalised
+/// Blinn-Phong specular lobe, both weighted by `brdf_weights`.
+fn nee_brdf(mat: &PtMaterial, n: Vec3, rd: Vec3, key_dir: Vec3) -> Vec3 {
+    let w = brdf_weights(Vec3::from_array(mat.albedo), mat.metallic, (-rd).dot(n).max(0.0));
+    let half_v = (key_dir - rd).normalize_or_zero();
+    let ndoth = n.dot(half_v).max(0.0);
+    let spec_pow = (2.0 / (mat.roughness * mat.roughness).max(0.002) - 2.0).clamp(4.0, 256.0);
+    let spec_lobe = ((spec_pow + 2.0) * 0.125) * ndoth.powf(spec_pow);
+    w.diffuse * (1.0 / std::f32::consts::PI) + w.specular * spec_lobe
+}
+
+/// Lobe choice for the sampled bounce: probability of the specular lobe and the throughput
+/// factor of each lobe (its `brdf_weights` term divided by its selection probability).
+#[derive(Debug, Clone, Copy)]
+struct BounceLobes {
+    p_spec: f32,
+    spec_throughput: Vec3,
+    diffuse_throughput: Vec3,
+}
+
+fn bounce_lobes(w: BrdfWeights, roughness: f32, metallic: f32) -> BounceLobes {
+    let luma = |c: Vec3| 0.299 * c.x + 0.587 * c.y + 0.114 * c.z;
+    let p_spec = if roughness < 0.38 {
+        let s = luma(w.specular);
+        let d = luma(w.diffuse).max(0.02 * (1.0 - metallic.clamp(0.0, 1.0)));
+        (s / (s + d).max(1e-6)).clamp(0.12, 0.85 + 0.13 * metallic.clamp(0.0, 1.0))
+    } else {
+        0.0
+    };
+    BounceLobes {
+        p_spec,
+        spec_throughput: if p_spec > 0.0 { w.specular / p_spec } else { Vec3::ZERO },
+        diffuse_throughput: w.diffuse / (1.0 - p_spec),
+    }
 }
 
 fn intersect_scene(
@@ -855,6 +901,51 @@ mod tests {
     /// The lobe-choice and hemisphere streams must be independent. The old R2 sampler advanced
     /// every stream by the same step, so `u1 - lobe` was a per-pixel constant and conditioning on
     /// the specular-skipping lobe band (`lobe >= 0.85`) pinned `u1` to a ~0.15-wide band.
+    /// NEE and the sampled bounce must weight the diffuse and specular lobes identically for
+    /// every metallic value. The old code scaled NEE diffuse by `1 - metallic` but gave the
+    /// indirect diffuse lobe the full `albedo * (1 - F)`, so at metallic 0.45 (pearl) direct
+    /// diffuse was 0.55x what the bounce used (and the bounce also had a `1 - F` factor NEE
+    /// lacked).
+    #[test]
+    fn pathtrace_direct_and_indirect_use_same_brdf_weights() {
+        let albedo = Vec3::new(0.8, 0.5, 0.2);
+        let n = Vec3::Y;
+        // Light nearly tangent to the surface so the Blinn-Phong highlight is negligible and
+        // NEE returns its diffuse term only.
+        let key_dir = Vec3::new(1.0, 0.05, 0.0).normalize();
+        let mut ratio_at_zero = None;
+        for metallic in [0.0_f32, 0.25, 0.45, 0.78, 0.98] {
+            for view_cos in [1.0_f32, 0.6, 0.15] {
+                let rd = -Vec3::new((1.0 - view_cos * view_cos).sqrt(), view_cos, 0.0);
+                let mat = PtMaterial {
+                    albedo: albedo.to_array(),
+                    roughness: 0.18,
+                    metallic,
+                    transmission: 0.0,
+                    ior: 1.5,
+                    emission: 0.0,
+                };
+                let direct_diffuse = nee_brdf(&mat, n, rd, key_dir) * std::f32::consts::PI;
+                let w = brdf_weights(albedo, metallic, (-rd).dot(n));
+                let lobes = bounce_lobes(w, mat.roughness, metallic);
+                // Expected contribution of each lobe per bounce = throughput * probability.
+                let indirect_diffuse = lobes.diffuse_throughput * (1.0 - lobes.p_spec);
+                let indirect_spec = lobes.spec_throughput * lobes.p_spec;
+                assert!(
+                    (direct_diffuse - indirect_diffuse).abs().max_element() < 1e-4,
+                    "m={metallic} cos={view_cos}: direct {direct_diffuse} vs indirect {indirect_diffuse}"
+                );
+                assert!((indirect_spec - w.specular).abs().max_element() < 1e-5);
+                assert!((w.diffuse - albedo * (1.0 - metallic)).abs().max_element() < 1e-6);
+                if view_cos == 1.0 {
+                    let ratio = direct_diffuse.x / indirect_diffuse.x;
+                    let r0 = *ratio_at_zero.get_or_insert(ratio);
+                    assert!((ratio - r0).abs() < 1e-4, "m={metallic}: ratio {ratio} vs {r0}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn ld_sample_streams_are_decorrelated() {
         for (px, py) in [(0, 0), (17, 5), (63, 63)] {
