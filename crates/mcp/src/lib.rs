@@ -153,6 +153,38 @@ mod tests {
     }
 
     #[test]
+    fn session_open_and_save_keep_embedded_custom_parts() {
+        let dir = temp_dir("custom-parts");
+        let input = dir.join("custom.mpd");
+        fs::write(
+            &input,
+            "0 FILE main.ldr\n\
+             1 4 0 0 0 1 0 0 0 1 0 0 0 1 bl_5850.dat\n\
+             0 FILE bl_5850.dat\n\
+             3 16 0 0 0 1 0 0 0 0 1\n\
+             1 16 0 0 0 1 0 0 0 1 0 0 0 1 s/bl_5850s01.dat\n\
+             0 FILE s/bl_5850s01.dat\n\
+             3 16 0 0 0 2 0 0 0 0 2\n",
+        )
+        .unwrap();
+        let mut session = ModelSession::new(None);
+        let desc = session.open_model(&input).unwrap();
+        assert_eq!(desc.placement_count, 1, "the custom part is placed, not expanded");
+
+        let out = dir.join("saved.mpd");
+        session.save_model(Some(&out), false).unwrap();
+        let text = fs::read_to_string(&out).unwrap();
+        assert!(text.contains("0 FILE bl_5850.dat"), "{text}");
+        assert!(text.contains("0 FILE s/bl_5850s01.dat"), "{text}");
+
+        // A new model drops the previous file's custom parts.
+        session.new_model(None, false).unwrap();
+        session.save_model(Some(&out), true).unwrap();
+        assert!(!fs::read_to_string(&out).unwrap().contains("bl_5850"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn saving_replaces_the_file_by_rename_and_leaves_no_temp_files() {
         let dir = temp_dir("atomic-save");
         let target = dir.join("model.mpd");

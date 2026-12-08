@@ -9,10 +9,10 @@ use quickbrick_core::{Affine3A, ColorId, Model, PartId};
 #[cfg(test)]
 use quickbrick_ldraw::open_model_bytes;
 use quickbrick_ldraw::{
-    Document, DownloadProgress, LibrarySource, ModelFormat, OverlayResolver, PartIndex, default_mesh_cache_dir,
-    download_ldraw_library, download_shadow_library, extract_mpd_custom_parts, extract_studio_io_custom_parts,
-    flatten_part, locate_library, locate_shadow_library, open_any_model_bytes, parse_bytes, save_model_mpd,
-    use_existing_library, write_document,
+    CustomParts, DownloadProgress, LibrarySource, ModelFormat, OverlayResolver, PartIndex, collect_custom_parts,
+    default_mesh_cache_dir, download_ldraw_library, download_shadow_library, flatten_part, locate_library,
+    locate_shadow_library, normalise_part_key, open_any_model_bytes, open_any_model_with_custom_parts, parse_bytes,
+    save_model_mpd_with_custom_parts, use_existing_library, write_document,
 };
 use std::collections::HashMap;
 use std::fs;
@@ -104,8 +104,11 @@ fn run_convert(args: &[String]) -> ExitCode {
 
     let is_imported = ModelFormat::from_path(input_path).is_some_and(ModelFormat::is_imported_read_only);
     let text = if flatten || is_imported {
-        match open_any_model_bytes(&bytes, input_name) {
-            Ok((model, _)) => save_model_mpd(&model, output_name),
+        // Keep custom-part geometry: embedded MPD part blocks, and `.io` geometry from
+        // `model2.ldr`. Convert has no library, so every placed `.io` part is a candidate; only
+        // those Studio stored a `model2.ldr` block for are extracted.
+        match open_any_model_with_custom_parts(&bytes, input_name, |_| false) {
+            Ok((model, _, custom_parts)) => save_model_mpd_with_custom_parts(&model, output_name, &custom_parts),
             Err(err) => {
                 eprintln!("quickbrick-cli convert: {err}");
                 return ExitCode::FAILURE;
@@ -241,19 +244,9 @@ fn validate_with_library_and_io(
         }
     };
 
-    let custom_parts: HashMap<String, Document> = match source_bytes {
-        Some((ModelFormat::StudioIo, io_bytes)) => {
-            let mut missing = Vec::new();
-            for p in model.placements() {
-                let key = p.part.as_str().to_ascii_lowercase();
-                if index.get(&key).is_none() && !missing.contains(&key) {
-                    missing.push(key);
-                }
-            }
-            extract_studio_io_custom_parts(io_bytes, &missing)
-        }
-        Some((ModelFormat::Mpd | ModelFormat::Ldr, mpd_bytes)) => extract_mpd_custom_parts(mpd_bytes),
-        _ => HashMap::new(),
+    let custom_parts: CustomParts = match source_bytes {
+        Some((format, raw)) => collect_custom_parts(raw, format, model, |key| index.get(key).is_some()),
+        None => CustomParts::new(),
     };
     let part_resolver = OverlayResolver {
         overlay: &custom_parts,
@@ -276,7 +269,7 @@ fn validate_with_library_and_io(
 
     for placement in model.placements() {
         let part = placement.part.as_str();
-        let key = part.to_ascii_lowercase();
+        let key = normalise_part_key(part);
         if index.get(part).is_none() && !custom_parts.contains_key(&key) {
             eprintln!("missing part: {part}");
             missing_parts += 1;
@@ -741,6 +734,45 @@ mod tests {
             run(&["validate".into(), bad.to_string_lossy().into_owned()]),
             ExitCode::FAILURE
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn convert_flatten_keeps_embedded_custom_part_blocks() {
+        let dir = temp_dir("convert_custom");
+        let input = dir.join("custom.mpd");
+        let out = dir.join("out.mpd");
+        fs::write(
+            &input,
+            "0 FILE main.ldr\n\
+             1 4 0 0 0 1 0 0 0 1 0 0 0 1 bl_5850.dat\n\
+             0 FILE bl_5850.dat\n\
+             3 16 0 0 0 1 0 0 0 0 1\n\
+             1 16 0 0 0 1 0 0 0 1 0 0 0 1 s/bl_5850s01.dat\n\
+             0 FILE s/bl_5850s01.dat\n\
+             3 16 0 0 0 2 0 0 0 0 2\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            run(&[
+                "convert".into(),
+                input.to_string_lossy().into_owned(),
+                out.to_string_lossy().into_owned(),
+                "--flatten".into(),
+            ]),
+            ExitCode::SUCCESS
+        );
+        let text = fs::read_to_string(&out).unwrap();
+        assert!(text.contains("0 FILE bl_5850.dat"), "custom part block kept:\n{text}");
+        assert!(
+            text.contains("0 FILE s/bl_5850s01.dat"),
+            "nested custom sub-file kept:\n{text}"
+        );
+        let model = open_model_bytes(text.as_bytes(), Some("out.mpd")).unwrap();
+        assert_eq!(model.len(), 1);
+        assert_eq!(model.placements()[0].part.as_str(), "bl_5850.dat");
 
         let _ = fs::remove_dir_all(&dir);
     }

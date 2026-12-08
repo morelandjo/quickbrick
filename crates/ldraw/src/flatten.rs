@@ -173,7 +173,7 @@ impl<P: PartResolver> PartResolver for OverlayResolver<'_, P> {
 }
 
 fn normalise_part_name(name: &str) -> String {
-    name.trim().replace('\\', "/").to_ascii_lowercase()
+    crate::ast::normalise_part_key(name)
 }
 
 /// Flatten a named part from `resolver` into triangles, edges, and conditional lines.
