@@ -216,6 +216,9 @@ pub(crate) fn run_render(args: &[String]) -> ExitCode {
         render_secs * 1000.0,
         spp_per_sec,
     );
+    if stats.tiles > 1 {
+        println!("  tiles: {} (rendered one after another)", stats.tiles);
+    }
     if let Some(reason) = &stats.fallback_reason {
         eprintln!("  note: {reason}");
     }

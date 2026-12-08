@@ -53,6 +53,13 @@ struct PtUniforms {
     env_intensity: f32,
     key_dir_softness: vec4<f32>,
     bg_color_mode: vec4<f32>,
+    // Tile being rendered, in full-image pixels. `width`/`height` above are the FULL image size;
+    // `accum` and `rgba_out` hold only this tile (row-major, `tile_w` wide). Must match the
+    // Rust `PtUniforms` layout (160 bytes, 16-byte aligned).
+    tile_x: u32,
+    tile_y: u32,
+    tile_w: u32,
+    tile_h: u32,
 }
 
 @group(0) @binding(0) var<uniform> u: PtUniforms;
@@ -634,23 +641,30 @@ fn linear_to_srgb_ch(c_in: f32) -> f32 {
 
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if gid.x >= u.width || gid.y >= u.height {
+    if gid.x >= u.tile_w || gid.y >= u.tile_h {
         return;
     }
-    let idx = gid.y * u.width + gid.x;
+    // Global pixel coordinates: camera rays, `hash_seed`, `ld_sample` and `dither_lsb` all use
+    // them so a tiled image is bit-identical to an untiled one (and to cpu.rs).
+    let px = u.tile_x + gid.x;
+    let py = u.tile_y + gid.y;
+    if px >= u.width || py >= u.height {
+        return;
+    }
+    let idx = gid.y * u.tile_w + gid.x;
     var sum = vec3<f32>(0.0, 0.0, 0.0);
     let wf = f32(u.width);
     let hf = f32(u.height);
 
     for (var s: u32 = 0u; s < u.batch_samples; s++) {
         let sample_idx = u.start_sample + s;
-        var rng = hash_seed(gid.x, gid.y, sample_idx);
-        let pix_uv = ld_sample(gid.x, gid.y, sample_idx, 0u);
-        let shadow_uv0 = ld_sample(gid.x, gid.y, sample_idx, 1u);
-        let hemi_uv0 = ld_sample(gid.x, gid.y, sample_idx, 2u);
-        let lobe_u0 = ld_sample(gid.x, gid.y, sample_idx, 3u).x;
-        let ndc_x = ((f32(gid.x) + pix_uv.x) / wf) * 2.0 - 1.0;
-        let ndc_y = 1.0 - ((f32(gid.y) + pix_uv.y) / hf) * 2.0;
+        var rng = hash_seed(px, py, sample_idx);
+        let pix_uv = ld_sample(px, py, sample_idx, 0u);
+        let shadow_uv0 = ld_sample(px, py, sample_idx, 1u);
+        let hemi_uv0 = ld_sample(px, py, sample_idx, 2u);
+        let lobe_u0 = ld_sample(px, py, sample_idx, 3u).x;
+        let ndc_x = ((f32(px) + pix_uv.x) / wf) * 2.0 - 1.0;
+        let ndc_y = 1.0 - ((f32(py) + pix_uv.y) / hf) * 2.0;
         let near4 = u.inv_view_proj * vec4<f32>(ndc_x, ndc_y, 0.0, 1.0);
         let far4 = u.inv_view_proj * vec4<f32>(ndc_x, ndc_y, 1.0, 1.0);
         let ro = near4.xyz / near4.w;
@@ -668,7 +682,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     accum[idx] = vec4<f32>(total, total_samples);
 
     let mapped = aces_tonemap((total / max(total_samples, 1.0)) * u.exposure_scale);
-    let d = dither_lsb(gid.x, gid.y);
+    let d = dither_lsb(px, py);
     let r = quantize_u8(linear_to_srgb_ch(mapped.x), d);
     let g = quantize_u8(linear_to_srgb_ch(mapped.y), d);
     let b = quantize_u8(linear_to_srgb_ch(mapped.z), d);

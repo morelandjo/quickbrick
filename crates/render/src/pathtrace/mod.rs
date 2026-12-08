@@ -328,6 +328,8 @@ pub struct PtStats {
     pub unique_triangles: usize,
     pub bvh_build_time: Duration,
     pub render_time: Duration,
+    /// Number of GPU tiles the image was rendered in (1 when untiled or on the CPU).
+    pub tiles: usize,
 }
 
 enum SessionInner {
@@ -358,46 +360,50 @@ impl PtSession {
 
         let (inner, backend_used, adapter_name, fallback_reason) = match config.backend {
             RenderBackend::Auto | RenderBackend::Gpu => {
-                match GpuPathTracer::new_high_performance(scene, config.width, config.height) {
+                match GpuPathTracer::new_high_performance(scene, config.width, config.height, config.samples) {
                     Ok(gpu) => {
                         let name = gpu.adapter_name().to_owned();
                         (SessionInner::GpuHighPerf(Box::new(gpu)), "gpu", Some(name), None)
                     }
-                    Err(high_err) => match GpuPathTracer::new_low_power(scene, config.width, config.height) {
-                        Ok(igpu) => {
-                            let name = igpu.adapter_name().to_owned();
-                            (
-                                SessionInner::GpuLowPower(Box::new(igpu)),
-                                "igpu",
-                                Some(name),
+                    Err(high_err) => {
+                        match GpuPathTracer::new_low_power(scene, config.width, config.height, config.samples) {
+                            Ok(igpu) => {
+                                let name = igpu.adapter_name().to_owned();
+                                (
+                                    SessionInner::GpuLowPower(Box::new(igpu)),
+                                    "igpu",
+                                    Some(name),
+                                    Some(format!(
+                                        "High-performance GPU unavailable ({high_err}); fell back to integrated GPU"
+                                    )),
+                                )
+                            }
+                            Err(low_err) => (
+                                SessionInner::Cpu(CpuPathTracer::new(config.width, config.height)),
+                                "cpu",
+                                None,
                                 Some(format!(
-                                    "High-performance GPU unavailable ({high_err}); fell back to integrated GPU"
+                                    "GPU unavailable (high-perf: {high_err}; integrated: {low_err}); fell back to CPU"
                                 )),
-                            )
+                            ),
                         }
-                        Err(low_err) => (
-                            SessionInner::Cpu(CpuPathTracer::new(config.width, config.height)),
-                            "cpu",
-                            None,
-                            Some(format!(
-                                "GPU unavailable (high-perf: {high_err}; integrated: {low_err}); fell back to CPU"
-                            )),
-                        ),
-                    },
+                    }
                 }
             }
-            RenderBackend::GpuLowPower => match GpuPathTracer::new_low_power(scene, config.width, config.height) {
-                Ok(igpu) => {
-                    let name = igpu.adapter_name().to_owned();
-                    (SessionInner::GpuLowPower(Box::new(igpu)), "igpu", Some(name), None)
+            RenderBackend::GpuLowPower => {
+                match GpuPathTracer::new_low_power(scene, config.width, config.height, config.samples) {
+                    Ok(igpu) => {
+                        let name = igpu.adapter_name().to_owned();
+                        (SessionInner::GpuLowPower(Box::new(igpu)), "igpu", Some(name), None)
+                    }
+                    Err(low_err) => (
+                        SessionInner::Cpu(CpuPathTracer::new(config.width, config.height)),
+                        "cpu",
+                        None,
+                        Some(format!("Integrated GPU unavailable ({low_err}); fell back to CPU")),
+                    ),
                 }
-                Err(low_err) => (
-                    SessionInner::Cpu(CpuPathTracer::new(config.width, config.height)),
-                    "cpu",
-                    None,
-                    Some(format!("Integrated GPU unavailable ({low_err}); fell back to CPU")),
-                ),
-            },
+            }
             RenderBackend::Cpu => (
                 SessionInner::Cpu(CpuPathTracer::new(config.width, config.height)),
                 "cpu",
@@ -441,7 +447,7 @@ impl PtSession {
     pub fn fallback_on_error(&mut self, scene: &PtScene, err: &RenderError) -> bool {
         match &self.inner {
             SessionInner::GpuHighPerf(_) => {
-                match GpuPathTracer::new_low_power(scene, self.config.width, self.config.height) {
+                match GpuPathTracer::new_low_power(scene, self.config.width, self.config.height, self.config.samples) {
                     Ok(igpu) => {
                         let name = igpu.adapter_name().to_owned();
                         self.inner = SessionInner::GpuLowPower(Box::new(igpu));
@@ -473,6 +479,16 @@ impl PtSession {
         }
     }
 
+    /// Number of GPU tiles the image is rendered in (1 when untiled or on the CPU). With more
+    /// than one tile, tiles are rendered one after another; see [`GpuPathTracer::step_samples`].
+    #[must_use]
+    pub fn tile_count(&self) -> usize {
+        match &self.inner {
+            SessionInner::GpuHighPerf(g) | SessionInner::GpuLowPower(g) => g.tile_count(),
+            SessionInner::Cpu(_) => 1,
+        }
+    }
+
     #[must_use]
     pub fn samples_done(&self) -> u32 {
         match &self.inner {
@@ -482,19 +498,25 @@ impl PtSession {
     }
 
     /// Accumulate `batch_samples` additional samples per pixel.
+    ///
+    /// A GPU error here counts no samples and returns 0; the GPU backend keeps the error and
+    /// returns it from [`Self::readback_rgba8`], which is where callers run
+    /// [`Self::fallback_on_error`].
     pub fn step_samples(&mut self, scene: &PtScene, batch_samples: u32, cancel: Option<&AtomicBool>) -> u32 {
         match &mut self.inner {
-            SessionInner::GpuHighPerf(g) | SessionInner::GpuLowPower(g) => g.step_samples(
-                self.inv_view_proj,
-                self.config.studio,
-                self.config.background,
-                self.config.background_color,
-                self.config.max_bounces,
-                self.config.floor_y,
-                self.config.show_floor,
-                self.config.lighting,
-                batch_samples,
-            ),
+            SessionInner::GpuHighPerf(g) | SessionInner::GpuLowPower(g) => g
+                .step_samples(
+                    self.inv_view_proj,
+                    self.config.studio,
+                    self.config.background,
+                    self.config.background_color,
+                    self.config.max_bounces,
+                    self.config.floor_y,
+                    self.config.show_floor,
+                    self.config.lighting,
+                    batch_samples,
+                )
+                .unwrap_or(0),
             SessionInner::Cpu(c) => c.step_samples(
                 scene,
                 self.inv_view_proj,
@@ -549,6 +571,7 @@ pub fn render_to_rgba8(scene: &PtScene, camera: &Camera, config: PtConfig) -> Re
                     unique_triangles: scene.triangles.len(),
                     bvh_build_time: scene.bvh_build_time,
                     render_time: start.elapsed(),
+                    tiles: session.tile_count(),
                 };
                 return Ok((rgba, stats));
             }

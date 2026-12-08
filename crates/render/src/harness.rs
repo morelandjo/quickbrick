@@ -27,6 +27,8 @@ pub enum RenderError {
     LengthMismatch { expected: usize, actual: usize },
     #[error("RGBA buffer length {0} is not a whole number of 4-byte pixels")]
     PartialPixel(usize),
+    #[error("GPU error: {0}")]
+    Gpu(String),
 }
 
 /// A headless `wgpu` device + queue suitable for offscreen rendering and CI snapshot tests.
@@ -50,7 +52,20 @@ impl HeadlessContext {
         Self::with_power_preference(wgpu::PowerPreference::HighPerformance)
     }
 
+    /// Like [`Self::new_high_performance`] / [`Self::new`], but requests the adapter's real
+    /// `max_storage_buffer_binding_size` and `max_buffer_size` instead of the WebGPU defaults
+    /// (128 MiB / 256 MiB), so compute workloads with large storage buffers (the path tracer's
+    /// scene BVH) fit. Every other limit stays at its default. The viewport and snapshot renderers
+    /// keep using [`Self::new`], whose device is unchanged.
+    pub fn new_compute(power_preference: wgpu::PowerPreference) -> Result<Self, RenderError> {
+        Self::create(power_preference, true)
+    }
+
     fn with_power_preference(power_preference: wgpu::PowerPreference) -> Result<Self, RenderError> {
+        Self::create(power_preference, false)
+    }
+
+    fn create(power_preference: wgpu::PowerPreference, raise_buffer_limits: bool) -> Result<Self, RenderError> {
         let instance = wgpu::Instance::default();
         let prefer_fallback = std::env::var("QUICKBRICK_FORCE_FALLBACK_ADAPTER")
             .ok()
@@ -65,8 +80,14 @@ impl HeadlessContext {
         };
 
         let adapter_info = adapter.get_info();
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
-            .map_err(|e| RenderError::Device(e.to_string()))?;
+        let mut descriptor = wgpu::DeviceDescriptor::default();
+        if raise_buffer_limits {
+            let supported = adapter.limits();
+            descriptor.required_limits.max_storage_buffer_binding_size = supported.max_storage_buffer_binding_size;
+            descriptor.required_limits.max_buffer_size = supported.max_buffer_size;
+        }
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&descriptor)).map_err(|e| RenderError::Device(e.to_string()))?;
 
         Ok(Self {
             adapter_info,
