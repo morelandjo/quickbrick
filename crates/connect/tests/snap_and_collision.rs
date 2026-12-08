@@ -139,3 +139,101 @@ fn upside_down_brick_does_not_snap_into_base() {
     // Before the fix the inverted studs and tubes mated with the base's tubes and studs
     // (antiparallel axes were accepted) and reported a stud-to-tube connection.
 }
+
+#[test]
+fn odd_dimension_parts_snap_inside_grid_squares_not_on_grid_lines() {
+    // 1x1 brick: stud & tube at (0, _, 0), walls at [-10, +10].
+    let brick_1x1 = PartConnectivity::new(
+        PartId::from("3005.dat"),
+        vec![
+            Connector::stud(Vec3::new(0.0, 0.0, 0.0), Mat3A::IDENTITY),
+            Connector::tube(Vec3::new(0.0, 24.0, 0.0), Mat3A::IDENTITY),
+        ],
+        ConnectivitySource::Inferred,
+    );
+    let pos_1x1 = SnapSolver::solve(
+        &brick_1x1,
+        Affine3A::from_translation(Vec3::new(3.0, 0.0, -3.0)),
+        &[],
+        24.0,
+        GridMode::MediumPlate,
+    );
+    // Origin lands at (+10, 0, -10) -> walls sit on [0, 20] x [-20, 0] (inside a grid square).
+    assert_eq!(Vec3::from(pos_1x1.transform.translation), Vec3::new(10.0, 0.0, -10.0));
+
+    // 1x2 brick: studs/tubes at (x = +/-10, z = 0), walls at [-20, 20] x [-10, 10].
+    let brick_1x2 = PartConnectivity::new(
+        PartId::from("3004.dat"),
+        vec![
+            Connector::stud(Vec3::new(-10.0, 0.0, 0.0), Mat3A::IDENTITY),
+            Connector::stud(Vec3::new(10.0, 0.0, 0.0), Mat3A::IDENTITY),
+            Connector::tube(Vec3::new(-10.0, 24.0, 0.0), Mat3A::IDENTITY),
+            Connector::tube(Vec3::new(10.0, 24.0, 0.0), Mat3A::IDENTITY),
+        ],
+        ConnectivitySource::Inferred,
+    );
+    // At 0° rotation: even in X (tx = 0), odd in Z (tz = +10) -> [ -20..20 ] x [ 0..20 ].
+    let pos_1x2_0 = SnapSolver::solve(
+        &brick_1x2,
+        Affine3A::from_translation(Vec3::new(3.0, 0.0, 3.0)),
+        &[],
+        24.0,
+        GridMode::MediumPlate,
+    );
+    assert_eq!(Vec3::from(pos_1x2_0.transform.translation), Vec3::new(0.0, 0.0, 10.0));
+
+    // At 90° rotation around Y: odd in X (tx = +10), even in Z (tz = 0) -> [ 0..20 ] x [ -20..20 ].
+    let rot90 = Affine3A::from_rotation_y(std::f32::consts::FRAC_PI_2);
+    let pos_1x2_90 = SnapSolver::solve(
+        &brick_1x2,
+        Affine3A::from_translation(Vec3::new(3.0, 0.0, 3.0)) * rot90,
+        &[],
+        24.0,
+        GridMode::MediumPlate,
+    );
+    let t90 = Vec3::from(pos_1x2_90.transform.translation);
+    assert!((t90.x - 10.0).abs() < 1e-4, "expected x=10, got {t90:?}");
+    assert!(t90.z.abs() < 1e-4, "expected z=0, got {t90:?}");
+
+    // 1x2 jumper plate: top stud at (0, 0, 0) (half-stud offset), bottom tubes at (+/-10, 8, 0).
+    // Must anchor via bottom tubes so its 2x1 body sits in grid squares, not half-offset.
+    let jumper_1x2 = PartConnectivity::new(
+        PartId::from("3794.dat"),
+        vec![
+            Connector::stud(Vec3::new(0.0, 0.0, 0.0), Mat3A::IDENTITY),
+            Connector::tube(Vec3::new(-10.0, 8.0, 0.0), Mat3A::IDENTITY),
+            Connector::tube(Vec3::new(10.0, 8.0, 0.0), Mat3A::IDENTITY),
+        ],
+        ConnectivitySource::Inferred,
+    );
+    let pos_jumper = SnapSolver::solve(
+        &jumper_1x2,
+        Affine3A::from_translation(Vec3::new(3.0, 0.0, 3.0)),
+        &[],
+        24.0,
+        GridMode::MediumPlate,
+    );
+    assert_eq!(Vec3::from(pos_jumper.transform.translation), Vec3::new(0.0, 0.0, 10.0));
+
+    // 1x1 SNOT brick with side stud listed first: must ignore horizontal side stud and anchor via
+    // vertical bottom tube.
+    let snot_1x1 = PartConnectivity::new(
+        PartId::from("87087.dat"),
+        vec![
+            Connector::stud(
+                Vec3::new(0.0, 12.0, -10.0),
+                Mat3A::from_rotation_x(std::f32::consts::FRAC_PI_2),
+            ),
+            Connector::tube(Vec3::new(0.0, 24.0, 0.0), Mat3A::IDENTITY),
+        ],
+        ConnectivitySource::Inferred,
+    );
+    let pos_snot = SnapSolver::solve(
+        &snot_1x1,
+        Affine3A::from_translation(Vec3::new(3.0, 0.0, 3.0)),
+        &[],
+        24.0,
+        GridMode::MediumPlate,
+    );
+    assert_eq!(Vec3::from(pos_snot.transform.translation), Vec3::new(10.0, 0.0, 10.0));
+}

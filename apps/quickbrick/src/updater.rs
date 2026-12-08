@@ -398,7 +398,7 @@ impl UpdaterState {
                     ui.heading("QuickBrick");
                     ui.label(format!("Version v{CURRENT_VERSION}"));
                     ui.add_space(4.0);
-                    ui.label("Open-source LEGO-compatible brick designer in Rust (wgpu, LDraw, MCP).");
+                    ui.label("Open-source brick designer in Rust (wgpu, LDraw, MCP).");
                     ui.label("Licensed under MIT OR Apache-2.0.");
                     ui.add_space(6.0);
                     ui.hyperlink_to("GitHub Repository", "https://github.com/morelandjo/quickbrick");

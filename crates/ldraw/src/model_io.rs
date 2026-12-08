@@ -22,12 +22,12 @@
 //! composed transform of every part reached through MPD submodels, so nesting cannot build up
 //! an out-of-range scale.
 
-use crate::ast::{Document, LdrFile, Line, Meta, SubfileRef};
+use crate::ast::{Document, LdrFile, Line, Meta, SubfileRef, normalise_part_key};
 use crate::error::{ParseError, ParseErrorKind};
 use crate::parser::parse_str_checked;
 use crate::writer::write_document;
 use quickbrick_core::{Affine3A, ColorId, Model, PartId, transform_to_ldraw};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 const MAX_SUBMODEL_DEPTH: usize = 64;
 
@@ -83,7 +83,11 @@ fn open_model_document_named(doc: &Document, source: Option<&str>) -> Result<Mod
         visited.insert(normalise_key(name));
     }
 
-    let ctx = FlattenCtx { doc, source };
+    let ctx = FlattenCtx {
+        doc,
+        source,
+        part_blocks: embedded_part_block_keys(doc),
+    };
     flatten_file_into_model(
         &ctx,
         main,
@@ -97,7 +101,7 @@ fn open_model_document_named(doc: &Document, source: Option<&str>) -> Result<Mod
 }
 
 /// Check one placement transform against the rules in the module docs.
-fn validate_placement_transform(file: &str, transform: Affine3A) -> Result<(), ParseErrorKind> {
+pub(crate) fn validate_placement_transform(file: &str, transform: Affine3A) -> Result<(), ParseErrorKind> {
     let m = transform.matrix3;
     let finite =
         m.x_axis.is_finite() && m.y_axis.is_finite() && m.z_axis.is_finite() && transform.translation.is_finite();
@@ -122,6 +126,9 @@ fn validate_placement_transform(file: &str, transform: Affine3A) -> Result<(), P
 struct FlattenCtx<'a> {
     doc: &'a Document,
     source: Option<&'a str>,
+    /// Keys of embedded blocks that are custom parts (see [`embedded_part_block_keys`]): a
+    /// reference to one becomes a placement instead of being expanded as a submodel.
+    part_blocks: HashSet<String>,
 }
 
 impl FlattenCtx<'_> {
@@ -160,6 +167,7 @@ fn flatten_file_into_model(
         validate_placement_transform(&sub.file, composed).map_err(|kind| ctx.error(file, kind))?;
 
         if doc.is_mpd
+            && !ctx.part_blocks.contains(&normalise_key(&sub.file))
             && let Some(embedded) = doc.find_file(&sub.file)
         {
             let key = normalise_key(&sub.file);
@@ -177,37 +185,204 @@ fn flatten_file_into_model(
     Ok(())
 }
 
+/// `true` when `block` itself carries raw geometry (triangles, quads, edges, or optional lines).
+fn has_geometry(block: &LdrFile) -> bool {
+    block.lines.iter().any(|l| {
+        matches!(
+            l,
+            Line::Triangle(_) | Line::Quad(_) | Line::LineSegment(_) | Line::OptionalLine(_)
+        )
+    })
+}
+
+/// `true` when `name` has a model extension (`.ldr` / `.mpd`), which LDraw reserves for
+/// submodels; parts and subparts use `.dat`.
+fn has_model_extension(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower.ends_with(".ldr") || lower.ends_with(".mpd")
+}
+
+/// Keys (see [`normalise_part_key`]) of the non-main blocks of an MPD `doc` that are embedded
+/// custom parts rather than submodels.
+///
+/// A block is a submodel when any of these holds, and a custom part otherwise:
+/// - it is the main (first) block;
+/// - its name has a `.ldr` / `.mpd` extension;
+/// - it has no geometry lines of its own;
+/// - it references (type 1) another embedded block that is itself a submodel.
+///
+/// The last rule is applied until nothing changes, so a submodel with a stray edge line that
+/// still places other submodels keeps expanding into placements instead of becoming one rigid part.
+fn embedded_part_block_keys(doc: &Document) -> HashSet<String> {
+    if !doc.is_mpd {
+        return HashSet::new();
+    }
+    let mut blocks: HashMap<String, &LdrFile> = HashMap::new();
+    let mut submodels: HashSet<String> = HashSet::new();
+    for (i, block) in doc.files.iter().enumerate() {
+        let Some(name) = block.name.as_deref() else {
+            continue;
+        };
+        let key = normalise_key(name);
+        if i == 0 || has_model_extension(name) || !has_geometry(block) {
+            submodels.insert(key.clone());
+        }
+        blocks.entry(key).or_insert(block);
+    }
+    loop {
+        let mut changed = false;
+        for (key, block) in &blocks {
+            if submodels.contains(key) {
+                continue;
+            }
+            let refs_submodel = block.lines.iter().any(|l| match l {
+                Line::SubfileRef(sub) => submodels.contains(&normalise_key(&sub.file)),
+                _ => false,
+            });
+            if refs_submodel {
+                submodels.insert(key.clone());
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    blocks.into_keys().filter(|k| !submodels.contains(k)).collect()
+}
+
+/// Extract embedded custom part blocks from an `.mpd` byte slice, keyed by
+/// [`normalise_part_key`]. Which blocks count as custom parts is decided by the rules on
+/// [`embedded_part_block_keys`]; nested custom sub-files are included because they are blocks
+/// in the same file.
+#[must_use]
+pub fn extract_mpd_custom_parts(bytes: &[u8]) -> HashMap<String, Document> {
+    let text = String::from_utf8_lossy(bytes);
+    let Ok(doc) = crate::parser::parse_str(&text, None) else {
+        return HashMap::new();
+    };
+    let part_keys = embedded_part_block_keys(&doc);
+    let mut out = HashMap::new();
+    for block in doc.files.iter().skip(1) {
+        let Some(name) = block.name.as_deref() else {
+            continue;
+        };
+        let key = normalise_key(name);
+        if !part_keys.contains(&key) || out.contains_key(&key) {
+            continue;
+        }
+        out.insert(
+            key,
+            Document {
+                files: vec![block.clone()],
+                is_mpd: false,
+            },
+        );
+    }
+    out
+}
+
+/// Keys of every entry of `custom_parts` reachable from `roots`: the roots that are in the map,
+/// plus the transitive closure of type-1 references from those entries that also resolve inside
+/// the map (nested custom sub-files such as `s/bl_x_s01.dat`). Sorted and deduplicated.
+#[must_use]
+pub fn custom_part_closure<'a>(
+    roots: impl IntoIterator<Item = &'a str>,
+    custom_parts: &HashMap<String, Document>,
+) -> Vec<String> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut queue: Vec<String> = roots
+        .into_iter()
+        .map(normalise_key)
+        .filter(|k| custom_parts.contains_key(k))
+        .collect();
+    while let Some(key) = queue.pop() {
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        let Some(doc) = custom_parts.get(&key) else {
+            continue;
+        };
+        for file in &doc.files {
+            for line in &file.lines {
+                if let Line::SubfileRef(sub) = line {
+                    let child = normalise_key(&sub.file);
+                    if custom_parts.contains_key(&child) && !seen.contains(&child) {
+                        queue.push(child);
+                    }
+                }
+            }
+        }
+    }
+    let mut out: Vec<String> = seen.into_iter().collect();
+    out.sort();
+    out
+}
+
 fn normalise_key(name: &str) -> String {
-    name.trim().replace('\\', "/").to_ascii_lowercase()
+    normalise_part_key(name)
 }
 
 /// Convert a [`Model`] into a valid MPD [`Document`].
 pub fn save_model_document(model: &Model, file_name: &str) -> Document {
+    save_model_document_with_custom_parts(model, file_name, &HashMap::new())
+}
+
+/// Convert a [`Model`] into a valid MPD [`Document`], embedding any referenced custom parts from
+/// `custom_parts` as trailing `0 FILE <part>` blocks so the saved `.mpd` is self-contained.
+pub fn save_model_document_with_custom_parts(
+    model: &Model,
+    file_name: &str,
+    custom_parts: &HashMap<String, Document>,
+) -> Document {
     let mut lines = Vec::with_capacity(model.len() + 3);
     lines.push(Line::Meta(Meta::Comment(file_name.to_owned())));
     lines.push(Line::Meta(Meta::Name(file_name.to_owned())));
     lines.push(Line::Meta(Meta::Author("QuickBrick".to_owned())));
 
     for placement in model.placements() {
+        let part_str = placement.part.as_str();
         lines.push(Line::SubfileRef(SubfileRef {
             color: placement.color,
             transform: transform_to_ldraw(placement.transform),
-            file: placement.part.as_str().to_owned(),
+            file: part_str.to_owned(),
         }));
     }
+    // Directly placed custom parts plus any custom sub-files they reference.
+    let referenced_custom = custom_part_closure(model.placements().iter().map(|p| p.part.as_str()), custom_parts);
 
-    Document {
-        files: vec![LdrFile {
-            name: Some(file_name.to_owned()),
-            lines,
-        }],
-        is_mpd: true,
+    let mut files = Vec::with_capacity(1 + referenced_custom.len());
+    files.push(LdrFile {
+        name: Some(file_name.to_owned()),
+        lines,
+    });
+    for key in referenced_custom {
+        if let Some(doc) = custom_parts.get(&key)
+            && let Some(main) = doc.main_file()
+        {
+            files.push(LdrFile {
+                name: Some(key),
+                lines: main.lines.clone(),
+            });
+        }
     }
+
+    Document { files, is_mpd: true }
 }
 
 /// Serialise a [`Model`] directly to a valid `.mpd` string.
 pub fn save_model_mpd(model: &Model, file_name: &str) -> String {
     let doc = save_model_document(model, file_name);
+    write_document(&doc)
+}
+
+/// Serialise a [`Model`] and any referenced embedded custom parts into a self-contained `.mpd` string.
+pub fn save_model_mpd_with_custom_parts(
+    model: &Model,
+    file_name: &str,
+    custom_parts: &HashMap<String, Document>,
+) -> String {
+    let doc = save_model_document_with_custom_parts(model, file_name, custom_parts);
     write_document(&doc)
 }
 
@@ -273,5 +448,117 @@ mod tests {
         assert_eq!(err.line, 0);
         assert_eq!(err.block.as_deref(), Some("sub.ldr"));
         assert!(matches!(err.kind, ParseErrorKind::TransformScaleTooLarge { .. }));
+    }
+
+    #[test]
+    fn mpd_round_trips_embedded_custom_parts() {
+        let mut model = Model::new();
+        model.insert(PartId::from("3001.dat"), ColorId(4), Affine3A::IDENTITY);
+        model.insert(PartId::from("bl_5850.dat"), ColorId(72), Affine3A::IDENTITY);
+
+        let custom_doc =
+            crate::parser::parse_str("0 Custom Arch\n3 16 0 0 0 10 0 0 0 10 0\n", Some("bl_5850.dat")).unwrap();
+        let mut custom_parts = HashMap::new();
+        custom_parts.insert("bl_5850.dat".to_owned(), custom_doc);
+
+        let saved = save_model_mpd_with_custom_parts(&model, "test.mpd", &custom_parts);
+        let reloaded = open_model_str(&saved, Some("test.mpd")).unwrap();
+        assert_eq!(reloaded.len(), 2);
+        assert_eq!(reloaded.placements()[1].part.as_str(), "bl_5850.dat");
+
+        let extracted = extract_mpd_custom_parts(saved.as_bytes());
+        assert!(extracted.contains_key("bl_5850.dat"));
+        let mesh = crate::flatten_document(
+            extracted.get("bl_5850.dat").unwrap(),
+            ColorId(72),
+            &crate::MemoryResolver::default(),
+        )
+        .unwrap();
+        assert_eq!(mesh.triangles.len(), 1);
+    }
+
+    #[test]
+    fn mpd_save_and_load_keep_nested_custom_subparts() {
+        let mut model = Model::new();
+        model.insert(PartId::from("3001.dat"), ColorId(4), Affine3A::IDENTITY);
+        model.insert(PartId::from("bl_5850.dat"), ColorId(72), Affine3A::IDENTITY);
+
+        let mut custom_parts = HashMap::new();
+        custom_parts.insert(
+            "bl_5850.dat".to_owned(),
+            crate::parser::parse_str(
+                "3 16 0 0 0 10 0 0 0 10 0\n1 16 0 0 0 1 0 0 0 1 0 0 0 1 S\\bl_5850s01.dat\n",
+                Some("bl_5850.dat"),
+            )
+            .unwrap(),
+        );
+        custom_parts.insert(
+            "s/bl_5850s01.dat".to_owned(),
+            crate::parser::parse_str("3 16 0 0 0 5 0 0 0 5 0\n", Some("s/bl_5850s01.dat")).unwrap(),
+        );
+        custom_parts.insert(
+            "unused.dat".to_owned(),
+            crate::parser::parse_str("3 16 0 0 0 1 0 0 0 1 0\n", Some("unused.dat")).unwrap(),
+        );
+
+        let saved = save_model_mpd_with_custom_parts(&model, "test.mpd", &custom_parts);
+        assert!(saved.contains("0 FILE bl_5850.dat"), "{saved}");
+        assert!(saved.contains("0 FILE s/bl_5850s01.dat"), "{saved}");
+        assert!(
+            !saved.contains("unused.dat"),
+            "unreferenced parts are not embedded: {saved}"
+        );
+
+        let reloaded = open_model_str(&saved, Some("test.mpd")).unwrap();
+        assert_eq!(reloaded.len(), 2);
+        assert_eq!(reloaded.placements()[1].part.as_str(), "bl_5850.dat");
+
+        let extracted = extract_mpd_custom_parts(saved.as_bytes());
+        assert_eq!(extracted.len(), 2);
+        let mesh = crate::flatten_part(
+            "bl_5850.dat",
+            ColorId(72),
+            &crate::OverlayResolver {
+                overlay: &extracted,
+                base: &crate::MemoryResolver::default(),
+            },
+        )
+        .unwrap();
+        assert_eq!(mesh.triangles.len(), 2, "the nested sub-file's triangle resolves too");
+    }
+
+    #[test]
+    fn ldr_named_block_with_geometry_is_a_submodel() {
+        let text = "0 FILE main.ldr\n\
+                    1 4 0 0 0 1 0 0 0 1 0 0 0 1 wing.ldr\n\
+                    0 FILE wing.ldr\n\
+                    3 16 0 0 0 1 0 0 0 0 1\n\
+                    1 4 0 0 0 1 0 0 0 1 0 0 0 1 3001.dat\n";
+        let model = open_model_str(text, Some("main.ldr")).unwrap();
+        assert_eq!(model.len(), 1);
+        assert_eq!(model.placements()[0].part.as_str(), "3001.dat");
+        assert!(extract_mpd_custom_parts(text.as_bytes()).is_empty());
+    }
+
+    #[test]
+    fn geometry_block_that_places_a_submodel_is_a_submodel() {
+        // `arm.dat` has a stray triangle but places the submodel `hand.dat` (no geometry), so it
+        // is expanded; `pin.dat` has geometry and references only parts, so it stays a part.
+        let text = "0 FILE main.ldr\n\
+                    1 4 0 0 0 1 0 0 0 1 0 0 0 1 arm.dat\n\
+                    1 4 0 0 0 1 0 0 0 1 0 0 0 1 pin.dat\n\
+                    0 FILE arm.dat\n\
+                    3 16 0 0 0 1 0 0 0 0 1\n\
+                    1 4 0 0 0 1 0 0 0 1 0 0 0 1 hand.dat\n\
+                    0 FILE hand.dat\n\
+                    1 4 0 0 0 1 0 0 0 1 0 0 0 1 3001.dat\n\
+                    0 FILE pin.dat\n\
+                    3 16 0 0 0 1 0 0 0 0 1\n\
+                    1 16 0 0 0 1 0 0 0 1 0 0 0 1 stud.dat\n";
+        let model = open_model_str(text, Some("main.ldr")).unwrap();
+        let parts: Vec<&str> = model.placements().iter().map(|p| p.part.as_str()).collect();
+        assert_eq!(parts, ["3001.dat", "pin.dat"]);
+        let extracted = extract_mpd_custom_parts(text.as_bytes());
+        assert_eq!(extracted.keys().collect::<Vec<_>>(), ["pin.dat"]);
     }
 }

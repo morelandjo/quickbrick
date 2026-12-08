@@ -10,7 +10,10 @@ use quickbrick_connect::{
 use quickbrick_core::{
     Affine3A, ColorId, Command, CommandStack, Model, PartId, Placement, PlacementId, Vec3, transform_to_ldraw,
 };
-use quickbrick_ldraw::{LibrarySource, PartIndex, flatten_part, locate_library, open_model_bytes, save_model_mpd};
+use quickbrick_ldraw::{
+    CustomParts, LibrarySource, OverlayResolver, PartIndex, flatten_part, locate_library, normalise_part_key,
+    open_any_model_with_custom_parts, save_model_mpd_with_custom_parts,
+};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::fs;
@@ -74,6 +77,9 @@ pub struct ModelSession {
     /// Canonical directory that every model path must stay inside, if set.
     root: Option<PathBuf>,
     library: Option<PartIndex>,
+    /// Custom-part geometry from the opened file (embedded `0 FILE` part blocks), resolved
+    /// before the library and written back on save.
+    custom_parts: CustomParts,
     part_cache: HashMap<String, PartGeometry>,
 }
 
@@ -93,6 +99,7 @@ impl ModelSession {
             may_replace_file: false,
             root: None,
             library,
+            custom_parts: CustomParts::new(),
             part_cache: HashMap::new(),
         }
     }
@@ -165,6 +172,7 @@ impl ModelSession {
         };
         self.model = Model::new();
         self.stack.clear();
+        self.set_custom_parts(CustomParts::new());
         self.file_path = resolved;
         self.may_replace_file = overwrite;
         Ok(self.describe_model())
@@ -175,12 +183,24 @@ impl ModelSession {
         let path = self.resolve_model_path(path)?;
         let bytes = fs::read(&path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
         let name = path.file_name().and_then(|s| s.to_str());
-        let model = open_model_bytes(&bytes, name).map_err(|e| e.to_string())?;
+        let library = self.library.as_ref();
+        let (model, _, custom_parts) =
+            open_any_model_with_custom_parts(&bytes, name, |key| library.is_some_and(|lib| lib.get(key).is_some()))
+                .map_err(|e| e.to_string())?;
         self.model = model;
         self.stack.clear();
+        self.set_custom_parts(custom_parts);
         self.file_path = Some(path);
         self.may_replace_file = true;
         Ok(self.describe_model())
+    }
+
+    /// Replace the custom-part overlay, dropping cached geometry it may shadow.
+    fn set_custom_parts(&mut self, custom_parts: CustomParts) {
+        if !self.custom_parts.is_empty() || !custom_parts.is_empty() {
+            self.part_cache.clear();
+        }
+        self.custom_parts = custom_parts;
     }
 
     /// Validate a model path: require a `.ldr`/`.mpd` extension and, with a root set, resolve
@@ -470,7 +490,7 @@ impl ModelSession {
             ));
         }
         let file_name = target.file_name().and_then(|s| s.to_str()).unwrap_or("model.mpd");
-        let text = save_model_mpd(&self.model, file_name);
+        let text = save_model_mpd_with_custom_parts(&self.model, file_name, &self.custom_parts);
         if let Some(parent) = target.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -487,17 +507,22 @@ impl ModelSession {
     /// With a library loaded, a part that is not in it (or fails to load) is an error. Without
     /// one, placeholder 2x4 brick geometry is returned with the placeholder flag set.
     fn part_geometry(&mut self, part: &str) -> Result<PartGeometry, String> {
-        let key = part.trim().replace('\\', "/").to_ascii_lowercase();
+        let key = normalise_part_key(part);
         if let Some(cached) = self.part_cache.get(&key) {
             return Ok(cached.clone());
         }
 
         let computed = match &self.library {
             Some(index) => {
-                if index.get(&key).is_none() {
+                let is_custom = self.custom_parts.contains_key(&key);
+                if !is_custom && index.get(&key).is_none() {
                     return Err(format!("part {part:?} is not in the loaded LDraw library"));
                 }
-                let mesh = flatten_part(&key, ColorId::MAIN, index)
+                let resolver = OverlayResolver {
+                    overlay: &self.custom_parts,
+                    base: index,
+                };
+                let mesh = flatten_part(&key, ColorId::MAIN, &resolver)
                     .map_err(|e| format!("failed to load part {part:?} from the LDraw library: {e}"))?;
                 let refs: Vec<(PartId, Affine3A)> = mesh
                     .subfile_refs
@@ -518,10 +543,9 @@ impl ModelSession {
     /// Geometry for a part already in the model (for example loaded from a file). Parts the
     /// library cannot provide fall back to the placeholder so existing models stay editable.
     fn connectivity_and_bounds(&mut self, part: &str) -> (PartConnectivity, (Vec3, Vec3)) {
-        let (conn, bounds, _) = self.part_geometry(part).unwrap_or_else(|_| {
-            let key = part.trim().replace('\\', "/").to_ascii_lowercase();
-            placeholder_geometry(&key)
-        });
+        let (conn, bounds, _) = self
+            .part_geometry(part)
+            .unwrap_or_else(|_| placeholder_geometry(&normalise_part_key(part)));
         (conn, bounds)
     }
 

@@ -1,6 +1,6 @@
 # AGENTS.md
 
-QuickBrick is a pre-alpha, open-source (MIT OR Apache-2.0) LEGO-compatible brick designer in Rust:
+QuickBrick is a pre-alpha, open-source (MIT OR Apache-2.0) brick designer in Rust:
 wgpu rendering, LDraw parts, MCP for agents. Most things do not work yet. Do not claim otherwise in
 docs or code comments, and mark unmeasured figures as unmeasured.
 

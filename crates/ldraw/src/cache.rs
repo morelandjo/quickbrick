@@ -5,7 +5,8 @@
 //! changes the fingerprint and invalidates stale cache entries automatically.
 
 use crate::flatten::{
-    FlattenedEdge, FlattenedMesh, FlattenedOptionalLine, FlattenedTriangle, SubfileVisit, flatten_part,
+    FlattenedEdge, FlattenedMesh, FlattenedOptionalLine, FlattenedTriangle, StudDetail, SubfileVisit,
+    flatten_part_with_lod,
 };
 use crate::library::{LibraryError, LibrarySource, PartIndex};
 use quickbrick_core::{Affine3A, ColorId, PartId, Vec3, transform_from_ldraw, transform_to_ldraw};
@@ -63,7 +64,7 @@ pub struct BakedMeshCache {
     index: PartIndex,
     fingerprint: u64,
     release_dir: PathBuf,
-    memory: Mutex<HashMap<String, Arc<FlattenedMesh>>>,
+    memory: Mutex<HashMap<(String, StudDetail), Arc<FlattenedMesh>>>,
 }
 
 impl BakedMeshCache {
@@ -95,26 +96,32 @@ impl BakedMeshCache {
         &self.release_dir
     }
 
-    /// Return the flattened mesh for `part_id`, loading from memory or disk cache if available,
-    /// or flattening lazily and persisting to disk on a cache miss.
+    /// Return the flattened `StudDetail::Full` mesh for `part_id`, loading from memory or disk
+    /// cache if available, or flattening lazily and persisting to disk on a cache miss.
     pub fn get_or_bake(&self, part_id: &str) -> Result<Arc<FlattenedMesh>, LibraryError> {
+        self.get_or_bake_lod(part_id, StudDetail::Full)
+    }
+
+    /// Return the flattened mesh for `part_id` at `detail`, loading from memory or disk cache if
+    /// available, or flattening lazily and persisting to disk on a cache miss.
+    pub fn get_or_bake_lod(&self, part_id: &str, detail: StudDetail) -> Result<Arc<FlattenedMesh>, LibraryError> {
         let key = normalise_key(part_id);
         {
             let mem = self.memory.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(mesh) = mem.get(&key) {
+            if let Some(mesh) = mem.get(&(key.clone(), detail)) {
                 return Ok(Arc::clone(mesh));
             }
         }
 
-        let disk_path = self.part_cache_path(&key);
+        let disk_path = self.part_cache_path_lod(&key, detail);
         if let Some(mesh) = read_cached_mesh(&disk_path, self.fingerprint) {
             let arc = Arc::new(mesh);
             let mut mem = self.memory.lock().unwrap_or_else(PoisonError::into_inner);
-            mem.insert(key, Arc::clone(&arc));
+            mem.insert((key, detail), Arc::clone(&arc));
             return Ok(arc);
         }
 
-        let mesh = flatten_part(&key, ColorId::MAIN, &self.index)?;
+        let mesh = flatten_part_with_lod(&key, ColorId::MAIN, &self.index, detail)?;
         // Best-effort write to disk cache (ignore concurrent write races).
         if mesh.warnings.is_empty() {
             let _ = write_cached_mesh(&disk_path, self.fingerprint, &mesh);
@@ -122,7 +129,7 @@ impl BakedMeshCache {
 
         let arc = Arc::new(mesh);
         let mut mem = self.memory.lock().unwrap_or_else(PoisonError::into_inner);
-        mem.insert(key, Arc::clone(&arc));
+        mem.insert((key, detail), Arc::clone(&arc));
         Ok(arc)
     }
 
@@ -132,36 +139,45 @@ impl BakedMeshCache {
         mem.clear();
     }
 
-    /// Bake a slice of part IDs in parallel across available CPU cores.
+    /// Bake a slice of part IDs (`StudDetail::Full`) in parallel across available CPU cores.
     pub fn bake_parts_parallel(&self, part_ids: &[String]) -> BakeStats {
+        self.bake_parts_lod_parallel(part_ids, &[StudDetail::Full])
+    }
+
+    /// Bake all `(part_id, detail)` combinations in parallel across available CPU cores.
+    pub fn bake_parts_lod_parallel(&self, part_ids: &[String], details: &[StudDetail]) -> BakeStats {
         let start = Instant::now();
-        if part_ids.is_empty() {
+        if part_ids.is_empty() || details.is_empty() {
             return BakeStats {
                 elapsed: start.elapsed(),
                 ..BakeStats::default()
             };
         }
 
+        let work: Vec<(String, StudDetail)> = part_ids
+            .iter()
+            .flat_map(|id| details.iter().map(move |&detail| (normalise_key(id), detail)))
+            .collect();
+
         let threads = std::thread::available_parallelism()
             .map(std::num::NonZeroUsize::get)
             .unwrap_or(1)
-            .min(part_ids.len());
+            .min(work.len());
 
-        let chunk_size = part_ids.len().div_ceil(threads);
+        let chunk_size = work.len().div_ceil(threads);
         let totals = Mutex::new((0usize, 0usize, 0usize));
 
         std::thread::scope(|scope| {
-            for chunk in part_ids.chunks(chunk_size) {
+            for chunk in work.chunks(chunk_size) {
                 let totals_ref = &totals;
                 scope.spawn(move || {
                     let mut baked = 0usize;
                     let mut hits = 0usize;
                     let mut failed = 0usize;
-                    for id in chunk {
-                        let key = normalise_key(id);
-                        let path = self.part_cache_path(&key);
+                    for (key, detail) in chunk {
+                        let path = self.part_cache_path_lod(key, *detail);
                         let was_on_disk = path.exists();
-                        match self.get_or_bake(&key) {
+                        match self.get_or_bake_lod(key, *detail) {
                             Ok(_) => {
                                 if was_on_disk {
                                     hits += 1;
@@ -191,7 +207,7 @@ impl BakedMeshCache {
         }
     }
 
-    fn part_cache_path(&self, norm_key: &str) -> PathBuf {
+    fn part_cache_path_lod(&self, norm_key: &str, detail: StudDetail) -> PathBuf {
         let safe: String = norm_key
             .chars()
             .map(|c| match c {
@@ -199,7 +215,12 @@ impl BakedMeshCache {
                 _ => '_',
             })
             .collect();
-        self.release_dir.join(format!("{safe}.qbm"))
+        let suffix = match detail {
+            StudDetail::Full => "",
+            StudDetail::Simplified => "__simp",
+            StudDetail::Omitted => "__omit",
+        };
+        self.release_dir.join(format!("{safe}{suffix}.qbm"))
     }
 }
 
@@ -234,31 +255,61 @@ fn compute_library_fingerprint(index: &PartIndex) -> Result<u64, LibraryError> {
                 mix(&mut h, &dur.subsec_nanos().to_le_bytes());
             }
         }
-        LibrarySource::Folder(root) => {
+        LibrarySource::Folder(_) => {
             mix(&mut h, b"dir:");
-            // Mix sorted entry names, file sizes and mtimes so any file edit invalidates the
-            // cache, including an edit that keeps the size.
-            let mut items: Vec<(&str, u64, u64, u32)> = Vec::with_capacity(index.len());
-            for entry in index.entries() {
-                let (len, secs, nanos) = match fs::metadata(root.join(&entry.archive_path)) {
-                    Ok(m) => {
-                        let (secs, nanos) = m
-                            .modified()
-                            .ok()
-                            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                            .map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()));
-                        (m.len(), secs, nanos)
-                    }
-                    Err(_) => (0, 0, 0),
-                };
-                items.push((entry.id.as_str(), len, secs, nanos));
+            // Per-entry stats are mixed below, for the primary folder and folder overlays alike.
+        }
+    }
+
+    // Mix sorted entry names, file sizes and mtimes for every folder-backed entry, each stat'd
+    // against its own source root, so any file edit invalidates the cache, including an edit that
+    // keeps the size. Zip-backed entries are covered by the archive len/mtime.
+    let mut items: Vec<(&str, u64, u64, u32)> = Vec::with_capacity(index.len());
+    for (entry, source) in index.entries_with_sources() {
+        let LibrarySource::Folder(root) = source else {
+            continue;
+        };
+        let (len, secs, nanos) = match fs::metadata(root.join(&entry.archive_path)) {
+            Ok(m) => {
+                let (secs, nanos) = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()));
+                (m.len(), secs, nanos)
             }
-            items.sort_unstable_by_key(|(id, ..)| *id);
-            for (id, len, secs, nanos) in items {
-                mix(&mut h, id.as_bytes());
-                mix(&mut h, &len.to_le_bytes());
-                mix(&mut h, &secs.to_le_bytes());
-                mix(&mut h, &nanos.to_le_bytes());
+            Err(_) => (0, 0, 0),
+        };
+        items.push((entry.id.as_str(), len, secs, nanos));
+    }
+    items.sort_unstable_by_key(|(id, ..)| *id);
+    for (id, len, secs, nanos) in items {
+        mix(&mut h, id.as_bytes());
+        mix(&mut h, &len.to_le_bytes());
+        mix(&mut h, &secs.to_le_bytes());
+        mix(&mut h, &nanos.to_le_bytes());
+    }
+
+    // Mix any overlay libraries (unofficial parts, custom folders/ZIPs) into the fingerprint so
+    // adding or updating an overlay invalidates stale cache entries cleanly.
+    for extra in index.all_sources().skip(1) {
+        match extra {
+            LibrarySource::Zip(p) => {
+                mix(&mut h, b"ovz:");
+                mix(&mut h, p.to_string_lossy().as_bytes());
+                if let Ok(meta) = fs::metadata(p) {
+                    mix(&mut h, &meta.len().to_le_bytes());
+                    if let Ok(mtime) = meta.modified()
+                        && let Ok(dur) = mtime.duration_since(UNIX_EPOCH)
+                    {
+                        mix(&mut h, &dur.as_secs().to_le_bytes());
+                        mix(&mut h, &dur.subsec_nanos().to_le_bytes());
+                    }
+                }
+            }
+            LibrarySource::Folder(root) => {
+                mix(&mut h, b"ovd:");
+                mix(&mut h, root.to_string_lossy().as_bytes());
             }
         }
     }
@@ -583,5 +634,33 @@ mod tests {
         for len in 0..b.len() {
             assert!(decode_cached_mesh(&b[..len], 7).is_none());
         }
+    }
+
+    #[test]
+    fn folder_overlay_edits_change_the_fingerprint() {
+        let base = std::env::temp_dir().join(format!("qb-fp-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let lib = base.join("ldraw");
+        let custom = base.join("custom-parts");
+        fs::create_dir_all(lib.join("parts")).unwrap();
+        fs::create_dir_all(lib.join("p")).unwrap();
+        fs::create_dir_all(&custom).unwrap();
+        fs::write(lib.join("parts/3001.dat"), "0 Brick 2 x 4\n").unwrap();
+        let file = custom.join("custom1.dat");
+        fs::write(&file, "0 Custom one\n").unwrap();
+
+        let build = || {
+            let mut index = PartIndex::build(LibrarySource::Folder(lib.clone())).unwrap();
+            index.merge_overlay_path(&custom).unwrap();
+            assert!(index.get("custom1.dat").is_some());
+            compute_library_fingerprint(&index).unwrap()
+        };
+        let before = build();
+        assert_eq!(before, build(), "fingerprint must be stable when nothing changes");
+
+        fs::write(&file, "0 Custom one, fixed version\n").unwrap();
+        let after = build();
+        assert_ne!(before, after, "overlay edit with a different length must invalidate");
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -6,11 +6,15 @@ use quickbrick_connect::{
     CollisionWorld, ConnectorKind, DEFAULT_INWARD_TOLERANCE, Obb, body_bounds, resolve_connectivity,
 };
 use quickbrick_core::{Affine3A, ColorId, Model, PartId};
+#[cfg(test)]
+use quickbrick_ldraw::open_model_bytes;
 use quickbrick_ldraw::{
-    DownloadProgress, LibrarySource, PartIndex, default_mesh_cache_dir, download_ldraw_library,
-    download_shadow_library, flatten_part, locate_library, locate_shadow_library, open_model_bytes, parse_bytes,
-    save_model_mpd, use_existing_library, write_document,
+    CustomParts, DownloadProgress, LibrarySource, ModelFormat, OverlayResolver, PartIndex, collect_custom_parts,
+    default_mesh_cache_dir, download_ldraw_library, download_shadow_library, flatten_part, locate_library,
+    locate_shadow_library, normalise_part_key, open_any_model_bytes, open_any_model_with_custom_parts, parse_bytes,
+    save_model_mpd_with_custom_parts, use_existing_library, write_document,
 };
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -98,9 +102,13 @@ fn run_convert(args: &[String]) -> ExitCode {
     let input_name = input_path.file_name().and_then(|s| s.to_str());
     let output_name = output_path.file_name().and_then(|s| s.to_str()).unwrap_or("model.mpd");
 
-    let text = if flatten {
-        match open_model_bytes(&bytes, input_name) {
-            Ok(model) => save_model_mpd(&model, output_name),
+    let is_imported = ModelFormat::from_path(input_path).is_some_and(ModelFormat::is_imported_read_only);
+    let text = if flatten || is_imported {
+        // Keep custom-part geometry: embedded MPD part blocks, and `.io` geometry from
+        // `model2.ldr`. Convert has no library, so every placed `.io` part is a candidate; only
+        // those Studio stored a `model2.ldr` block for are extracted.
+        match open_any_model_with_custom_parts(&bytes, input_name, |_| false) {
+            Ok((model, _, custom_parts)) => save_model_mpd_with_custom_parts(&model, output_name, &custom_parts),
             Err(err) => {
                 eprintln!("quickbrick-cli convert: {err}");
                 return ExitCode::FAILURE;
@@ -178,7 +186,7 @@ fn run_validate(args: &[String]) -> ExitCode {
         }
     };
     let input_name = input_path.file_name().and_then(|s| s.to_str());
-    let model = match open_model_bytes(&bytes, input_name) {
+    let (model, format) = match open_any_model_bytes(&bytes, input_name) {
         Ok(m) => m,
         Err(err) => {
             eprintln!("INVALID {}: {err}", input_path.display());
@@ -197,13 +205,25 @@ fn run_validate(args: &[String]) -> ExitCode {
         None => locate_library(None),
     };
 
-    validate_with_library(&input_path, &model, lib_source)
+    let raw_bytes = matches!(format, ModelFormat::StudioIo | ModelFormat::Mpd | ModelFormat::Ldr)
+        .then_some((format, bytes.as_slice()));
+    validate_with_library_and_io(&input_path, &model, lib_source, raw_bytes)
+}
+
+#[cfg(test)]
+fn validate_with_library(input_path: &Path, model: &Model, lib_source: Option<LibrarySource>) -> ExitCode {
+    validate_with_library_and_io(input_path, model, lib_source, None)
 }
 
 /// Check `model` for missing parts, parts that fail to flatten, and collisions against
 /// `lib_source`. A missing library is an error: without one nothing can be checked, so the
 /// model must not be reported as valid.
-fn validate_with_library(input_path: &Path, model: &Model, lib_source: Option<LibrarySource>) -> ExitCode {
+fn validate_with_library_and_io(
+    input_path: &Path,
+    model: &Model,
+    lib_source: Option<LibrarySource>,
+    source_bytes: Option<(ModelFormat, &[u8])>,
+) -> ExitCode {
     let Some(source) = lib_source else {
         eprintln!(
             "quickbrick-cli validate: no LDraw library found; pass --library PATH, set LDRAWDIR, \
@@ -224,6 +244,15 @@ fn validate_with_library(input_path: &Path, model: &Model, lib_source: Option<Li
         }
     };
 
+    let custom_parts: CustomParts = match source_bytes {
+        Some((format, raw)) => collect_custom_parts(raw, format, model, |key| index.get(key).is_some()),
+        None => CustomParts::new(),
+    };
+    let part_resolver = OverlayResolver {
+        overlay: &custom_parts,
+        base: &index,
+    };
+
     // Shadow-first connectivity (D5) when the LDCad Shadow Library is installed; inference otherwise.
     let shadow = locate_shadow_library(None);
     let resolver = connectivity::LibrarySnapResolver {
@@ -235,35 +264,39 @@ fn validate_with_library(input_path: &Path, model: &Model, lib_source: Option<Li
     let mut flatten_errors = 0usize;
     let mut collisions = 0usize;
     let mut world = CollisionWorld::new();
+    let mut body_cache: HashMap<String, Result<Option<(quickbrick_core::Vec3, quickbrick_core::Vec3)>, String>> =
+        HashMap::new();
 
     for placement in model.placements() {
         let part = placement.part.as_str();
-        if index.get(part).is_none() {
+        let key = normalise_part_key(part);
+        if index.get(part).is_none() && !custom_parts.contains_key(&key) {
             eprintln!("missing part: {part}");
             missing_parts += 1;
             continue;
         }
-        let mesh = match flatten_part(part, ColorId::MAIN, &index) {
-            Ok(mesh) => mesh,
+        let cached = body_cache.entry(key).or_insert_with(|| {
+            let mesh = flatten_part(part, ColorId::MAIN, &part_resolver).map_err(|e| e.to_string())?;
+            let Some((min, max)) = mesh.bounds else {
+                return Ok(None);
+            };
+            let refs: Vec<(PartId, Affine3A)> = mesh
+                .subfile_refs
+                .iter()
+                .map(|s| (s.part.clone(), s.transform))
+                .collect();
+            let conn = resolve_connectivity(placement.part.clone(), Some(&resolver), &refs, Some((min, max)), None);
+            Ok(Some(body_bounds(min, max, &conn)))
+        });
+        let (min, max) = match cached {
+            Ok(Some(bounds)) => *bounds,
+            Ok(None) => continue,
             Err(err) => {
                 eprintln!("flatten error: {part}: {err}");
                 flatten_errors += 1;
                 continue;
             }
         };
-        // A part with no geometry has nothing to collide with.
-        let Some((min, max)) = mesh.bounds else {
-            continue;
-        };
-        // Collide on the body box (studs cut off, D5 connectivity), not the mesh bounds:
-        // studs sit inside the part above and must not count as overlap.
-        let refs: Vec<(PartId, Affine3A)> = mesh
-            .subfile_refs
-            .iter()
-            .map(|s| (s.part.clone(), s.transform))
-            .collect();
-        let conn = resolve_connectivity(placement.part.clone(), Some(&resolver), &refs, Some((min, max)), None);
-        let (min, max) = body_bounds(min, max, &conn);
         let obb = Obb::from_local_bounds(min, max, placement.transform, DEFAULT_INWARD_TOLERANCE);
         collisions += world.query_colliding(&obb, Some(placement.id)).len();
         world.insert(placement.id, obb);
@@ -701,6 +734,45 @@ mod tests {
             run(&["validate".into(), bad.to_string_lossy().into_owned()]),
             ExitCode::FAILURE
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn convert_flatten_keeps_embedded_custom_part_blocks() {
+        let dir = temp_dir("convert_custom");
+        let input = dir.join("custom.mpd");
+        let out = dir.join("out.mpd");
+        fs::write(
+            &input,
+            "0 FILE main.ldr\n\
+             1 4 0 0 0 1 0 0 0 1 0 0 0 1 bl_5850.dat\n\
+             0 FILE bl_5850.dat\n\
+             3 16 0 0 0 1 0 0 0 0 1\n\
+             1 16 0 0 0 1 0 0 0 1 0 0 0 1 s/bl_5850s01.dat\n\
+             0 FILE s/bl_5850s01.dat\n\
+             3 16 0 0 0 2 0 0 0 0 2\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            run(&[
+                "convert".into(),
+                input.to_string_lossy().into_owned(),
+                out.to_string_lossy().into_owned(),
+                "--flatten".into(),
+            ]),
+            ExitCode::SUCCESS
+        );
+        let text = fs::read_to_string(&out).unwrap();
+        assert!(text.contains("0 FILE bl_5850.dat"), "custom part block kept:\n{text}");
+        assert!(
+            text.contains("0 FILE s/bl_5850s01.dat"),
+            "nested custom sub-file kept:\n{text}"
+        );
+        let model = open_model_bytes(text.as_bytes(), Some("out.mpd")).unwrap();
+        assert_eq!(model.len(), 1);
+        assert_eq!(model.placements()[0].part.as_str(), "bl_5850.dat");
 
         let _ = fs::remove_dir_all(&dir);
     }

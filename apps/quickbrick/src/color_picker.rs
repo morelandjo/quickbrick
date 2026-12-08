@@ -151,9 +151,26 @@ impl ColorPickerState {
         let mut request_download = false;
         ui.heading("Colours");
 
-        if let Some(warning) = fixed_color_warning(catalog.fixed_count, catalog.context_count) {
-            ui.colored_label(egui::Color32::from_rgb(245, 190, 65), warning);
-        }
+        // Reserve a fixed single-line slot for the sticker notice so showing or hiding it never
+        // shifts the colour picker layout vertically or widens the panel.
+        let warning_height = ui.text_style_height(&egui::TextStyle::Small);
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), warning_height),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                if let Some(warning) = fixed_color_warning(catalog.fixed_count, catalog.context_count) {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&warning)
+                                .small()
+                                .color(egui::Color32::from_rgb(245, 190, 65)),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(&warning);
+                }
+            },
+        );
 
         // Active / initial colour preview + favourite star + truncated name (never widens panel).
         let active = self.active_color;

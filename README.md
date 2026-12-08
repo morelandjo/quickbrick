@@ -1,6 +1,6 @@
 # QuickBrick
 
-A fast, small, open-source LEGO-compatible brick designer written in Rust.
+A fast, small, open-source brick designer written in Rust.
 
 QuickBrick aims to match the design features of BrickLink Stud.io on Windows, macOS and Linux, on any GPU, and to let AI agents build models through MCP. It uses the LDraw parts library and is licensed MIT OR Apache-2.0.
 
@@ -21,6 +21,10 @@ Honestly, not much, and nothing user-facing:
 - Documentation: research notes, architecture, roadmap, contributor guide and a clean-room policy.
 
 `cargo run -p quickbrick` opens an empty placeholder window with a menu bar. It is not a designer.
+
+Model import exists in the library crate: LDraw `.ldr`/`.mpd`, Stud.io `.io` (read-only), and LDD
+`.lxf`/`.lxfml` (read-only and **experimental**: no per-part origin offsets, so some parts are
+misplaced or missing). See [docs/formats/](docs/formats/).
 
 ## Why QuickBrick
 

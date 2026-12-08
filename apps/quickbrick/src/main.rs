@@ -12,6 +12,7 @@ mod hud;
 mod library_setup;
 mod palette;
 mod placement;
+mod preferences;
 mod selection;
 mod thumbnails;
 mod updater;
@@ -31,14 +32,17 @@ use hud::{ViewAction, ViewportTool, show_tool_rail, show_view_bar};
 use library_setup::{LibrarySetup, LoadedLibrary};
 use palette::PaletteState;
 use placement::{GhostPlacement, PlacementCommitError};
+use preferences::UserPreferences;
 use quickbrick_connect::{
     CollisionWorld, DEFAULT_INWARD_TOLERANCE, GridMode, Obb, PartConnectivity, PickHit, PickTarget, Ray,
     WorldConnector, body_bounds, infer_connectivity, pick_ray, world_connectors,
 };
 use quickbrick_core::{Affine3A, ColorId, ColorTable, CommandStack, Model, PartId, Vec3};
 use quickbrick_ldraw::{
-    FlattenedMesh, PartColorCatalog, PartIndex, PartResolver, StudDetail, download_rebrickable_catalog,
-    flatten_part_with_lod, line_color_for_placement, locate_library, open_model_bytes, save_model_mpd,
+    BakedMeshCache, Document, FlattenedMesh, ImportOptions, LddColorMap, MemoryResolver, ModelFormat, OverlayResolver,
+    PartColorCatalog, PartIndex, PartResolver, StudDetail, collect_custom_parts_with_report, default_mesh_cache_dir,
+    detect_model_format, download_rebrickable_catalog, flatten_part_with_lod, line_color_for_placement, locate_library,
+    open_any_model_bytes_with, save_model_mpd_with_custom_parts,
 };
 use quickbrick_render::{
     Camera, CameraPreset, ConditionalLineVertex, EdgeVertex, GroundConfig, GroundMode, MeshVertex, RenderInstance,
@@ -117,8 +121,44 @@ struct PartMeshCache {
 
 impl PartMeshCache {
     /// The full-detail flattened mesh for `key`, flattening it through `resolver` on first use.
+    #[cfg(test)]
     fn get<R: PartResolver>(&mut self, key: &str, resolver: Option<&R>) -> Option<Arc<FlattenedMesh>> {
         self.get_lod(key, StudDetail::Full, resolver)
+    }
+
+    /// The full-detail flattened mesh for `key`, checking `custom_parts` before `library`.
+    fn get_with_custom(
+        &mut self,
+        key: &str,
+        library: Option<&PartIndex>,
+        custom_parts: &HashMap<String, Document>,
+    ) -> Option<Arc<FlattenedMesh>> {
+        self.get_lod_with_custom(key, StudDetail::Full, library, custom_parts)
+    }
+
+    /// The flattened mesh for `key` at `detail`, checking `custom_parts` before `library`.
+    fn get_lod_with_custom(
+        &mut self,
+        key: &str,
+        detail: StudDetail,
+        library: Option<&PartIndex>,
+        custom_parts: &HashMap<String, Document>,
+    ) -> Option<Arc<FlattenedMesh>> {
+        if custom_parts.contains_key(key) {
+            if let Some(lib) = library {
+                let overlay = OverlayResolver {
+                    overlay: custom_parts,
+                    base: lib,
+                };
+                return self.get_lod(key, detail, Some(&overlay));
+            }
+            let mut mem = MemoryResolver::default();
+            for (k, doc) in custom_parts {
+                mem.insert(k, doc.clone());
+            }
+            return self.get_lod(key, detail, Some(&mem));
+        }
+        self.get_lod(key, detail, library)
     }
 
     /// The flattened mesh for `key` at `detail`, flattening it through `resolver` on first use.
@@ -166,12 +206,18 @@ struct QuickBrickApp {
     ghost: Option<GhostPlacement>,
     grid_mode: GridMode,
     color_picker: ColorPickerState,
+    preferences_path: Option<PathBuf>,
+    extra_libraries: Vec<PathBuf>,
     color_catalog: Option<PartColorCatalog>,
     color_catalog_rx: Option<mpsc::Receiver<Result<PartColorCatalog, String>>>,
     color_catalog_error: Option<String>,
     palette: PaletteState,
     thumbnails: ThumbnailManager,
     library: Option<PartIndex>,
+    /// Release-keyed binary `.qbm` disk cache + multi-core parallel flattener (`None` in tests).
+    baked_cache: Option<Arc<BakedMeshCache>>,
+    /// Embedded custom part geometry extracted from an imported `.io` archive's `model2.ldr`.
+    custom_parts: HashMap<String, Document>,
     library_setup: LibrarySetup,
     updater: UpdaterState,
     part_meshes: PartMeshCache,
@@ -198,6 +244,9 @@ struct QuickBrickApp {
     watcher: Option<FileWatcher>,
     /// File the current model was loaded from or last saved to; `None` for an untitled document.
     loaded_path: Option<PathBuf>,
+    /// Original path of a read-only imported file (`.io`, `.lxf`, `.lxfml`) so Save As defaults
+    /// to `<stem>.mpd` in the same folder without overwriting the source archive.
+    imported_source: Option<PathBuf>,
     /// `true` when the model has unsaved edits since the last Save / Open / New.
     dirty: bool,
     /// This session's own autosave slot in the OS user data directory (`None` in unit tests).
@@ -249,7 +298,7 @@ impl Drop for QuickBrickApp {
         if self.dirty && !self.model.is_empty() {
             // Unsaved work the user did not discard: keep it in this session's slot (released by
             // the lock drop, so the next start offers it).
-            let _ = store.write(&self.model, self.loaded_path.as_deref());
+            let _ = store.write(&self.model, &self.custom_parts, self.loaded_path.as_deref());
         } else {
             store.close_clean();
         }
@@ -276,8 +325,17 @@ impl QuickBrickApp {
                     .and_then(|path| locate_library(Some(&path)))
             })
             .or_else(|| locate_library(None));
+        let preferences_path = preferences::default_preferences_path();
+        let prefs = preferences_path
+            .as_deref()
+            .map(preferences::load_preferences)
+            .unwrap_or_default();
+
         let source_path = source.as_ref().map(|src| src.path().to_path_buf());
-        let library = source.and_then(|src| PartIndex::build(src).ok());
+        let mut library = source.and_then(|src| PartIndex::build(src).ok());
+        if let Some(lib) = library.as_mut() {
+            library_setup::merge_all_overlays(lib, &prefs.extra_libraries);
+        }
         let (colors, color_warning) = match library.as_ref().map(PartIndex::load_color_table) {
             Some(Ok(colors)) => (colors, None),
             Some(Err(err)) => (
@@ -290,7 +348,16 @@ impl QuickBrickApp {
         };
 
         let library_loaded = library.is_some();
+        let baked_cache = library
+            .clone()
+            .and_then(|idx| BakedMeshCache::new(idx, default_mesh_cache_dir()).ok())
+            .map(Arc::new);
         let mut app = Self::with_library(library, colors, cc.egui_ctx.clone());
+        app.baked_cache = baked_cache;
+        app.preferences_path = preferences_path;
+        app.color_picker.official_only = prefs.official_colors_only;
+        app.extra_libraries = prefs.extra_libraries.clone();
+        app.library_setup.set_extra_libraries(prefs.extra_libraries);
         app.autosave = AutosaveStore::default_user();
         app.color_catalog = color_catalog_cache_path().and_then(|p| PartColorCatalog::load_tsv(&p).ok());
         app.updater.startup_check(cc.egui_ctx.clone());
@@ -328,6 +395,8 @@ impl QuickBrickApp {
             ghost: None,
             grid_mode: GridMode::MediumPlate,
             color_picker: ColorPickerState::default(),
+            preferences_path: None,
+            extra_libraries: Vec::new(),
             color_catalog: None,
             color_catalog_rx: None,
             color_catalog_error: None,
@@ -335,6 +404,8 @@ impl QuickBrickApp {
             palette,
             thumbnails,
             library,
+            baked_cache: None,
+            custom_parts: HashMap::new(),
             library_setup: LibrarySetup::default(),
             updater: UpdaterState::default(),
             part_meshes: PartMeshCache::default(),
@@ -352,6 +423,7 @@ impl QuickBrickApp {
             placement_world: None,
             watcher: None,
             loaded_path: None,
+            imported_source: None,
             dirty: false,
             autosave: None,
             last_autosave: Instant::now(),
@@ -438,6 +510,7 @@ impl QuickBrickApp {
                     self.color_catalog = Some(cat);
                     self.color_catalog_error = None;
                     self.color_picker.official_only = true;
+                    self.save_preferences();
                     self.status_message = format!("Loaded Rebrickable colour catalog ({n} parts)");
                 }
                 Err(err) => {
@@ -445,6 +518,17 @@ impl QuickBrickApp {
                 }
             }
         }
+    }
+
+    fn save_preferences(&self) {
+        let Some(path) = self.preferences_path.as_deref() else {
+            return;
+        };
+        let prefs = UserPreferences {
+            official_colors_only: self.color_picker.official_only,
+            extra_libraries: self.extra_libraries.clone(),
+        };
+        let _ = preferences::save_preferences(path, &prefs);
     }
 
     /// Run `action`, first asking "Save changes?" if the model has unsaved edits. Ignored while
@@ -628,6 +712,8 @@ impl QuickBrickApp {
         self.gizmo.hovered_axis = None;
         self.ghost = None;
         self.loaded_path = None;
+        self.imported_source = None;
+        self.clear_custom_parts();
         self.recovered_from = None;
         self.watcher = None;
         self.dirty = false;
@@ -646,9 +732,20 @@ impl QuickBrickApp {
     /// Open a model using the native OS file picker (File -> Open / Ctrl+O).
     fn action_open_dialog(&mut self) {
         let mut dialog = rfd::FileDialog::new()
-            .set_title("Open LDraw Model")
-            .add_filter("LDraw Model (*.mpd, *.ldr)", &["mpd", "ldr"]);
-        if let Some(parent) = self.loaded_path.as_deref().and_then(Path::parent) {
+            .set_title("Open Model")
+            .add_filter(
+                "All Brick Models (*.mpd, *.ldr, *.io, *.lxf, *.lxfml)",
+                &["mpd", "ldr", "io", "lxf", "lxfml"],
+            )
+            .add_filter("LDraw Model (*.mpd, *.ldr)", &["mpd", "ldr"])
+            .add_filter("Stud.io Model (*.io)", &["io"])
+            .add_filter("LDD Model (*.lxf, *.lxfml)", &["lxf", "lxfml"]);
+        if let Some(parent) = self
+            .loaded_path
+            .as_deref()
+            .or(self.imported_source.as_deref())
+            .and_then(Path::parent)
+        {
             dialog = dialog.set_directory(parent);
         }
         if let Some(path) = dialog.pick_file() {
@@ -685,7 +782,9 @@ impl QuickBrickApp {
         // Move the work into this session's own slot before deleting the orphan, so a crash in
         // between never loses it.
         let moved = match &self.autosave {
-            Some(store) => store.write(&self.model, self.loaded_path.as_deref()).is_ok(),
+            Some(store) => store
+                .write(&self.model, &self.custom_parts, self.loaded_path.as_deref())
+                .is_ok(),
             None => true,
         };
         if moved {
@@ -713,7 +812,10 @@ impl QuickBrickApp {
                 self.load_model_bytes(&bytes, path, CameraFit::FitToModel);
                 self.dirty = false;
                 self.recovered_from = None;
-                self.watcher = Some(FileWatcher::new(path.to_path_buf(), Duration::from_millis(200)));
+                self.watcher = self
+                    .loaded_path
+                    .as_ref()
+                    .map(|p| FileWatcher::new(p.clone(), Duration::from_millis(200)));
             }
             Err(err) => {
                 self.status_message = format!("Failed to read {}: {err}", path.display());
@@ -721,10 +823,41 @@ impl QuickBrickApp {
         }
     }
 
+    fn clear_custom_parts(&mut self) {
+        if self.custom_parts.is_empty() {
+            return;
+        }
+        for key in self.custom_parts.keys() {
+            for detail in [StudDetail::Full, StudDetail::Simplified, StudDetail::Omitted] {
+                self.part_meshes.meshes.remove(&(key.clone(), detail));
+            }
+            self.part_geometry.remove(key);
+        }
+        self.custom_parts.clear();
+        self.scene_mesh_keys.clear();
+    }
+
     fn load_model_bytes(&mut self, bytes: &[u8], path: &Path, fit: CameraFit) {
         let name = path.file_name().and_then(|s| s.to_str());
-        match open_model_bytes(bytes, name) {
-            Ok(model) => {
+        let ldd_colors = if matches!(detect_model_format(bytes, name), ModelFormat::Lxf | ModelFormat::Lxfml) {
+            self.library
+                .as_ref()
+                .and_then(|lib| lib.read_ldconfig_bytes().ok())
+                .map(|ldconfig| LddColorMap::from_ldconfig_bytes(&ldconfig))
+        } else {
+            None
+        };
+        let part_exists = |id: &str| {
+            self.library
+                .as_ref()
+                .is_some_and(|lib| lib.get(&id.to_ascii_lowercase()).is_some())
+        };
+        let options = ImportOptions {
+            ldd_colors: ldd_colors.as_ref(),
+            part_exists: self.library.is_some().then_some(&part_exists as &dyn Fn(&str) -> bool),
+        };
+        match open_any_model_bytes_with(bytes, name, &options) {
+            Ok((model, format, mut report)) => {
                 self.model = model;
                 // Placement IDs restart at 1 in a loaded model, so old undo entries, the
                 // selection, any in-progress ghost and any gizmo drag (whose start transforms
@@ -734,7 +867,30 @@ impl QuickBrickApp {
                 self.ghost = None;
                 self.gizmo.drag = None;
                 self.gizmo.hovered_axis = None;
-                self.loaded_path = Some(path.to_path_buf());
+                self.clear_custom_parts();
+                let library = self.library.as_ref();
+                let (custom_parts, custom_warnings) =
+                    collect_custom_parts_with_report(bytes, format, &self.model, |key| {
+                        library.is_some_and(|lib| lib.get(key).is_some())
+                    });
+                self.custom_parts = custom_parts;
+                report.warnings.extend(custom_warnings);
+                if !self.custom_parts.is_empty() {
+                    for key in self.custom_parts.keys() {
+                        for detail in [StudDetail::Full, StudDetail::Simplified, StudDetail::Omitted] {
+                            self.part_meshes.meshes.remove(&(key.clone(), detail));
+                        }
+                        self.part_geometry.remove(key);
+                    }
+                    self.scene_mesh_keys.clear();
+                }
+                if format.is_imported_read_only() {
+                    self.loaded_path = None;
+                    self.imported_source = Some(path.to_path_buf());
+                } else {
+                    self.loaded_path = Some(path.to_path_buf());
+                    self.imported_source = None;
+                }
                 self.mark_model_changed();
                 let bounds = self.rebuild_scene();
                 self.ground.follow_model_bounds(bounds);
@@ -743,7 +899,25 @@ impl QuickBrickApp {
                 {
                     self.camera.fit_to_bounds(min, max, 16.0 / 10.0);
                 }
-                self.status_message = format!("Loaded {} ({} placement(s))", path.display(), self.model.len());
+                let custom_note = if self.custom_parts.is_empty() {
+                    String::new()
+                } else {
+                    format!(", {} custom part(s)", self.custom_parts.len())
+                };
+                let report_note = if report.warnings.is_empty() {
+                    String::new()
+                } else {
+                    format!(" — {}", report.summary())
+                };
+                self.status_message = if format.is_imported_read_only() {
+                    format!(
+                        "Imported {} ({} placement(s){custom_note}) — Save will write a new .mpd file{report_note}",
+                        path.display(),
+                        self.model.len()
+                    )
+                } else {
+                    format!("Loaded {} ({} placement(s))", path.display(), self.model.len())
+                };
             }
             Err(err) => {
                 self.status_message = format!("Parse error in {}: {err}", path.display());
@@ -781,15 +955,53 @@ impl QuickBrickApp {
             (Arc::clone(&self.scene.mesh_vertices), self.scene_part_to_mesh.clone())
         } else {
             self.mesh_version = self.mesh_version.wrapping_add(1);
+            // Warm any uncached library parts in parallel across CPU cores using the binary
+            // on-disk `.qbm` cache before assembling GPU vertex buffers.
+            if let Some(cache) = self.baked_cache.as_ref().map(Arc::clone) {
+                let details = [StudDetail::Full, StudDetail::Simplified, StudDetail::Omitted];
+                let to_warm: Vec<String> = mesh_keys
+                    .iter()
+                    .filter(|k| !self.custom_parts.contains_key(k.as_str()))
+                    .filter(|k| {
+                        details
+                            .iter()
+                            .any(|&d| !self.part_meshes.meshes.contains_key(&((*k).clone(), d)))
+                    })
+                    .cloned()
+                    .collect();
+                if !to_warm.is_empty() {
+                    cache.bake_parts_lod_parallel(&to_warm, &details);
+                    for key in &to_warm {
+                        for &detail in &details {
+                            let mesh = cache.get_or_bake_lod(key, detail).ok();
+                            self.part_meshes.meshes.insert((key.clone(), detail), mesh);
+                        }
+                    }
+                }
+            }
+
             let mut verts: Vec<Vec<MeshVertex>> = Vec::with_capacity(mesh_keys.len() * STUD_LOD_TIERS);
             let mut map: HashMap<String, Vec<(ColorId, usize)>> = HashMap::with_capacity(mesh_keys.len());
             for key in &mesh_keys {
                 let lod_meshes = [
-                    self.part_meshes.get_lod(key, StudDetail::Full, self.library.as_ref()),
-                    self.part_meshes
-                        .get_lod(key, StudDetail::Simplified, self.library.as_ref()),
-                    self.part_meshes
-                        .get_lod(key, StudDetail::Omitted, self.library.as_ref()),
+                    self.part_meshes.get_lod_with_custom(
+                        key,
+                        StudDetail::Full,
+                        self.library.as_ref(),
+                        &self.custom_parts,
+                    ),
+                    self.part_meshes.get_lod_with_custom(
+                        key,
+                        StudDetail::Simplified,
+                        self.library.as_ref(),
+                        &self.custom_parts,
+                    ),
+                    self.part_meshes.get_lod_with_custom(
+                        key,
+                        StudDetail::Omitted,
+                        self.library.as_ref(),
+                        &self.custom_parts,
+                    ),
                 ];
                 let mut sub_colors: Vec<ColorId> = Vec::new();
                 if let Some(full) = &lod_meshes[0] {
@@ -844,7 +1056,9 @@ impl QuickBrickApp {
 
         for placement in self.model.placements() {
             let key = placement.part.as_str().to_ascii_lowercase();
-            let flattened = self.part_meshes.get(&key, self.library.as_ref());
+            let flattened = self
+                .part_meshes
+                .get_with_custom(&key, self.library.as_ref(), &self.custom_parts);
             // Lines without male-stud outlines, drawn when the instance's stud LOD tier is not
             // `Full` (shared by `Simplified` and `Omitted`; see `PartLines`).
             let reduced = self
@@ -920,7 +1134,9 @@ impl QuickBrickApp {
                 continue;
             }
             let key = placement.part.as_str().to_ascii_lowercase();
-            let mesh = self.part_meshes.get(&key, self.library.as_ref());
+            let mesh = self
+                .part_meshes
+                .get_with_custom(&key, self.library.as_ref(), &self.custom_parts);
             let (bmin, bmax) = mesh
                 .as_ref()
                 .and_then(|m| m.bounds)
@@ -1006,7 +1222,9 @@ impl QuickBrickApp {
             return false;
         }
         let key = part_id.to_ascii_lowercase();
-        if let Some(mesh) = self.part_meshes.get(&key, self.library.as_ref())
+        if let Some(mesh) = self
+            .part_meshes
+            .get_with_custom(&key, self.library.as_ref(), &self.custom_parts)
             && !mesh.triangles.is_empty()
             && !mesh.triangles.iter().any(|t| t.color == ColorId::MAIN)
         {
@@ -1025,7 +1243,9 @@ impl QuickBrickApp {
             return;
         };
         let recolourable = self.is_part_recolourable(&ghost.part_id);
-        let flattened = self.part_meshes.get(&key, self.library.as_ref());
+        let flattened = self
+            .part_meshes
+            .get_with_custom(&key, self.library.as_ref(), &self.custom_parts);
 
         for (sub_color, mesh_id) in groups {
             let effective_color = if sub_color == ColorId::MAIN {
@@ -1112,7 +1332,10 @@ impl QuickBrickApp {
     }
 
     fn infer_part_geometry(&mut self, key: &str) -> PartGeometry {
-        if let Some(mesh) = self.part_meshes.get(key, self.library.as_ref()) {
+        if let Some(mesh) = self
+            .part_meshes
+            .get_with_custom(key, self.library.as_ref(), &self.custom_parts)
+        {
             let refs: Vec<(PartId, Affine3A)> = mesh
                 .subfile_refs
                 .iter()
@@ -1173,7 +1396,9 @@ impl QuickBrickApp {
 
         for placement in self.model.placements() {
             let key = placement.part.as_str().to_ascii_lowercase();
-            let mesh = self.part_meshes.get(&key, self.library.as_ref());
+            let mesh = self
+                .part_meshes
+                .get_with_custom(&key, self.library.as_ref(), &self.custom_parts);
             let (bmin, bmax) = mesh
                 .as_ref()
                 .and_then(|m| m.bounds)
@@ -1312,7 +1537,10 @@ impl QuickBrickApp {
     fn apply_loaded_library(&mut self, loaded: LoadedLibrary, egui_ctx: &egui::Context) {
         let count = loaded.index.len();
         let was_dirty = self.dirty;
-        self.library = Some(loaded.index);
+        self.library = Some(loaded.index.clone());
+        self.baked_cache = BakedMeshCache::new(loaded.index, default_mesh_cache_dir())
+            .ok()
+            .map(Arc::new);
         self.colors = loaded.colors;
         self.palette = PaletteState::new(self.library.as_ref());
         self.thumbnails = ThumbnailManager::new(self.library.clone(), egui_ctx.clone());
@@ -1347,18 +1575,32 @@ impl QuickBrickApp {
 
     /// Prompt for a destination path via the native OS Save dialog and write the model there.
     fn action_save_as(&mut self) {
-        let default_name = self
-            .loaded_path
+        let default_name: String = if let Some(path) = self.loaded_path.as_deref() {
+            path.file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("untitled.mpd")
+                .to_owned()
+        } else if let Some(stem) = self
+            .imported_source
             .as_deref()
-            .and_then(Path::file_name)
+            .and_then(Path::file_stem)
             .and_then(|s| s.to_str())
-            .unwrap_or("untitled.mpd");
+        {
+            format!("{stem}.mpd")
+        } else {
+            "untitled.mpd".to_owned()
+        };
         let mut dialog = rfd::FileDialog::new()
             .set_title("Save LDraw Model")
-            .set_file_name(default_name)
+            .set_file_name(&default_name)
             .add_filter("LDraw MPD (*.mpd)", &["mpd"])
             .add_filter("LDraw LDR (*.ldr)", &["ldr"]);
-        if let Some(parent) = self.loaded_path.as_deref().and_then(Path::parent) {
+        if let Some(parent) = self
+            .loaded_path
+            .as_deref()
+            .or(self.imported_source.as_deref())
+            .and_then(Path::parent)
+        {
             dialog = dialog.set_directory(parent);
         }
         if let Some(mut path) = dialog.save_file() {
@@ -1412,10 +1654,11 @@ impl QuickBrickApp {
     /// Write the model to `path`, update `loaded_path` + watcher, and clear the dirty/autosave state.
     fn save_to_path(&mut self, path: &Path) {
         let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("model.mpd");
-        let text = save_model_mpd(&self.model, name);
+        let text = save_model_mpd_with_custom_parts(&self.model, name, &self.custom_parts);
         match fs::write(path, &text) {
             Ok(()) => {
                 self.loaded_path = Some(path.to_path_buf());
+                self.imported_source = None;
                 self.recovered_from = None;
                 self.dirty = false;
                 // Only this session's own slot; pending recoveries of other sessions stay offered.
@@ -1461,7 +1704,10 @@ impl QuickBrickApp {
             AutosaveDecision::WriteNow => {
                 // On failure, retry after a full interval rather than every frame.
                 self.last_autosave = Instant::now();
-                if store.write(&self.model, self.loaded_path.as_deref()).is_ok() {
+                if store
+                    .write(&self.model, &self.custom_parts, self.loaded_path.as_deref())
+                    .is_ok()
+                {
                     self.autosaved_generation = Some(self.edit_generation);
                     None
                 } else {
@@ -1731,12 +1977,23 @@ impl eframe::App for QuickBrickApp {
                     }
                 });
                 ui.separator();
-                let doc_name = self
+                let doc_name = if let Some(name) = self
                     .loaded_path
                     .as_deref()
                     .and_then(Path::file_name)
                     .and_then(|s| s.to_str())
-                    .unwrap_or("Untitled");
+                {
+                    name.to_owned()
+                } else if let Some(name) = self
+                    .imported_source
+                    .as_deref()
+                    .and_then(Path::file_name)
+                    .and_then(|s| s.to_str())
+                {
+                    format!("{name} (imported)")
+                } else {
+                    "Untitled".to_owned()
+                };
                 let dirty_mark = if self.dirty { "*" } else { "" };
                 ui.strong(format!("{doc_name}{dirty_mark}"));
                 ui.separator();
@@ -1802,6 +2059,7 @@ impl eframe::App for QuickBrickApp {
             .max_size(320.0)
             .show(ui, |ui| {
                 let prev_picker_tool = self.color_picker.tool;
+                let prev_official_only = self.color_picker.official_only;
                 // Parts in the current context: the ghost, else the selection in model order.
                 let context_parts: Vec<String> = if let Some(g) = self.ghost.as_ref() {
                     vec![g.part_id.clone()]
@@ -1896,6 +2154,9 @@ impl eframe::App for QuickBrickApp {
                             allowed_colors: allowed_colors.as_deref(),
                         };
                         let want_catalog_download = self.color_picker.ui(ui, &self.colors, &catalog_ui);
+                        if self.color_picker.official_only != prev_official_only {
+                            self.save_preferences();
+                        }
                         if want_catalog_download {
                             self.start_color_catalog_download(ui.ctx().clone());
                         }
@@ -2346,6 +2607,10 @@ impl eframe::App for QuickBrickApp {
         // Floating dialogs drawn after the viewport HUD so they always sit in front of the
         // Tool rail and View bar.
         self.library_setup.ui_window(ui.ctx());
+        if let Some(extras) = self.library_setup.take_extra_libraries_changed() {
+            self.extra_libraries = extras;
+            self.save_preferences();
+        }
         self.updater.ui_windows(ui.ctx());
         self.ui_path_prompt(ui.ctx());
         self.show_prompt(ui.ctx());
@@ -2715,7 +2980,9 @@ mod tests {
             let mut model = Model::new();
             model.insert(PartId::new("3001.dat"), ColorId(4), Affine3A::IDENTITY);
             model.insert(PartId::new("3001.dat"), ColorId(4), Affine3A::IDENTITY);
-            crashed.write(&model, Some(&original)).unwrap();
+            crashed
+                .write(&model, &quickbrick_ldraw::CustomParts::new(), Some(&original))
+                .unwrap();
         }
         let orphan_slot = autosave::slot_paths(&dir.join("autosave"), "crashed").mpd;
 
