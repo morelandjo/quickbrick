@@ -399,6 +399,15 @@ impl PartIndex {
         &self.entries
     }
 
+    /// All indexed entries, each paired with the source (primary library or overlay) it was
+    /// indexed from, so callers can resolve the entry's file against its own root.
+    pub fn entries_with_sources(&self) -> impl Iterator<Item = (&PartEntry, &LibrarySource)> {
+        self.entries
+            .iter()
+            .zip(&self.entry_source)
+            .map(|(entry, &src_idx)| (entry, &self.sources[src_idx].source))
+    }
+
     /// Iterate only over top-level user-placeable parts (`PartKind::Part`).
     pub fn parts(&self) -> impl Iterator<Item = &PartEntry> {
         self.entries.iter().filter(|e| e.kind == PartKind::Part)

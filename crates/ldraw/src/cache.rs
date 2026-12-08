@@ -255,33 +255,39 @@ fn compute_library_fingerprint(index: &PartIndex) -> Result<u64, LibraryError> {
                 mix(&mut h, &dur.subsec_nanos().to_le_bytes());
             }
         }
-        LibrarySource::Folder(root) => {
+        LibrarySource::Folder(_) => {
             mix(&mut h, b"dir:");
-            // Mix sorted entry names, file sizes and mtimes so any file edit invalidates the
-            // cache, including an edit that keeps the size.
-            let mut items: Vec<(&str, u64, u64, u32)> = Vec::with_capacity(index.len());
-            for entry in index.entries() {
-                let (len, secs, nanos) = match fs::metadata(root.join(&entry.archive_path)) {
-                    Ok(m) => {
-                        let (secs, nanos) = m
-                            .modified()
-                            .ok()
-                            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                            .map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()));
-                        (m.len(), secs, nanos)
-                    }
-                    Err(_) => (0, 0, 0),
-                };
-                items.push((entry.id.as_str(), len, secs, nanos));
-            }
-            items.sort_unstable_by_key(|(id, ..)| *id);
-            for (id, len, secs, nanos) in items {
-                mix(&mut h, id.as_bytes());
-                mix(&mut h, &len.to_le_bytes());
-                mix(&mut h, &secs.to_le_bytes());
-                mix(&mut h, &nanos.to_le_bytes());
-            }
+            // Per-entry stats are mixed below, for the primary folder and folder overlays alike.
         }
+    }
+
+    // Mix sorted entry names, file sizes and mtimes for every folder-backed entry, each stat'd
+    // against its own source root, so any file edit invalidates the cache, including an edit that
+    // keeps the size. Zip-backed entries are covered by the archive len/mtime.
+    let mut items: Vec<(&str, u64, u64, u32)> = Vec::with_capacity(index.len());
+    for (entry, source) in index.entries_with_sources() {
+        let LibrarySource::Folder(root) = source else {
+            continue;
+        };
+        let (len, secs, nanos) = match fs::metadata(root.join(&entry.archive_path)) {
+            Ok(m) => {
+                let (secs, nanos) = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()));
+                (m.len(), secs, nanos)
+            }
+            Err(_) => (0, 0, 0),
+        };
+        items.push((entry.id.as_str(), len, secs, nanos));
+    }
+    items.sort_unstable_by_key(|(id, ..)| *id);
+    for (id, len, secs, nanos) in items {
+        mix(&mut h, id.as_bytes());
+        mix(&mut h, &len.to_le_bytes());
+        mix(&mut h, &secs.to_le_bytes());
+        mix(&mut h, &nanos.to_le_bytes());
     }
 
     // Mix any overlay libraries (unofficial parts, custom folders/ZIPs) into the fingerprint so
@@ -628,5 +634,33 @@ mod tests {
         for len in 0..b.len() {
             assert!(decode_cached_mesh(&b[..len], 7).is_none());
         }
+    }
+
+    #[test]
+    fn folder_overlay_edits_change_the_fingerprint() {
+        let base = std::env::temp_dir().join(format!("qb-fp-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let lib = base.join("ldraw");
+        let custom = base.join("custom-parts");
+        fs::create_dir_all(lib.join("parts")).unwrap();
+        fs::create_dir_all(lib.join("p")).unwrap();
+        fs::create_dir_all(&custom).unwrap();
+        fs::write(lib.join("parts/3001.dat"), "0 Brick 2 x 4\n").unwrap();
+        let file = custom.join("custom1.dat");
+        fs::write(&file, "0 Custom one\n").unwrap();
+
+        let build = || {
+            let mut index = PartIndex::build(LibrarySource::Folder(lib.clone())).unwrap();
+            index.merge_overlay_path(&custom).unwrap();
+            assert!(index.get("custom1.dat").is_some());
+            compute_library_fingerprint(&index).unwrap()
+        };
+        let before = build();
+        assert_eq!(before, build(), "fingerprint must be stable when nothing changes");
+
+        fs::write(&file, "0 Custom one, fixed version\n").unwrap();
+        let after = build();
+        assert_ne!(before, after, "overlay edit with a different length must invalidate");
+        let _ = fs::remove_dir_all(&base);
     }
 }
