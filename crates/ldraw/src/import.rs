@@ -2,7 +2,7 @@
 //!
 //! Specifications: `docs/formats/studio-io.md` and `docs/formats/lxf.md`.
 
-use crate::ast::Document;
+use crate::ast::{Document, Line, normalise_part_key};
 use crate::error::{ParseError, ParseErrorKind};
 use crate::model_io::{open_model_bytes, validate_placement_transform};
 use crate::parser::parse_str;
@@ -109,26 +109,14 @@ pub fn open_studio_io_bytes(bytes: &[u8], file: Option<&str>) -> Result<Model, I
 /// BrickLink-only part references with `bl_` in `model.ldr` while storing their geometry under the
 /// bare `<id>.dat` name in `model2.ldr`). Normalises Studio's `-1` inherited colour code to LDraw
 /// colour `16` (or `24` for edge/conditional lines).
+///
+/// Type-1 references inside an extracted block that name another `model2.ldr` block (nested
+/// custom sub-files such as `s/<id>s01.dat`) are extracted too, transitively, under the name the
+/// reference uses. All keys are [`normalise_part_key`] forms.
 #[must_use]
 pub fn extract_studio_io_custom_parts(bytes: &[u8], wanted_part_ids: &[String]) -> HashMap<String, Document> {
     let mut result = HashMap::new();
     if wanted_part_ids.is_empty() {
-        return result;
-    }
-
-    // Map each candidate block name in `model2.ldr` -> list of original requested keys.
-    let mut candidate_to_keys: HashMap<String, Vec<String>> = HashMap::new();
-    for raw_id in wanted_part_ids {
-        let norm = raw_id.trim().replace('\\', "/").to_ascii_lowercase();
-        if norm.is_empty() {
-            continue;
-        }
-        candidate_to_keys.entry(norm.clone()).or_default().push(norm.clone());
-        if let Some(stripped) = norm.strip_prefix("bl_") {
-            candidate_to_keys.entry(stripped.to_owned()).or_default().push(norm);
-        }
-    }
-    if candidate_to_keys.is_empty() {
         return result;
     }
 
@@ -142,42 +130,77 @@ pub fn extract_studio_io_custom_parts(bytes: &[u8], wanted_part_ids: &[String]) 
     let text = String::from_utf8_lossy(&m2_bytes);
     let body = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
 
-    let mut current_targets: Option<Vec<String>> = None;
-    let mut current_buf = String::new();
-
-    let flush = |targets: Option<Vec<String>>, buf: &mut String, out: &mut HashMap<String, Document>| {
-        if let Some(keys) = targets
-            && !buf.is_empty()
-            && let Ok(doc) = parse_str(buf, keys.first().map(String::as_str))
-        {
-            for key in keys {
-                out.entry(key).or_insert_with(|| doc.clone());
-            }
-        }
-        buf.clear();
-    };
-
+    // Every `0 FILE` block of `model2.ldr`, normalised to standard LDraw, keyed by block name.
+    let mut blocks: HashMap<String, String> = HashMap::new();
+    let mut current: Option<(String, String)> = None;
     for raw_line in body.lines() {
         let trimmed = raw_line.trim();
         if let Some(rest) = trimmed
             .strip_prefix("0 FILE ")
             .or_else(|| trimmed.strip_prefix("0 file "))
         {
-            flush(current_targets.take(), &mut current_buf, &mut result);
-            let block_key = rest.trim().replace('\\', "/").to_ascii_lowercase();
-            current_targets = candidate_to_keys.get(&block_key).cloned();
+            if let Some((key, buf)) = current.take() {
+                blocks.entry(key).or_insert(buf);
+            }
+            current = Some((normalise_part_key(rest), String::new()));
             continue;
         }
         if trimmed.eq_ignore_ascii_case("0 NOFILE") {
-            flush(current_targets.take(), &mut current_buf, &mut result);
+            if let Some((key, buf)) = current.take() {
+                blocks.entry(key).or_insert(buf);
+            }
             continue;
         }
-        if current_targets.is_some() {
-            normalise_model2_line(trimmed, &mut current_buf);
-            current_buf.push('\n');
+        if let Some((_, buf)) = current.as_mut() {
+            normalise_model2_line(trimmed, buf);
+            buf.push('\n');
         }
     }
-    flush(current_targets.take(), &mut current_buf, &mut result);
+    if let Some((key, buf)) = current.take() {
+        blocks.entry(key).or_insert(buf);
+    }
+
+    // (requested key, model2 block name) pairs still to extract.
+    let mut queue: Vec<(String, String)> = Vec::new();
+    for raw_id in wanted_part_ids {
+        let norm = normalise_part_key(raw_id);
+        if norm.is_empty() {
+            continue;
+        }
+        if blocks.contains_key(&norm) {
+            queue.push((norm.clone(), norm.clone()));
+        }
+        if let Some(stripped) = norm.strip_prefix("bl_")
+            && blocks.contains_key(stripped)
+        {
+            queue.push((norm.clone(), stripped.to_owned()));
+        }
+    }
+    // Pop from the back, so push in reverse to give the exact-name match priority over `bl_`.
+    queue.reverse();
+
+    while let Some((key, block_name)) = queue.pop() {
+        if result.contains_key(&key) {
+            continue;
+        }
+        let Some(buf) = blocks.get(&block_name).filter(|b| !b.is_empty()) else {
+            continue;
+        };
+        let Ok(doc) = parse_str(buf, Some(&key)) else {
+            continue;
+        };
+        for file in &doc.files {
+            for line in &file.lines {
+                if let Line::SubfileRef(sub) = line {
+                    let child = normalise_part_key(&sub.file);
+                    if child != block_name && !result.contains_key(&child) && blocks.contains_key(&child) {
+                        queue.push((child.clone(), child));
+                    }
+                }
+            }
+        }
+        result.insert(key, doc);
+    }
 
     result
 }
@@ -676,5 +699,30 @@ mod tests {
         assert_eq!(mesh.triangles[0].color, ColorId(4)); // -1 normalised to 16 -> inherited ColorId(4)
         assert_eq!(mesh.edges.len(), 1);
         assert_eq!(mesh.edges[0].color, ColorId::EDGE); // -1 normalised to 24
+    }
+
+    #[test]
+    fn studio_io_custom_extraction_includes_nested_sub_files() {
+        let model2 = "0 FILE main.io\n1 85 0 0 0 1 0 0 0 1 0 0 0 1 5850.dat\n\
+                      0 FILE 5850.dat\n3 -1 0 0 0 10 0 0 0 10 0\n1 -1 0 0 0 1 0 0 0 1 0 0 0 1 s\\5850s01.dat\n\
+                      0 FILE s/5850s01.dat\n1 -1 0 0 0 1 0 0 0 1 0 0 0 1 s/5850s02.dat\n\
+                      0 FILE s/5850s02.dat\n3 -1 0 0 0 2 0 0 0 2 0\n\
+                      0 FILE other.dat\n3 -1 0 0 0 1 0 0 0 1 0\n";
+        let bytes = make_zip(&[("model2.ldr", model2.as_bytes())]);
+
+        let custom = extract_studio_io_custom_parts(&bytes, &["bl_5850.dat".to_owned()]);
+        let mut keys: Vec<&str> = custom.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["bl_5850.dat", "s/5850s01.dat", "s/5850s02.dat"]);
+        let mesh = crate::flatten_part(
+            "bl_5850.dat",
+            ColorId(4),
+            &crate::OverlayResolver {
+                overlay: &custom,
+                base: &crate::MemoryResolver::default(),
+            },
+        )
+        .unwrap();
+        assert_eq!(mesh.triangles.len(), 2);
     }
 }

@@ -19,14 +19,18 @@ impl Document {
 
     /// Look up an embedded sub-file by name (case-insensitive, normalising `\` and `/`).
     pub fn find_file(&self, name: &str) -> Option<&LdrFile> {
-        let needle = normalise_ldraw_name(name);
+        let needle = normalise_part_key(name);
         self.files
             .iter()
-            .find(|f| f.name.as_deref().is_some_and(|n| normalise_ldraw_name(n) == needle))
+            .find(|f| f.name.as_deref().is_some_and(|n| normalise_part_key(n) == needle))
     }
 }
 
-fn normalise_ldraw_name(name: &str) -> String {
+/// Canonical lookup key for an LDraw file or part name: trimmed, `\` turned into `/`, and
+/// ASCII-lowercased. Every map of parts keyed by name (custom-part overlays, mesh caches, MPD
+/// block lookups) uses this so `s\x.dat` and `S/X.DAT` resolve to the same entry.
+#[must_use]
+pub fn normalise_part_key(name: &str) -> String {
     name.trim().replace('\\', "/").to_ascii_lowercase()
 }
 
