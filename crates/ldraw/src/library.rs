@@ -290,7 +290,7 @@ impl PartIndex {
                 zip_archive = Some(Arc::new(Mutex::new(archive)));
             }
             LibrarySource::Folder(root) => {
-                walk_folder(root, root, &mut entries, &mut ldconfig_path, false)?;
+                walk_folder(root, root, 0, &mut entries, &mut ldconfig_path, false)?;
             }
         }
 
@@ -353,7 +353,7 @@ impl PartIndex {
                 zip_archive = Some(Arc::new(Mutex::new(archive)));
             }
             LibrarySource::Folder(root) => {
-                walk_folder(root, root, &mut overlay_entries, &mut unused_ldconfig, true)?;
+                walk_folder(root, root, 0, &mut overlay_entries, &mut unused_ldconfig, true)?;
             }
         }
 
@@ -573,7 +573,7 @@ impl ShadowLibrary {
             });
         }
         if path.is_dir() {
-            walk_shadow_folder(path, path, &mut by_id)?;
+            walk_shadow_folder(path, path, 0, &mut by_id)?;
             if !by_id.is_empty() {
                 return Ok(Self {
                     source: LibrarySource::Folder(path.to_path_buf()),
@@ -647,12 +647,33 @@ fn strip_shadow_root(path: &str) -> &str {
     }
 }
 
-fn walk_shadow_folder(root: &Path, dir: &Path, by_id: &mut HashMap<String, String>) -> Result<(), LibraryError> {
+/// Deepest folder level a library walk descends into. The LDraw layout is at most a few levels
+/// deep (`parts/textures/s/`), so this only stops a walk of a huge folder picked by mistake.
+const MAX_WALK_DEPTH: usize = 8;
+/// Most files a single library walk records before it stops (the official library has ~25k).
+const MAX_WALK_ENTRIES: usize = 50_000;
+
+fn walk_shadow_folder(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    by_id: &mut HashMap<String, String>,
+) -> Result<(), LibraryError> {
     for item in fs::read_dir(dir)? {
-        let path = item?.path();
-        if path.is_dir() {
-            walk_shadow_folder(root, &path, by_id)?;
+        let item = item?;
+        let file_type = item.file_type()?;
+        let path = item.path();
+        if file_type.is_symlink() {
             continue;
+        }
+        if file_type.is_dir() {
+            if depth < MAX_WALK_DEPTH {
+                walk_shadow_folder(root, &path, depth + 1, by_id)?;
+            }
+            continue;
+        }
+        if by_id.len() >= MAX_WALK_ENTRIES {
+            return Ok(());
         }
         let Ok(rel) = path.strip_prefix(root) else {
             continue;
@@ -668,16 +689,27 @@ fn walk_shadow_folder(root: &Path, dir: &Path, by_id: &mut HashMap<String, Strin
 fn walk_folder(
     root: &Path,
     dir: &Path,
+    depth: usize,
     entries: &mut Vec<PartEntry>,
     ldconfig_path: &mut Option<String>,
     overlay_mode: bool,
 ) -> Result<(), LibraryError> {
     for item in fs::read_dir(dir)? {
         let item = item?;
+        let file_type = item.file_type()?;
         let path = item.path();
-        if path.is_dir() {
-            walk_folder(root, &path, entries, ldconfig_path, overlay_mode)?;
+        // Symlinks are skipped so a link loop (or a link to `/`) can't make the walk unbounded.
+        if file_type.is_symlink() {
             continue;
+        }
+        if file_type.is_dir() {
+            if depth < MAX_WALK_DEPTH {
+                walk_folder(root, &path, depth + 1, entries, ldconfig_path, overlay_mode)?;
+            }
+            continue;
+        }
+        if entries.len() >= MAX_WALK_ENTRIES {
+            return Ok(());
         }
         let Ok(rel) = path.strip_prefix(root) else {
             continue;
@@ -877,6 +909,33 @@ mod tests {
     }
 
     #[cfg(not(windows))]
+    #[test]
+    fn walk_folder_skips_symlinks_and_stops_at_max_depth() {
+        let base = std::env::temp_dir().join(format!("quickbrick-walk-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("parts")).unwrap();
+        fs::write(base.join("parts/3001.dat"), "0 Brick\n").unwrap();
+        // A file nested deeper than MAX_WALK_DEPTH is not reached.
+        let mut deep = base.join("parts");
+        for i in 0..=MAX_WALK_DEPTH {
+            deep = deep.join(format!("d{i}"));
+        }
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("9999.dat"), "0 Deep\n").unwrap();
+        // A symlink loop back to the root is skipped rather than followed.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&base, base.join("parts/loop")).unwrap();
+
+        let mut entries = Vec::new();
+        let mut ldconfig = None;
+        walk_folder(&base, &base, 0, &mut entries, &mut ldconfig, false).unwrap();
+        let ids: Vec<&str> = entries.iter().map(|e| e.id.as_str()).collect();
+        assert!(ids.iter().any(|id| id.ends_with("3001.dat")), "{ids:?}");
+        assert!(!ids.iter().any(|id| id.contains("9999")), "{ids:?}");
+        assert_eq!(entries.len(), 1, "{ids:?}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn xdg_absolute_data_home_is_used() {
         let env = DataDirEnv {

@@ -41,9 +41,8 @@ use quickbrick_core::{Affine3A, ColorId, ColorTable, CommandStack, Model, PartId
 use quickbrick_ldraw::{
     BakedMeshCache, Document, FlattenedMesh, ImportOptions, LddColorMap, MemoryResolver, ModelFormat, OverlayResolver,
     PartColorCatalog, PartIndex, PartResolver, StudDetail, collect_custom_parts_with_report, default_mesh_cache_dir,
-    detect_model_format, download_rebrickable_catalog, flatten_part_with_lod, line_color_for_placement,
-    locate_library, open_any_model_bytes_with,
-    save_model_mpd_with_custom_parts,
+    detect_model_format, download_rebrickable_catalog, flatten_part_with_lod, line_color_for_placement, locate_library,
+    open_any_model_bytes_with, save_model_mpd_with_custom_parts,
 };
 use quickbrick_render::{
     Camera, CameraPreset, ConditionalLineVertex, EdgeVertex, GroundConfig, GroundMode, MeshVertex, RenderInstance,
