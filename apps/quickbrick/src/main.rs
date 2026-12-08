@@ -3323,6 +3323,99 @@ mod tests {
     }
 
     #[test]
+    fn selection_rebuild_after_an_edit_shows_the_edited_scene() {
+        let mut app = QuickBrickApp::with_library(None, ColorTable::default(), egui::Context::default());
+        app.load_model_bytes(ONE_BRICK.as_bytes(), Path::new("one.ldr"), CameraFit::KeepView);
+        let id = app.model.placements()[0].id;
+        // A selection-only rebuild fills the cached base scene.
+        app.selection.select_single(id, false);
+        app.rebuild_scene();
+        assert_eq!(app.scene.instances[0].color_id, ColorId(4));
+
+        // Paint, then change only the selection: the cached base must not resurrect red.
+        app.color_picker.active_color = ColorId(14);
+        assert!(
+            app.color_picker
+                .paint_placement(&mut app.model, &mut app.command_stack, id)
+                .unwrap()
+        );
+        app.mark_model_changed();
+        app.rebuild_scene();
+        app.selection.clear();
+        app.rebuild_scene();
+        assert_eq!(
+            app.scene_base_key,
+            Some((app.edit_generation, app.mesh_version)),
+            "the selection-only rebuild used the cache"
+        );
+        assert_eq!(app.scene.instances[0].color_id, ColorId(14));
+
+        // Nudge, then change only the selection: the moved transform is shown.
+        app.selection.select_single(id, false);
+        app.rebuild_scene();
+        let n = nudge_selection(
+            &mut app.model,
+            &mut app.command_stack,
+            &app.selection,
+            Vec3::new(20.0, 0.0, 0.0),
+        )
+        .unwrap();
+        assert_eq!(n, 1);
+        app.mark_model_changed();
+        app.rebuild_scene();
+        app.selection.clear();
+        app.rebuild_scene();
+        assert_eq!(
+            Vec3::from(app.scene.instances[0].transform.translation),
+            Vec3::new(20.0, 0.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn restart_on_a_dirty_model_asks_to_save_first() {
+        let mut app = QuickBrickApp::with_library(None, ColorTable::default(), egui::Context::default());
+        add_brick(&mut app);
+        app.request_doc_action(DocAction::Restart);
+        assert_eq!(app.prompt, Some(DocPrompt::Unsaved(DocAction::Restart)));
+        assert!(
+            !app.close_now && !app.close_confirmed,
+            "nothing restarts before the answer"
+        );
+
+        app.answer_unsaved(DocAction::Restart, UnsavedChoice::Cancel);
+        assert!(app.prompt.is_none());
+        assert!(app.dirty && !app.close_now);
+    }
+
+    #[test]
+    fn line_rgba_softens_bright_edges_of_dark_parts() {
+        let table = quickbrick_ldraw::parse_ldconfig_str(
+            "0 !COLOUR Black CODE 0 VALUE #1B2A34 EDGE #FFFFFF\n\
+             0 !COLOUR Red CODE 4 VALUE #C91A09 EDGE #333333\n\
+             0 !COLOUR Trans_Black CODE 40 VALUE #635F52 EDGE #FFFFFF ALPHA 128\n",
+        )
+        .unwrap();
+
+        // Black's white EDGE becomes a dim lift of black at reduced alpha.
+        let black = line_rgba(&table, ColorId::EDGE, ColorId::MAIN, ColorId(0));
+        assert!(black[..3].iter().all(|&c| c <= 0.42), "{black:?}");
+        assert!(black[..3].iter().all(|&c| c > 27.0 / 255.0), "{black:?}");
+        assert!((black[3] - 0.48).abs() < 1e-6);
+
+        // A darker-than-base edge (Red's #333333) is kept as is, fully opaque.
+        let red = line_rgba(&table, ColorId::EDGE, ColorId::MAIN, ColorId(4));
+        assert_eq!(red, [51.0 / 255.0, 51.0 / 255.0, 51.0 / 255.0, 1.0]);
+
+        // A translucent dark part is softened further.
+        let trans = line_rgba(&table, ColorId::EDGE, ColorId::MAIN, ColorId(40));
+        assert!((trans[3] - 0.24).abs() < 1e-6);
+
+        // Explicit (non-EDGE) line colours are never softened.
+        let explicit = line_rgba(&table, ColorId(4), ColorId::MAIN, ColorId(0));
+        assert_eq!(explicit[3], 1.0);
+    }
+
+    #[test]
     fn loading_a_model_drops_an_in_progress_gizmo_drag() {
         let mut app = QuickBrickApp::with_library(None, ColorTable::default(), egui::Context::default());
         app.load_model_bytes(TWO_BRICKS.as_bytes(), Path::new("two.ldr"), CameraFit::KeepView);
