@@ -12,6 +12,7 @@ use std::io::{Cursor, Read};
 use std::path::Path;
 use thiserror::Error;
 use zip::ZipArchive;
+use zip::result::ZipError;
 
 /// Maximum uncompressed size read from a `.io` or `.lxf` archive entry (128 MiB).
 const MAX_ARCHIVE_MODEL_BYTES: u64 = 128 * 1024 * 1024;
@@ -64,6 +65,8 @@ pub enum ImportError {
     Archive(String),
     #[error("missing expected entry in archive: {0}")]
     MissingEntry(String),
+    #[error("archive entry {0} is password-protected; encrypted archives are not supported")]
+    PasswordProtected(String),
     #[error("archive entry exceeds {0} MiB limit")]
     EntryTooLarge(u64),
     #[error("invalid LXFML: {0}")]
@@ -346,18 +349,16 @@ pub fn open_lxfml_bytes(bytes: &[u8], _file: Option<&str>) -> Result<Model, Impo
 
 fn sniff_format(bytes: &[u8]) -> ModelFormat {
     if bytes.starts_with(b"PK\x03\x04") {
-        if let Ok(mut archive) = ZipArchive::new(Cursor::new(bytes)) {
-            for idx in 0..archive.len() {
-                if let Ok(entry) = archive.by_index(idx)
-                    && let Ok(name) = entry.name()
-                {
-                    let norm = name.trim_start_matches("./");
-                    if norm.eq_ignore_ascii_case("model.ldr") {
-                        return ModelFormat::StudioIo;
-                    }
-                    if norm.to_ascii_lowercase().ends_with(".lxfml") {
-                        return ModelFormat::Lxf;
-                    }
+        // Look only at central-directory names: never open entries, so an encrypted or
+        // unsupported entry cannot affect detection.
+        if let Ok(archive) = ZipArchive::new(Cursor::new(bytes)) {
+            for name in archive.file_names().flatten() {
+                let norm = name.trim_start_matches("./");
+                if norm.eq_ignore_ascii_case("model.ldr") {
+                    return ModelFormat::StudioIo;
+                }
+                if norm.to_ascii_lowercase().ends_with(".lxfml") {
+                    return ModelFormat::Lxf;
                 }
             }
         }
@@ -372,26 +373,49 @@ fn sniff_format(bytes: &[u8]) -> ModelFormat {
     }
 }
 
-fn read_zip_entry(bytes: &[u8], mut matcher: impl FnMut(&str) -> bool) -> Result<Option<Vec<u8>>, ImportError> {
+fn read_zip_entry(bytes: &[u8], matcher: impl FnMut(&str) -> bool) -> Result<Option<Vec<u8>>, ImportError> {
+    read_zip_entry_limited(bytes, matcher, MAX_ARCHIVE_MODEL_BYTES)
+}
+
+/// Read the first archive entry whose name satisfies `matcher`, up to `limit` uncompressed bytes.
+///
+/// Entries are selected by central-directory name before any entry is opened, so an unreadable
+/// entry that does not match (encrypted, or an unsupported compression method) cannot abort the
+/// import. Only the matched entry is decompressed.
+fn read_zip_entry_limited(
+    bytes: &[u8],
+    mut matcher: impl FnMut(&str) -> bool,
+    limit: u64,
+) -> Result<Option<Vec<u8>>, ImportError> {
     let mut archive = ZipArchive::new(Cursor::new(bytes)).map_err(|err| ImportError::Archive(err.to_string()))?;
-    for idx in 0..archive.len() {
-        let mut entry = archive
-            .by_index(idx)
-            .map_err(|err| ImportError::Archive(err.to_string()))?;
-        let matched = entry.name().is_ok_and(|name| matcher(&name));
-        if matched {
-            let mut buf = Vec::new();
-            let mut limited = (&mut entry).take(MAX_ARCHIVE_MODEL_BYTES + 1);
-            limited
-                .read_to_end(&mut buf)
-                .map_err(|err| ImportError::Archive(err.to_string()))?;
-            if (buf.len() as u64) > MAX_ARCHIVE_MODEL_BYTES {
-                return Err(ImportError::EntryTooLarge(MAX_ARCHIVE_MODEL_BYTES / (1024 * 1024)));
-            }
-            return Ok(Some(buf));
+    let matched = archive
+        .file_names()
+        .enumerate()
+        .find_map(|(idx, name)| name.ok().filter(|n| matcher(n)).map(|n| (idx, n.into_owned())));
+    let Some((idx, name)) = matched else {
+        return Ok(None);
+    };
+    let entry = match archive.by_index(idx) {
+        Ok(entry) => entry,
+        Err(ZipError::UnsupportedArchive(msg)) if msg == ZipError::PASSWORD_REQUIRED => {
+            return Err(ImportError::PasswordProtected(name));
         }
+        Err(err) => return Err(ImportError::Archive(format!("{name}: {err}"))),
+    };
+    let too_large = || ImportError::EntryTooLarge(limit / (1024 * 1024));
+    // The declared size can be wrong, so it is only an early reject; `take` enforces the limit.
+    if entry.size() > limit {
+        return Err(too_large());
     }
-    Ok(None)
+    let mut buf = Vec::new();
+    entry
+        .take(limit + 1)
+        .read_to_end(&mut buf)
+        .map_err(|err| ImportError::Archive(format!("{name}: {err}")))?;
+    if (buf.len() as u64) > limit {
+        return Err(too_large());
+    }
+    Ok(Some(buf))
 }
 
 fn find_tag_end(xml: &str, from: usize) -> Option<usize> {
@@ -593,6 +617,110 @@ mod tests {
             zip.finish().unwrap();
         }
         cursor.into_inner()
+    }
+
+    /// Patch the general-purpose flags and/or compression method of `entry` in both its local
+    /// header and its central-directory record, to fake an encrypted or unsupported entry.
+    fn patch_zip_entry(bytes: &mut [u8], entry: &str, set_flags: u16, method: Option<u16>) {
+        let le16 = |b: &[u8], at: usize| u16::from_le_bytes([b[at], b[at + 1]]);
+        let mut i = 0;
+        let mut patched = 0;
+        while i + 4 <= bytes.len() {
+            let (flag_at, method_at, name_len_at, name_at) = match &bytes[i..i + 4] {
+                b"PK\x03\x04" => (6, 8, 26, 30),
+                b"PK\x01\x02" => (8, 10, 28, 46),
+                _ => {
+                    i += 1;
+                    continue;
+                }
+            };
+            let name_len = le16(bytes, i + name_len_at) as usize;
+            if &bytes[i + name_at..i + name_at + name_len] == entry.as_bytes() {
+                let flags = le16(bytes, i + flag_at) | set_flags;
+                bytes[i + flag_at..i + flag_at + 2].copy_from_slice(&flags.to_le_bytes());
+                if let Some(m) = method {
+                    bytes[i + method_at..i + method_at + 2].copy_from_slice(&m.to_le_bytes());
+                }
+                patched += 1;
+            }
+            i += 4;
+        }
+        assert_eq!(patched, 2, "expected one local and one central header for {entry}");
+    }
+
+    const SIMPLE_LDR: &str = "0 FILE main.ldr\n1 4 0 0 0 1 0 0 0 1 0 0 0 1 3001.dat\n";
+
+    #[test]
+    fn zip_import_skips_unreadable_non_matching_entries() {
+        // An encrypted entry before model.ldr must not abort the import or sniffing.
+        let mut enc = make_zip(&[("secret.bin", b"opaque data"), ("model.ldr", SIMPLE_LDR.as_bytes())]);
+        patch_zip_entry(&mut enc, "secret.bin", 0x0001, None);
+        let (model, fmt) = open_any_model_bytes(&enc, None).unwrap();
+        assert_eq!(fmt, ModelFormat::StudioIo);
+        assert_eq!(model.len(), 1);
+
+        // Same for an entry using a compression method this build cannot decode (12 = bzip2).
+        let mut odd = make_zip(&[
+            ("thumbnail.png", b"not really a png"),
+            ("model.ldr", SIMPLE_LDR.as_bytes()),
+        ]);
+        patch_zip_entry(&mut odd, "thumbnail.png", 0, Some(12));
+        let (model, _) = open_any_model_bytes(&odd, Some("odd.io")).unwrap();
+        assert_eq!(model.len(), 1);
+
+        let mut lxf = make_zip(&[("junk.bin", b"x"), ("IMAGE100.LXFML", b"<LXFML></LXFML>")]);
+        patch_zip_entry(&mut lxf, "junk.bin", 0x0001, None);
+        assert_eq!(sniff_format(&lxf), ModelFormat::Lxf);
+        assert!(open_any_model_bytes(&lxf, Some("a.lxf")).unwrap().0.is_empty());
+    }
+
+    #[test]
+    fn zip_import_reports_password_protected_matched_entry() {
+        let mut bytes = make_zip(&[("model.ldr", SIMPLE_LDR.as_bytes())]);
+        patch_zip_entry(&mut bytes, "model.ldr", 0x0001, None);
+        let err = open_any_model_bytes(&bytes, Some("locked.io")).unwrap_err();
+        assert!(
+            matches!(err, ImportError::PasswordProtected(ref name) if name == "model.ldr"),
+            "{err}"
+        );
+        assert!(err.to_string().contains("password-protected"));
+    }
+
+    #[test]
+    fn truncated_or_malformed_zip_is_an_error_not_a_panic() {
+        let bytes = make_zip(&[("model.ldr", SIMPLE_LDR.as_bytes())]);
+        for cut in [4, 10, bytes.len() / 2, bytes.len() - 1] {
+            let truncated = &bytes[..cut];
+            assert!(matches!(
+                open_any_model_bytes(truncated, Some("cut.io")),
+                Err(ImportError::Archive(_))
+            ));
+            assert!(open_any_model_bytes(truncated, Some("cut.lxf")).is_err());
+            // Sniffing a broken zip must not panic either; it still picks a zip format.
+            assert_eq!(sniff_format(truncated), ModelFormat::StudioIo);
+        }
+        let mut garbage = b"PK\x03\x04".to_vec();
+        garbage.extend_from_slice(&[0xFF; 64]);
+        assert!(open_any_model_bytes(&garbage, None).is_err());
+        assert!(matches!(
+            open_studio_io_bytes(b"not a zip", None),
+            Err(ImportError::Archive(_))
+        ));
+    }
+
+    #[test]
+    fn zip_entry_over_limit_is_rejected() {
+        let data = vec![b'0'; 4096];
+        let bytes = make_zip(&[("model.ldr", data.as_slice())]);
+        let err = read_zip_entry_limited(&bytes, |n| n == "model.ldr", 1024).unwrap_err();
+        assert!(matches!(err, ImportError::EntryTooLarge(_)), "{err}");
+        let ok = read_zip_entry_limited(&bytes, |n| n == "model.ldr", 4096).unwrap();
+        assert_eq!(ok.map(|b| b.len()), Some(4096));
+        assert!(
+            read_zip_entry_limited(&bytes, |n| n == "other", 4096)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
