@@ -39,8 +39,9 @@ pub use flatten::{
 };
 pub use import::{
     ImportError, ImportOptions, ImportReport, LddColorMap, ModelFormat, detect_model_format,
-    extract_studio_io_custom_parts, ldd_material_fallback_color, ldd_material_to_ldraw_color, open_any_model_bytes,
-    open_any_model_bytes_with, open_lxf_bytes, open_lxfml_bytes, open_studio_io_bytes,
+    extract_studio_io_custom_parts, extract_studio_io_custom_parts_with_report, ldd_material_fallback_color,
+    ldd_material_to_ldraw_color, open_any_model_bytes, open_any_model_bytes_with, open_lxf_bytes, open_lxfml_bytes,
+    open_studio_io_bytes,
 };
 pub use library::{
     LibraryError, LibrarySource, PartEntry, PartIndex, PartKind, SHADOW_ZIP_NAME, ShadowLibrary,

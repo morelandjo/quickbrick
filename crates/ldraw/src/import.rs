@@ -2,9 +2,9 @@
 //!
 //! Specifications: `docs/formats/studio-io.md` and `docs/formats/lxf.md`.
 
-use crate::ast::Document;
+use crate::ast::{Document, Line};
 use crate::error::{ParseError, ParseErrorKind};
-use crate::model_io::{open_model_bytes, validate_placement_transform};
+use crate::model_io::{extract_mpd_custom_parts, open_model_bytes, validate_placement_transform};
 use crate::parser::parse_str;
 use quickbrick_core::{Affine3A, ColorId, Mat3A, Model, PartId, Vec3};
 use std::borrow::Cow;
@@ -248,10 +248,7 @@ pub fn extract_studio_io_custom_parts(bytes: &[u8], wanted_part_ids: &[String]) 
 
     for raw_line in body.lines() {
         let trimmed = raw_line.trim();
-        if let Some(rest) = trimmed
-            .strip_prefix("0 FILE ")
-            .or_else(|| trimmed.strip_prefix("0 file "))
-        {
+        if let Some(rest) = strip_file_header(trimmed) {
             flush(current_targets.take(), &mut current_buf, &mut result);
             let block_key = rest.trim().replace('\\', "/").to_ascii_lowercase();
             current_targets = candidate_to_keys.get(&block_key).cloned();
@@ -271,10 +268,100 @@ pub fn extract_studio_io_custom_parts(bytes: &[u8], wanted_part_ids: &[String]) 
     result
 }
 
+/// Like [`extract_studio_io_custom_parts`], but prefers part blocks embedded in `model.ldr` and
+/// returns warnings for the import report.
+///
+/// `model.ldr` uses standard LDraw colour codes, so a geometry `0 FILE` block found there for a
+/// wanted part is used as is. Other parts come from `model2.ldr`, whose explicit (non-negative)
+/// colour codes follow Stud.io's own numbering; they are kept unchanged, and each part that uses
+/// any is named in a warning because its colours may be wrong.
+#[must_use]
+pub fn extract_studio_io_custom_parts_with_report(
+    bytes: &[u8],
+    wanted_part_ids: &[String],
+) -> (HashMap<String, Document>, Vec<String>) {
+    let mut result = HashMap::new();
+    let mut warnings = Vec::new();
+    if wanted_part_ids.is_empty() {
+        return (result, warnings);
+    }
+
+    let model_ldr_parts = read_zip_entry(bytes, |name| {
+        name.trim_start_matches("./").eq_ignore_ascii_case("model.ldr")
+    })
+    .ok()
+    .flatten()
+    .map(|ldr| extract_mpd_custom_parts(&ldr))
+    .unwrap_or_default();
+
+    let mut remaining = Vec::new();
+    for raw_id in wanted_part_ids {
+        let norm = raw_id.trim().replace('\\', "/").to_ascii_lowercase();
+        if norm.is_empty() {
+            continue;
+        }
+        let embedded = model_ldr_parts
+            .get(&norm)
+            .or_else(|| norm.strip_prefix("bl_").and_then(|bare| model_ldr_parts.get(bare)));
+        match embedded {
+            Some(doc) => {
+                result.insert(norm, doc.clone());
+            }
+            None => remaining.push(raw_id.clone()),
+        }
+    }
+
+    let mut renumbered: Vec<String> = Vec::new();
+    for (key, doc) in extract_studio_io_custom_parts(bytes, &remaining) {
+        if let std::collections::hash_map::Entry::Vacant(slot) = result.entry(key) {
+            if uses_explicit_colours(&doc) {
+                renumbered.push(slot.key().clone());
+            }
+            slot.insert(doc);
+        }
+    }
+    if !renumbered.is_empty() {
+        renumbered.sort_unstable();
+        warnings.push(format!(
+            "{} custom part(s) from model2.ldr use Stud.io colour numbers, so their colours may be wrong: {}.",
+            renumbered.len(),
+            renumbered.join(", ")
+        ));
+    }
+    (result, warnings)
+}
+
+/// `true` when any line in `doc` has an explicit colour (anything but `16` main or `24` edge).
+fn uses_explicit_colours(doc: &Document) -> bool {
+    doc.files.iter().flat_map(|f| &f.lines).any(|line| {
+        let color = match line {
+            Line::SubfileRef(l) => l.color,
+            Line::LineSegment(l) => l.color,
+            Line::Triangle(l) => l.color,
+            Line::Quad(l) => l.color,
+            Line::OptionalLine(l) => l.color,
+            Line::Meta(_) => return false,
+        };
+        color != ColorId::MAIN && color != ColorId::EDGE
+    })
+}
+
+/// If `line` is a `0 FILE <name>` header (keyword matched case-insensitively), return `<name>`.
+fn strip_file_header(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix('0')?;
+    let rest = rest.strip_prefix(|c: char| c.is_ascii_whitespace())?.trim_start();
+    let (keyword, name) = rest.split_at_checked(4)?;
+    (keyword.eq_ignore_ascii_case("FILE") && name.starts_with(|c: char| c.is_ascii_whitespace()))
+        .then(|| name.trim_start())
+}
+
 /// Rewrite Studio `model2.ldr` geometry lines into standard LDraw:
 /// - negative colour codes (`-1` main, `-2` edge) -> `16` / `24`
 /// - trailing UV coordinates on type-3/type-4 faces (Studio appends 6 or 8 UV floats) -> trimmed
 ///   to standard 11-token triangles / 14-token quads.
+///
+/// Non-negative colour codes are copied unchanged even though `model2.ldr` numbers colours its own
+/// way; [`extract_studio_io_custom_parts_with_report`] warns about parts that use them.
 fn normalise_model2_line(trimmed: &str, out: &mut String) {
     let mut tokens = trimmed.split_ascii_whitespace();
     let Some(line_type) = tokens.next() else {
@@ -1006,6 +1093,49 @@ mod tests {
             "only the experimental note: {:?}",
             report.warnings
         );
+    }
+
+    #[test]
+    fn studio_io_file_header_match_is_case_insensitive() {
+        assert_eq!(strip_file_header("0 FILE a.dat"), Some("a.dat"));
+        assert_eq!(strip_file_header("0 File a.dat"), Some("a.dat"));
+        assert_eq!(strip_file_header("0  fIlE   my part.dat"), Some("my part.dat"));
+        assert_eq!(strip_file_header("0 FILEa.dat"), None);
+        assert_eq!(strip_file_header("0 NOFILE"), None);
+        assert_eq!(strip_file_header("0 FILE"), None);
+        assert_eq!(strip_file_header("1 FILE a.dat"), None);
+
+        let model2 = "0 File Mixed.dat\n3 -1 0 0 0 10 0 0 0 10 0\n";
+        let bytes = make_zip(&[("model2.ldr", model2.as_bytes())]);
+        let custom = extract_studio_io_custom_parts(&bytes, &["mixed.dat".to_owned()]);
+        assert!(custom.contains_key("mixed.dat"), "{:?}", custom.keys());
+    }
+
+    #[test]
+    fn studio_io_custom_parts_prefer_model_ldr_and_warn_on_model2_colours() {
+        // model.ldr embeds a.dat with LDraw colour 4; model2.ldr has a.dat (Studio colour 85) and
+        // b.dat with an explicit colour, and c.dat with only inherited colours.
+        let model_ldr = "0 FILE main.ldr\n1 16 0 0 0 1 0 0 0 1 0 0 0 1 a.dat\n0 FILE a.dat\n3 4 0 0 0 10 0 0 0 10 0\n";
+        let model2 = "0 FILE a.dat\n3 85 0 0 0 10 0 0 0 10 0\n0 FILE b.dat\n3 85 0 0 0 5 0 0 0 5 0\n0 FILE c.dat\n3 -1 0 0 0 5 0 0 0 5 0\n";
+        let bytes = make_zip(&[("model.ldr", model_ldr.as_bytes()), ("model2.ldr", model2.as_bytes())]);
+        let wanted = ["a.dat", "bl_b.dat", "c.dat"].map(str::to_owned);
+        let (parts, warnings) = extract_studio_io_custom_parts_with_report(&bytes, &wanted);
+        assert_eq!(parts.len(), 3);
+        let a_tri = parts["a.dat"].files[0].lines.iter().find_map(|l| match l {
+            Line::Triangle(t) => Some(t.color),
+            _ => None,
+        });
+        assert_eq!(a_tri, Some(ColorId(4)), "a.dat must come from model.ldr");
+        assert!(parts.contains_key("bl_b.dat"));
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("bl_b.dat") && !warnings[0].contains("c.dat"),
+            "{warnings:?}"
+        );
+
+        // No model2 colours to warn about when everything comes from model.ldr.
+        let (_, warnings) = extract_studio_io_custom_parts_with_report(&bytes, &["a.dat".to_owned()]);
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 
     #[test]

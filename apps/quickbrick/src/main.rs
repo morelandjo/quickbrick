@@ -41,8 +41,9 @@ use quickbrick_core::{Affine3A, ColorId, ColorTable, CommandStack, Model, PartId
 use quickbrick_ldraw::{
     BakedMeshCache, Document, FlattenedMesh, ImportOptions, LddColorMap, MemoryResolver, ModelFormat, OverlayResolver,
     PartColorCatalog, PartIndex, PartResolver, StudDetail, default_mesh_cache_dir, detect_model_format,
-    download_rebrickable_catalog, extract_mpd_custom_parts, extract_studio_io_custom_parts, flatten_part_with_lod,
-    line_color_for_placement, locate_library, open_any_model_bytes_with, save_model_mpd_with_custom_parts,
+    download_rebrickable_catalog, extract_mpd_custom_parts, extract_studio_io_custom_parts_with_report,
+    flatten_part_with_lod, line_color_for_placement, locate_library, open_any_model_bytes_with,
+    save_model_mpd_with_custom_parts,
 };
 use quickbrick_render::{
     Camera, CameraPreset, ConditionalLineVertex, EdgeVertex, GroundConfig, GroundMode, MeshVertex, RenderInstance,
@@ -855,7 +856,7 @@ impl QuickBrickApp {
             part_exists: self.library.is_some().then_some(&part_exists as &dyn Fn(&str) -> bool),
         };
         match open_any_model_bytes_with(bytes, name, &options) {
-            Ok((model, format, report)) => {
+            Ok((model, format, mut report)) => {
                 self.model = model;
                 // Placement IDs restart at 1 in a loaded model, so old undo entries, the
                 // selection, any in-progress ghost and any gizmo drag (whose start transforms
@@ -876,7 +877,9 @@ impl QuickBrickApp {
                         }
                     }
                     if !missing.is_empty() {
-                        self.custom_parts = extract_studio_io_custom_parts(bytes, &missing);
+                        let (parts, warnings) = extract_studio_io_custom_parts_with_report(bytes, &missing);
+                        self.custom_parts = parts;
+                        report.warnings.extend(warnings);
                     }
                 } else if matches!(format, ModelFormat::Mpd | ModelFormat::Ldr) {
                     self.custom_parts = extract_mpd_custom_parts(bytes);
