@@ -882,16 +882,23 @@ impl QuickBrickApp {
         }
     }
 
+    /// Drop every per-part cache entry for `key` (meshes at each stud tier, pick triangles and
+    /// connectivity), so a custom part that shadows or stops shadowing a library part is rebuilt.
+    fn invalidate_part_key(&mut self, key: &str) {
+        for detail in [StudDetail::Full, StudDetail::Simplified, StudDetail::Omitted] {
+            self.part_meshes.meshes.remove(&(key.to_owned(), detail));
+        }
+        self.part_meshes.pick_triangles.remove(key);
+        self.part_geometry.remove(key);
+    }
+
     fn clear_custom_parts(&mut self) {
         if self.custom_parts.is_empty() {
             return;
         }
-        for key in self.custom_parts.keys() {
-            for detail in [StudDetail::Full, StudDetail::Simplified, StudDetail::Omitted] {
-                self.part_meshes.meshes.remove(&(key.clone(), detail));
-            }
-            self.part_meshes.pick_triangles.remove(key);
-            self.part_geometry.remove(key);
+        let keys: Vec<String> = self.custom_parts.keys().cloned().collect();
+        for key in &keys {
+            self.invalidate_part_key(key);
         }
         self.custom_parts.clear();
         self.scene_mesh_keys.clear();
@@ -937,11 +944,9 @@ impl QuickBrickApp {
                 self.custom_parts = custom_parts;
                 report.warnings.extend(custom_warnings);
                 if !self.custom_parts.is_empty() {
-                    for key in self.custom_parts.keys() {
-                        for detail in [StudDetail::Full, StudDetail::Simplified, StudDetail::Omitted] {
-                            self.part_meshes.meshes.remove(&(key.clone(), detail));
-                        }
-                        self.part_geometry.remove(key);
+                    let keys: Vec<String> = self.custom_parts.keys().cloned().collect();
+                    for key in &keys {
+                        self.invalidate_part_key(key);
                     }
                     self.scene_mesh_keys.clear();
                 }
@@ -3204,6 +3209,34 @@ mod tests {
         app.set_tool(ViewportTool::Paint);
         assert!(!app.gizmo_active());
         assert_eq!(app.color_picker.tool, ActiveTool::Paint);
+    }
+
+    #[test]
+    fn custom_override_of_a_cached_part_drops_stale_pick_triangles() {
+        let mut app = QuickBrickApp::with_library(None, ColorTable::default(), egui::Context::default());
+        // A previous model left library triangles for 3001.dat in the pick cache.
+        let stale: TriangleList = Arc::new(vec![[
+            Vec3::new(1000.0, 0.0, 0.0),
+            Vec3::new(1001.0, 0.0, 0.0),
+            Vec3::new(1000.0, 1.0, 0.0),
+        ]]);
+        app.part_meshes
+            .pick_triangles
+            .insert("3001.dat".to_owned(), Arc::clone(&stale));
+
+        // The new model embeds its own 3001.dat.
+        let mpd = "0 FILE main.ldr\n1 4 0 0 0 1 0 0 0 1 0 0 0 1 3001.dat\n\
+                   0 FILE 3001.dat\n3 16 0 0 0 10 0 0 0 10 0\n";
+        app.load_model_bytes(mpd.as_bytes(), Path::new("override.mpd"), CameraFit::KeepView);
+        assert!(app.custom_parts.contains_key("3001.dat"));
+
+        let tris = app
+            .part_meshes
+            .get_pick_triangles("3001.dat", None, &app.custom_parts)
+            .expect("custom part has triangles");
+        assert!(!Arc::ptr_eq(&tris, &stale), "stale library pick triangles survived");
+        assert_eq!(tris.len(), 1);
+        assert_eq!(tris[0][1], Vec3::new(10.0, 0.0, 0.0));
     }
 
     #[test]
