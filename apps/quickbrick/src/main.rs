@@ -39,10 +39,10 @@ use quickbrick_connect::{
 };
 use quickbrick_core::{Affine3A, ColorId, ColorTable, CommandStack, Model, PartId, Vec3};
 use quickbrick_ldraw::{
-    BakedMeshCache, Document, FlattenedMesh, MemoryResolver, ModelFormat, OverlayResolver, PartColorCatalog, PartIndex,
-    PartResolver, StudDetail, default_mesh_cache_dir, download_rebrickable_catalog, extract_mpd_custom_parts,
-    extract_studio_io_custom_parts, flatten_part_with_lod, line_color_for_placement, locate_library,
-    open_any_model_bytes, save_model_mpd_with_custom_parts,
+    BakedMeshCache, Document, FlattenedMesh, ImportOptions, LddColorMap, MemoryResolver, ModelFormat, OverlayResolver,
+    PartColorCatalog, PartIndex, PartResolver, StudDetail, default_mesh_cache_dir, detect_model_format,
+    download_rebrickable_catalog, extract_mpd_custom_parts, extract_studio_io_custom_parts, flatten_part_with_lod,
+    line_color_for_placement, locate_library, open_any_model_bytes_with, save_model_mpd_with_custom_parts,
 };
 use quickbrick_render::{
     Camera, CameraPreset, ConditionalLineVertex, EdgeVertex, GroundConfig, GroundMode, MeshVertex, RenderInstance,
@@ -837,8 +837,19 @@ impl QuickBrickApp {
 
     fn load_model_bytes(&mut self, bytes: &[u8], path: &Path, fit: CameraFit) {
         let name = path.file_name().and_then(|s| s.to_str());
-        match open_any_model_bytes(bytes, name) {
-            Ok((model, format)) => {
+        let ldd_colors = if matches!(detect_model_format(bytes, name), ModelFormat::Lxf | ModelFormat::Lxfml) {
+            self.library
+                .as_ref()
+                .and_then(|lib| lib.read_ldconfig_bytes().ok())
+                .map(|ldconfig| LddColorMap::from_ldconfig_bytes(&ldconfig))
+        } else {
+            None
+        };
+        let options = ImportOptions {
+            ldd_colors: ldd_colors.as_ref(),
+        };
+        match open_any_model_bytes_with(bytes, name, &options) {
+            Ok((model, format, report)) => {
                 self.model = model;
                 // Placement IDs restart at 1 in a loaded model, so old undo entries, the
                 // selection, any in-progress ghost and any gizmo drag (whose start transforms
@@ -893,9 +904,14 @@ impl QuickBrickApp {
                 } else {
                     format!(", {} custom part(s)", self.custom_parts.len())
                 };
+                let report_note = if report.warnings.is_empty() {
+                    String::new()
+                } else {
+                    format!(" — {}", report.summary())
+                };
                 self.status_message = if format.is_imported_read_only() {
                     format!(
-                        "Imported {} ({} placement(s){custom_note}) — Save will write a new .mpd file",
+                        "Imported {} ({} placement(s){custom_note}) — Save will write a new .mpd file{report_note}",
                         path.display(),
                         self.model.len()
                     )

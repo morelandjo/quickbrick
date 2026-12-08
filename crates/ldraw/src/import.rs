@@ -7,7 +7,8 @@ use crate::error::{ParseError, ParseErrorKind};
 use crate::model_io::{open_model_bytes, validate_placement_transform};
 use crate::parser::parse_str;
 use quickbrick_core::{Affine3A, ColorId, Mat3A, Model, PartId, Vec3};
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashMap};
 use std::io::{Cursor, Read};
 use std::path::Path;
 use thiserror::Error;
@@ -80,17 +81,80 @@ pub enum ImportError {
 /// Format is detected from `path_or_name`'s extension when available, otherwise sniffed from
 /// leading bytes (ZIP header or XML `<LXFML` tag).
 pub fn open_any_model_bytes(bytes: &[u8], path_or_name: Option<&str>) -> Result<(Model, ModelFormat), ImportError> {
-    let format = path_or_name
-        .and_then(|name| ModelFormat::from_path(Path::new(name)))
-        .unwrap_or_else(|| sniff_format(bytes));
+    open_any_model_bytes_with(bytes, path_or_name, &ImportOptions::default()).map(|(model, format, _)| (model, format))
+}
 
+/// Detect the format of a model file: from `path_or_name`'s extension when it has a known one,
+/// otherwise sniffed from the leading bytes (ZIP header or XML `<LXFML` tag).
+#[must_use]
+pub fn detect_model_format(bytes: &[u8], path_or_name: Option<&str>) -> ModelFormat {
+    path_or_name
+        .and_then(|name| ModelFormat::from_path(Path::new(name)))
+        .unwrap_or_else(|| sniff_format(bytes))
+}
+
+/// Optional context for [`open_any_model_bytes_with`].
+#[derive(Default, Clone, Copy)]
+pub struct ImportOptions<'a> {
+    /// LDD material → LDraw colour map built from the library's `LDConfig.ldr`
+    /// ([`LddColorMap::from_ldconfig_bytes`]). Without it, LDD import uses a small built-in table of
+    /// common colours.
+    pub ldd_colors: Option<&'a LddColorMap>,
+}
+
+/// Non-fatal findings from an import, for showing to the user.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImportReport {
+    /// Human-readable warnings, one sentence each.
+    pub warnings: Vec<String>,
+    /// LDD material IDs that had no LDraw colour and were imported as colour 16, ascending.
+    pub unmapped_ldd_materials: Vec<u32>,
+}
+
+impl ImportReport {
+    /// All warnings joined into one line, or an empty string when there are none.
+    #[must_use]
+    pub fn summary(&self) -> String {
+        self.warnings.join(" ")
+    }
+}
+
+/// Like [`open_any_model_bytes`], but takes extra context and also returns an [`ImportReport`].
+pub fn open_any_model_bytes_with(
+    bytes: &[u8],
+    path_or_name: Option<&str>,
+    options: &ImportOptions<'_>,
+) -> Result<(Model, ModelFormat, ImportReport), ImportError> {
+    let format = detect_model_format(bytes, path_or_name);
+    let mut report = ImportReport::default();
     let model = match format {
         ModelFormat::Ldr | ModelFormat::Mpd => open_model_bytes(bytes, path_or_name)?,
         ModelFormat::StudioIo => open_studio_io_bytes(bytes, path_or_name)?,
-        ModelFormat::Lxf => open_lxf_bytes(bytes, path_or_name)?,
-        ModelFormat::Lxfml => open_lxfml_bytes(bytes, path_or_name)?,
+        ModelFormat::Lxf | ModelFormat::Lxfml => {
+            let lxfml = if format == ModelFormat::Lxf {
+                Cow::Owned(read_lxf_entry(bytes)?)
+            } else {
+                Cow::Borrowed(bytes)
+            };
+            let colors = LddColorResolver::new(options.ldd_colors);
+            let (model, unmapped) = parse_lxfml(&lxfml, &colors)?;
+            if options.ldd_colors.is_some_and(LddColorMap::is_empty) {
+                report
+                    .warnings
+                    .push("LDConfig.ldr has no LEGOID comments, so LDD colours use a small built-in table.".to_owned());
+            }
+            if !unmapped.is_empty() {
+                let list = unmapped.iter().map(u32::to_string).collect::<Vec<_>>().join(", ");
+                report.warnings.push(format!(
+                    "{} LDD material(s) have no LDraw colour and were imported as colour 16: {list}.",
+                    unmapped.len()
+                ));
+            }
+            report.unmapped_ldd_materials = unmapped.into_iter().collect();
+            model
+        }
     };
-    Ok((model, format))
+    Ok((model, format, report))
 }
 
 /// Open a Stud.io `.io` archive (ZIP containing standard LDraw MPD `model.ldr`).
@@ -242,21 +306,36 @@ fn normalise_model2_line(trimmed: &str, out: &mut String) {
 }
 
 /// Open an LDD `.lxf` archive (ZIP containing `IMAGE100.LXFML` or any `.lxfml` entry).
+///
+/// Uses the built-in colour table; see [`open_any_model_bytes_with`] to map colours from
+/// `LDConfig.ldr` and get an [`ImportReport`].
 pub fn open_lxf_bytes(bytes: &[u8], file: Option<&str>) -> Result<Model, ImportError> {
+    open_lxfml_bytes(&read_lxf_entry(bytes)?, file)
+}
+
+fn read_lxf_entry(bytes: &[u8]) -> Result<Vec<u8>, ImportError> {
     let lxfml_bytes = read_zip_entry(bytes, |name| {
         let norm = name.trim_start_matches("./");
         norm.eq_ignore_ascii_case("IMAGE100.LXFML")
     })?;
-    let lxfml_bytes = match lxfml_bytes {
-        Some(data) => data,
+    match lxfml_bytes {
+        Some(data) => Ok(data),
         None => read_zip_entry(bytes, |name| name.to_ascii_lowercase().ends_with(".lxfml"))?
-            .ok_or_else(|| ImportError::MissingEntry("IMAGE100.LXFML".to_owned()))?,
-    };
-    open_lxfml_bytes(&lxfml_bytes, file)
+            .ok_or_else(|| ImportError::MissingEntry("IMAGE100.LXFML".to_owned())),
+    }
 }
 
 /// Open a plain LDD `.lxfml` XML document into a flattened [`Model`].
+///
+/// Uses the built-in colour table; see [`open_any_model_bytes_with`] to map colours from
+/// `LDConfig.ldr` and get an [`ImportReport`].
 pub fn open_lxfml_bytes(bytes: &[u8], _file: Option<&str>) -> Result<Model, ImportError> {
+    parse_lxfml(bytes, &LddColorResolver::new(None)).map(|(model, _)| model)
+}
+
+/// Parse LXFML into a [`Model`], also returning the material IDs that had no LDraw colour.
+fn parse_lxfml(bytes: &[u8], colors: &LddColorResolver<'_>) -> Result<(Model, BTreeSet<u32>), ImportError> {
+    let mut unmapped = BTreeSet::new();
     let text = String::from_utf8_lossy(bytes);
     let xml = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
     if !xml.contains("<LXFML") && !xml.contains("<lxfml") {
@@ -324,9 +403,13 @@ pub fn open_lxfml_bytes(bytes: &[u8], _file: Option<&str>) -> Result<Model, Impo
                     } else {
                         format!("{trimmed}.dat")
                     };
-                    let color = find_xml_attr(attrs, "materials")
-                        .and_then(parse_primary_ldd_material)
-                        .map_or(ColorId::MAIN, ldd_material_to_ldraw_color);
+                    let color = match find_xml_attr(attrs, "materials").and_then(parse_primary_ldd_material) {
+                        None => ColorId::MAIN,
+                        Some(material) => colors.resolve(material).unwrap_or_else(|| {
+                            unmapped.insert(material);
+                            ColorId::MAIN
+                        }),
+                    };
                     current_part = Some((PartId::from(part_name.as_str()), color, false));
                 }
             }
@@ -344,7 +427,7 @@ pub fn open_lxfml_bytes(bytes: &[u8], _file: Option<&str>) -> Result<Model, Impo
         }
     }
 
-    Ok(model)
+    Ok((model, unmapped))
 }
 
 fn sniff_format(bytes: &[u8]) -> ModelFormat {
@@ -514,90 +597,165 @@ fn parse_ldd_transformation(s: &str) -> Result<Affine3A, ImportError> {
     ))
 }
 
-/// Map standard LDD material IDs to LDraw colour codes (`LDConfig.ldr`).
-/// Unknown material IDs fall back to `ColorId::MAIN` (`16`).
+/// LDD material ID → LDraw colour code map, built from the `// LEGOID <id> - <name>` comments that
+/// LDraw's `LDConfig.ldr` places on the line before each `0 !COLOUR` definition.
+///
+/// A comment may list several IDs (`// LEGOID 1 / 426 - White`); each maps to the colour that
+/// follows. The comment must be followed directly by its `!COLOUR` line (blank lines allowed).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LddColorMap {
+    by_material: HashMap<u32, ColorId>,
+}
+
+impl LddColorMap {
+    /// Build the map from raw `LDConfig.ldr` bytes (lossy UTF-8).
+    #[must_use]
+    pub fn from_ldconfig_bytes(bytes: &[u8]) -> Self {
+        Self::from_ldconfig_str(&String::from_utf8_lossy(bytes))
+    }
+
+    /// Build the map from `LDConfig.ldr` text.
+    #[must_use]
+    pub fn from_ldconfig_str(text: &str) -> Self {
+        let mut by_material = HashMap::new();
+        let mut pending: Vec<u32> = Vec::new();
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let body = trimmed.strip_prefix('0').map(str::trim_start);
+            if let Some(ids) = body.and_then(|b| b.strip_prefix("//")).and_then(parse_legoid_comment) {
+                pending = ids;
+                continue;
+            }
+            if let Some(code) = body.and_then(parse_colour_code)
+                && !pending.is_empty()
+            {
+                for id in pending.drain(..) {
+                    by_material.entry(id).or_insert(ColorId(code));
+                }
+            }
+            pending.clear();
+        }
+        Self { by_material }
+    }
+
+    /// The LDraw colour for an LDD material ID, if `LDConfig.ldr` names one.
+    #[must_use]
+    pub fn get(&self, material: u32) -> Option<ColorId> {
+        self.by_material.get(&material).copied()
+    }
+
+    /// Number of mapped material IDs.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.by_material.len()
+    }
+
+    /// `true` when `LDConfig.ldr` carried no usable `LEGOID` comments.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.by_material.is_empty()
+    }
+}
+
+/// Parse the text after `//` of a `LEGOID` comment into its material IDs.
+fn parse_legoid_comment(comment: &str) -> Option<Vec<u32>> {
+    let rest = comment.trim_start().strip_prefix("LEGOID")?;
+    let ids_part = rest.split(" - ").next().unwrap_or(rest);
+    let ids: Vec<u32> = ids_part
+        .split('/')
+        .filter_map(|tok| tok.trim().parse::<u32>().ok())
+        .collect();
+    (!ids.is_empty()).then_some(ids)
+}
+
+/// Parse the `CODE` value of a `!COLOUR ...` meta body (the text after the leading `0`).
+fn parse_colour_code(body: &str) -> Option<u32> {
+    let rest = body.strip_prefix("!COLOUR")?;
+    let mut tokens = rest.split_ascii_whitespace();
+    while let Some(tok) = tokens.next() {
+        if tok.eq_ignore_ascii_case("CODE") {
+            return tokens.next()?.parse().ok();
+        }
+    }
+    None
+}
+
+/// Resolves LDD material IDs: the `LDConfig.ldr` map first, then the built-in fallback table.
+struct LddColorResolver<'a> {
+    map: Option<&'a LddColorMap>,
+}
+
+impl<'a> LddColorResolver<'a> {
+    const fn new(map: Option<&'a LddColorMap>) -> Self {
+        Self { map }
+    }
+
+    fn resolve(&self, material: u32) -> Option<ColorId> {
+        self.map
+            .and_then(|m| m.get(material))
+            .or_else(|| ldd_material_fallback_color(material))
+    }
+}
+
+/// Built-in fallback for common LDD material IDs, used when no `LDConfig.ldr` is available or it
+/// does not name the material. Each entry matches the `LEGOID` comment on that colour in LDraw's
+/// `LDConfig.ldr`; prefer [`LddColorMap`] built from the user's library, which covers every colour.
 #[must_use]
-pub const fn ldd_material_to_ldraw_color(material: u32) -> ColorId {
+pub const fn ldd_material_fallback_color(material: u32) -> Option<ColorId> {
     let code = match material {
         1 => 15,    // White
-        2 => 7,     // Grey (Light Gray)
-        3 => 14,    // Light Yellow -> Yellow
-        4 => 12,    // Brick Red -> Light Red
-        5 => 28,    // Brick Yellow -> Dark Tan
-        6 => 2,     // Light Green -> Green
-        9 => 12,    // Light Reddish Violet -> Pink/Light Red
-        11 => 9,    // Pastel Blue -> Light Blue
-        18 => 92,   // Nougat -> Flesh
-        21 => 4,    // Bright Red -> Red
-        22 => 26,   // Medium Reddish Violet -> Magenta
-        23 => 1,    // Bright Blue -> Blue
-        24 => 14,   // Bright Yellow -> Yellow
-        25 => 6,    // Earth Orange -> Brown
+        3 => 18,    // Light Yellow
+        5 => 19,    // Tan
+        6 => 17,    // Light Green
+        9 => 13,    // Pink
+        21 => 4,    // Red
+        23 => 1,    // Blue
+        24 => 14,   // Yellow
         26 => 0,    // Black
-        27 => 8,    // Dark Grey -> Dark Gray
-        28 => 2,    // Dark Green -> Green
-        29 => 10,   // Medium Green -> Bright Green
+        28 => 2,    // Green
+        29 => 74,   // Medium Green
         37 => 10,   // Bright Green
         38 => 484,  // Dark Orange
-        40 => 47,   // Transparent -> Trans-Clear
-        41 => 36,   // Tr. Red
-        42 => 33,   // Tr. Light Blue -> Trans-Light Blue
-        43 => 41,   // Tr. Blue -> Trans-Medium Blue
-        44 => 46,   // Tr. Yellow
-        45 => 42,   // Tr. Fluore. Blue -> Trans-Neon Green / Light Blue
-        47 => 57,   // Tr. Fluore. Reddish Orange -> Trans-Neon Orange
-        48 => 34,   // Tr. Green
-        49 => 42,   // Tr. Fluore. Green -> Trans-Neon Green
+        40 => 47,   // Trans Clear
+        41 => 36,   // Trans Red
+        42 => 43,   // Trans Light Blue
+        43 => 33,   // Trans Dark Blue
+        44 => 46,   // Trans Yellow
+        45 => 9,    // Light Blue
+        47 => 38,   // Trans Neon Orange
+        48 => 34,   // Trans Green
         102 => 73,  // Medium Blue
-        106 => 25,  // Bright Orange -> Orange
-        107 => 3,   // Bright Bluish Green -> Dark Turquoise
-        111 => 40,  // Tr. Brown -> Trans-Black
-        113 => 37,  // Tr. Medium Reddish Violet -> Trans-Dark Pink
-        119 => 27,  // Br. Yellowish Green -> Lime
-        124 => 26,  // Bright Reddish Violet -> Magenta
-        126 => 52,  // Tr. Bright Bluish Violet -> Trans-Purple
-        131 => 383, // Silver -> Chrome Silver
-        135 => 379, // Sand Blue
-        138 => 19,  // Sand Yellow -> Tan
-        140 => 288, // Earth Green -> Dark Green
-        141 => 288, // Earth Green -> Dark Green
-        143 => 43,  // Tr. Fluore. Blue -> Trans-Very Lt Blue
-        148 => 87,  // Metallic Dark Grey -> Metallic Dark Gray
+        106 => 25,  // Orange
+        119 => 27,  // Lime
+        124 => 26,  // Magenta
+        138 => 28,  // Dark Tan
+        140 => 272, // Dark Blue
+        141 => 288, // Dark Green
+        143 => 41,  // Trans Medium Blue
         151 => 378, // Sand Green
-        154 => 320, // New Dark Red -> Dark Red
-        182 => 57,  // Tr. Bright Orange -> Trans-Orange
-        191 => 191, // Flame Yellowish Orange -> Bright Light Orange
+        154 => 320, // Dark Red
         192 => 70,  // Reddish Brown
-        194 => 71,  // Medium Stone Grey -> Light Bluish Gray
-        199 => 72,  // Dark Stone Grey -> Dark Bluish Gray
-        208 => 151, // Light Stone Grey -> Very Light Bluish Gray
-        212 => 212, // Light Royal Blue -> Bright Light Blue
-        221 => 29,  // Bright Purple -> Bright Pink
-        222 => 13,  // Light Purple -> Pink
-        226 => 226, // Cool Yellow -> Bright Light Yellow
-        268 => 85,  // Medium Lilac -> Dark Purple
-        283 => 78,  // Light Nougat -> Light Flesh
-        294 => 294, // Phosph. Green -> Glow In Dark Trans
-        297 => 297, // Warm Gold -> Pearl Gold
+        194 => 71,  // Light Bluish Grey
+        199 => 72,  // Dark Bluish Grey
+        221 => 5,   // Dark Pink
+        222 => 29,  // Bright Pink
+        226 => 226, // Bright Light Yellow
         308 => 308, // Dark Brown
-        309 => 383, // Silver Metallic -> Chrome Silver
-        310 => 334, // Gold Metallic -> Chrome Gold
-        311 => 35,  // Tr. Bright Green -> Trans-Bright Green
-        312 => 84,  // Medium Nougat -> Medium Dark Flesh
-        315 => 179, // Silver Metallic -> Flat Silver
-        316 => 148, // Titanium Metallic -> Pearl Dark Gray
-        321 => 321, // Dark Azur
-        322 => 322, // Medium Azur
-        323 => 323, // Aqua -> Light Aqua
-        324 => 30,  // Medium Lavender
-        325 => 31,  // Lavender
-        326 => 326, // Spring Yellowish Green -> Yellowish Green
-        329 => 47,  // Glow in Dark White -> White/Trans-Clear
-        330 => 330, // Olive Green
-        353 => 353, // Vibrant Coral -> Coral
-        _ => 16,    // Fallback to ColorId::MAIN
+        _ => return None,
     };
-    ColorId(code)
+    Some(ColorId(code))
+}
+
+/// [`ldd_material_fallback_color`], with unknown material IDs mapped to `ColorId::MAIN` (`16`).
+#[must_use]
+pub const fn ldd_material_to_ldraw_color(material: u32) -> ColorId {
+    match ldd_material_fallback_color(material) {
+        Some(color) => color,
+        None => ColorId::MAIN,
+    }
 }
 
 #[cfg(test)]
@@ -721,6 +879,101 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// Synthetic `LDConfig.ldr` excerpt in LDraw's layout: a `LEGOID` comment before each colour.
+    const LDCONFIG_SNIPPET: &str = "\
+0 LDraw Colour Configuration File
+0 // LDraw Solid Colours
+0                              // LEGOID  26 - Black
+0 !COLOUR Black                CODE   0   VALUE #1B2A34   EDGE #808080
+0                              // LEGOID 140 - Earth Blue
+0 !COLOUR Dark_Blue            CODE 272   VALUE #0A3463   EDGE #333333
+0                              // LEGOID   1 / 426 - White
+
+0 !COLOUR White                CODE  15   VALUE #FFFFFF   EDGE #808080
+0                              // LEGOID 999 - Orphan comment
+0 // a different comment breaks the pairing
+0 !COLOUR Unpaired             CODE 500   VALUE #123456   EDGE #333333
+0 !COLOUR No_Legoid            CODE 501   VALUE #654321   EDGE #333333
+";
+
+    #[test]
+    fn ldd_color_map_reads_legoid_comments() {
+        let map = LddColorMap::from_ldconfig_str(LDCONFIG_SNIPPET);
+        assert_eq!(map.get(26), Some(ColorId(0)));
+        assert_eq!(map.get(140), Some(ColorId(272)));
+        assert_eq!(map.get(1), Some(ColorId(15)));
+        assert_eq!(map.get(426), Some(ColorId(15)));
+        assert_eq!(
+            map.get(999),
+            None,
+            "a comment not directly before !COLOUR must not pair"
+        );
+        assert_eq!(map.len(), 4);
+        assert!(LddColorMap::from_ldconfig_str("0 !COLOUR Black CODE 0 VALUE #000000 EDGE #333333\n").is_empty());
+    }
+
+    #[test]
+    fn lxfml_import_uses_ldconfig_map_and_reports_unmapped_materials() {
+        let lxfml = r#"<LXFML>
+  <Part designID="3001" materials="140"><Bone transformation="1,0,0,0,1,0,0,0,1,0,0,0"/></Part>
+  <Part designID="3001" materials="426"><Bone transformation="1,0,0,0,1,0,0,0,1,0.8,0,0"/></Part>
+  <Part designID="3001" materials="21"><Bone transformation="1,0,0,0,1,0,0,0,1,1.6,0,0"/></Part>
+  <Part designID="3001" materials="7777"><Bone transformation="1,0,0,0,1,0,0,0,1,2.4,0,0"/></Part>
+</LXFML>"#;
+        let map = LddColorMap::from_ldconfig_str(LDCONFIG_SNIPPET);
+        let opts = ImportOptions { ldd_colors: Some(&map) };
+        let (model, fmt, report) = open_any_model_bytes_with(lxfml.as_bytes(), Some("a.lxfml"), &opts).unwrap();
+        assert_eq!(fmt, ModelFormat::Lxfml);
+        let colors: Vec<ColorId> = model.placements().iter().map(|p| p.color).collect();
+        // 140 and 426 come from LDConfig; 21 is not in the snippet so the fallback table supplies it.
+        assert_eq!(colors, [ColorId(272), ColorId(15), ColorId(4), ColorId::MAIN]);
+        assert_eq!(report.unmapped_ldd_materials, [7777]);
+        assert!(report.summary().contains("7777"), "{}", report.summary());
+
+        // Without LDConfig the fallback table is used; 426 is not in it.
+        let (_, _, report) =
+            open_any_model_bytes_with(lxfml.as_bytes(), Some("a.lxfml"), &ImportOptions::default()).unwrap();
+        assert_eq!(report.unmapped_ldd_materials, [426, 7777]);
+
+        // An LDConfig without LEGOID comments is reported.
+        let empty = LddColorMap::default();
+        let opts = ImportOptions {
+            ldd_colors: Some(&empty),
+        };
+        let (_, _, report) = open_any_model_bytes_with(lxfml.as_bytes(), Some("a.lxfml"), &opts).unwrap();
+        assert!(report.summary().contains("LEGOID"), "{}", report.summary());
+    }
+
+    #[test]
+    fn ldd_fallback_table_corrected_entries() {
+        // Each pair was wrong in the earlier hand table; values match LDConfig.ldr LEGOID comments.
+        for (material, code) in [
+            (5, 19),
+            (138, 28),
+            (140, 272),
+            (221, 5),
+            (222, 29),
+            (9, 13),
+            (6, 17),
+            (3, 18),
+            (29, 74),
+            (42, 43),
+            (43, 33),
+            (143, 41),
+            (45, 9),
+            (47, 38),
+        ] {
+            assert_eq!(
+                ldd_material_fallback_color(material),
+                Some(ColorId(code)),
+                "LDD material {material}"
+            );
+            assert_eq!(ldd_material_to_ldraw_color(material), ColorId(code));
+        }
+        assert_eq!(ldd_material_fallback_color(123_456), None);
+        assert_eq!(ldd_material_to_ldraw_color(123_456), ColorId::MAIN);
     }
 
     #[test]

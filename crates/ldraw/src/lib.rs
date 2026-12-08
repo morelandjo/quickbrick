@@ -38,8 +38,9 @@ pub use flatten::{
     line_color_for_placement,
 };
 pub use import::{
-    ImportError, ModelFormat, extract_studio_io_custom_parts, ldd_material_to_ldraw_color, open_any_model_bytes,
-    open_lxf_bytes, open_lxfml_bytes, open_studio_io_bytes,
+    ImportError, ImportOptions, ImportReport, LddColorMap, ModelFormat, detect_model_format,
+    extract_studio_io_custom_parts, ldd_material_fallback_color, ldd_material_to_ldraw_color, open_any_model_bytes,
+    open_any_model_bytes_with, open_lxf_bytes, open_lxfml_bytes, open_studio_io_bytes,
 };
 pub use library::{
     LibraryError, LibrarySource, PartEntry, PartIndex, PartKind, SHADOW_ZIP_NAME, ShadowLibrary,
