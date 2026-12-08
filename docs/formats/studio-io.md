@@ -31,9 +31,15 @@ archives include:
    MPD loader (`open_model_bytes`), which strips UTF-8 BOMs and recursively flattens `0 FILE`
    submodel blocks into placements.
 4. For any part ID referenced by `model.ldr` that is not present in the installed LDraw library
-   (including Studio `bl_<id>.dat` BrickLink-prefixed parts), scan `model2.ldr` for a matching
-   `0 FILE <id>.dat` block, normalise Studio's `-1` inherited colour code to LDraw `16` (or `24`
-   for edge lines), and resolve its geometry via an in-memory overlay resolver.
+   (including Studio `bl_<id>.dat` BrickLink-prefixed parts), find its geometry and resolve it via
+   an in-memory overlay resolver:
+   - First look for a geometry `0 FILE <id>.dat` block embedded in `model.ldr` itself. It uses
+     standard LDraw colour codes, so it is used unchanged.
+   - Otherwise scan `model2.ldr` for a matching `0 FILE <id>.dat` block (the `0 FILE` keyword is
+     matched case-insensitively, since `0 File` occurs). Studio's `-1` inherited colour code becomes
+     LDraw `16` (or `24` for edge lines). Explicit, non-negative colour codes in `model2.ldr` follow
+     Stud.io's own numbering; there is no published mapping to LDraw, so they are kept unchanged and
+     the import report names each part that uses them, because its colours may be wrong.
 5. On desktop `File > Open`, treat `.io` files as **imported documents**: do not overwrite the
    original `.io` archive on `Save`, because it contains non-LDraw entries (`model.ins`,
    `thumbnail.png`, etc.). Instead, prompt `Save As` to `.mpd` when the user saves changes.

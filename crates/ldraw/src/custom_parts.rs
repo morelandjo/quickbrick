@@ -7,7 +7,7 @@
 //! [`crate::OverlayResolver`] and written back with [`crate::save_model_mpd_with_custom_parts`].
 
 use crate::ast::{Document, normalise_part_key};
-use crate::import::{ImportError, ModelFormat, extract_studio_io_custom_parts, open_any_model_bytes};
+use crate::import::{ImportError, ModelFormat, extract_studio_io_custom_parts_with_report, open_any_model_bytes};
 use crate::model_io::extract_mpd_custom_parts;
 use quickbrick_core::Model;
 use std::collections::HashMap;
@@ -27,6 +27,17 @@ pub fn collect_custom_parts(
     model: &Model,
     is_library_part: impl Fn(&str) -> bool,
 ) -> CustomParts {
+    collect_custom_parts_with_report(bytes, format, model, is_library_part).0
+}
+
+/// [`collect_custom_parts`], also returning import warnings (for example `.io` custom parts whose
+/// `model2.ldr` colour codes may not match LDraw numbering).
+pub fn collect_custom_parts_with_report(
+    bytes: &[u8],
+    format: ModelFormat,
+    model: &Model,
+    is_library_part: impl Fn(&str) -> bool,
+) -> (CustomParts, Vec<String>) {
     match format {
         ModelFormat::StudioIo => {
             let mut missing: Vec<String> = Vec::new();
@@ -37,13 +48,13 @@ pub fn collect_custom_parts(
                 }
             }
             if missing.is_empty() {
-                CustomParts::new()
+                (CustomParts::new(), Vec::new())
             } else {
-                extract_studio_io_custom_parts(bytes, &missing)
+                extract_studio_io_custom_parts_with_report(bytes, &missing)
             }
         }
-        ModelFormat::Mpd | ModelFormat::Ldr => extract_mpd_custom_parts(bytes),
-        ModelFormat::Lxf | ModelFormat::Lxfml => CustomParts::new(),
+        ModelFormat::Mpd | ModelFormat::Ldr => (extract_mpd_custom_parts(bytes), Vec::new()),
+        ModelFormat::Lxf | ModelFormat::Lxfml => (CustomParts::new(), Vec::new()),
     }
 }
 

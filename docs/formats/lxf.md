@@ -1,6 +1,15 @@
 # LDD Exchange Format (`.lxf`, `.lxfml`)
 
-Status: read-only import specification for `quickbrick-ldraw`.
+Status: read-only import specification for `quickbrick-ldraw`. **LDD import is experimental.**
+
+## Known limitations
+
+- **No per-part origin offsets.** LDD and LDraw put the origin of some parts in different places.
+  The importer applies no per-part correction, so those parts land offset or rotated.
+- **Design IDs map straight to `<designID>.dat`.** LDD design IDs and LDraw part numbers usually
+  agree but not always; there is no renaming table, so some parts do not resolve.
+- Every LDD import adds an "experimental" warning to its import report, and, when the caller passes
+  a library lookup, the number of distinct part IDs that did not resolve in the library.
 
 ## Sources and clean-room statement
 
@@ -33,12 +42,31 @@ used, and no GPL code was copied. See [../../CLEAN_ROOM.md](../../CLEAN_ROOM.md)
   - `designID`: numeric/alphanumeric part identifier, mapped to `<designID>.dat` (trimmed,
     lowercased if needed when resolving against the LDraw library).
   - `materials`: comma-separated material IDs (entries may carry `:0` decoration suffixes such as
-    `199:0`). The first non-zero primary material ID is mapped to an LDraw `ColorId` via a static
-    lookup table (unknown IDs fall back to `ColorId::MAIN` / `16`).
+    `199:0`). The first non-zero primary material ID is mapped to an LDraw `ColorId` (see
+    [Colour mapping](#colour-mapping)).
 - Each child `<Bone>` element carries a `transformation` attribute containing 12 comma-separated
   floating-point numbers:
   - First 9 values: column-major 3×3 rotation matrix `M_ldd` (3 columns of 3 floats).
   - Last 3 values: translation `(tx, ty, tz)` in **centimetres**.
+
+## Colour mapping
+
+LDraw's own `LDConfig.ldr` records the LDD material ID of most colours in a comment on the line
+before the colour definition:
+
+```
+0                              // LEGOID  26 - Black
+0 !COLOUR Black                CODE   0   VALUE #1B2A34   EDGE #808080
+0                              // LEGOID   1 / 426 - White
+```
+
+- The importer builds its material → colour map at runtime from these comments in the user's
+  installed library (`LddColorMap::from_ldconfig_bytes`). A comment may list several IDs separated
+  by `/`; it pairs only with the `!COLOUR` line directly after it.
+- Materials the library's `LDConfig.ldr` does not name fall back to a small built-in table of
+  common colours, whose entries match those same comments.
+- Any material still unmapped is imported as colour `16` and listed in the import report. If
+  `LDConfig.ldr` has no `LEGOID` comments at all, the report says so.
 
 ## Coordinate conversion (LDD → LDraw)
 

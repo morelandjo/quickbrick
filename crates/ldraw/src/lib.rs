@@ -27,7 +27,9 @@ pub use color_catalog::{
     PartColorCatalog, REBRICKABLE_COLORS_CSV_GZ_URL, REBRICKABLE_ELEMENTS_CSV_GZ_URL, default_color_catalog_path,
     download_rebrickable_catalog,
 };
-pub use custom_parts::{CustomParts, collect_custom_parts, open_any_model_with_custom_parts};
+pub use custom_parts::{
+    CustomParts, collect_custom_parts, collect_custom_parts_with_report, open_any_model_with_custom_parts,
+};
 pub use download::{
     DownloadError, DownloadProgress, DownloadResult, LDCAD_SHADOW_ZIP_URL, LDRAW_COMPLETE_ZIP_URL,
     LDRAW_UNOFFICIAL_ZIP_URL, download_ldraw_library, download_shadow_library, download_zip_resumable,
@@ -40,8 +42,10 @@ pub use flatten::{
     line_color_for_placement,
 };
 pub use import::{
-    ImportError, ModelFormat, extract_studio_io_custom_parts, ldd_material_to_ldraw_color, open_any_model_bytes,
-    open_lxf_bytes, open_lxfml_bytes, open_studio_io_bytes,
+    ImportError, ImportOptions, ImportReport, LddColorMap, ModelFormat, detect_model_format,
+    extract_studio_io_custom_parts, extract_studio_io_custom_parts_with_report, ldd_material_fallback_color,
+    ldd_material_to_ldraw_color, open_any_model_bytes, open_any_model_bytes_with, open_lxf_bytes, open_lxfml_bytes,
+    open_studio_io_bytes,
 };
 pub use library::{
     LibraryError, LibrarySource, PartEntry, PartIndex, PartKind, SHADOW_ZIP_NAME, ShadowLibrary,
