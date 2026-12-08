@@ -32,7 +32,7 @@ OPTIONS:
     --key-strength <F>      Key light multiplier (default: 1.0)
     --light-angle <DEG>     Key light horizontal azimuth in degrees (default: 38)
     --light-height <DEG>    Key light elevation in degrees (default: 50)
-    --shadow-softness <F>   Key light angular softness 0.0..0.45 (default: 0.18)
+    --shadow-softness <F>   Key light angular softness 0.0..0.5 (default: 0.18)
     --ambient <F>           Studio environment / fill multiplier (default: 0.85)
     --no-floor              Disable the studio floor plane
     --library <PATH>        Path to an LDraw library directory or complete.zip
@@ -440,13 +440,37 @@ fn parse_f32_flag(val: Option<&String>, flag: &str) -> Result<f32, String> {
 
 fn parse_hex_rgb(val: &str) -> Result<[u8; 3], String> {
     let hex = val.trim().strip_prefix('#').unwrap_or(val.trim());
-    if hex.len() != 6 {
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(format!(
-            "--bg-color: expected 6-digit hex colour like #E1E4E9, got '{val}'"
+            "--bg-color: expected 6 ASCII hex digits like #E1E4E9, got '{val}'"
         ));
     }
     let r = u8::from_str_radix(&hex[0..2], 16).map_err(|_| format!("--bg-color: invalid hex '{val}'"))?;
     let g = u8::from_str_radix(&hex[2..4], 16).map_err(|_| format!("--bg-color: invalid hex '{val}'"))?;
     let b = u8::from_str_radix(&hex[4..6], 16).map_err(|_| format!("--bg-color: invalid hex '{val}'"))?;
     Ok([r, g, b])
+}
+
+#[cfg(test)]
+mod hex_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    use super::parse_hex_rgb;
+
+    #[test]
+    fn valid_hex() {
+        assert_eq!(parse_hex_rgb("#E1E4E9").unwrap(), [0xE1, 0xE4, 0xE9]);
+        assert_eq!(parse_hex_rgb("00ff10").unwrap(), [0, 255, 16]);
+    }
+
+    #[test]
+    fn non_ascii_is_error() {
+        assert!(parse_hex_rgb("#ééé").is_err());
+    }
+
+    #[test]
+    fn wrong_length_or_digits_is_error() {
+        assert!(parse_hex_rgb("#fff").is_err());
+        assert!(parse_hex_rgb("#1234567").is_err());
+        assert!(parse_hex_rgb("#gggggg").is_err());
+    }
 }
