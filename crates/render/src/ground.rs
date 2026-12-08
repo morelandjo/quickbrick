@@ -75,7 +75,9 @@ impl GroundConfig {
         let half_x = (((max.x - min.x).max(0.0) * 0.5) / step).ceil() as i32;
         let half_z = (((max.z - min.z).max(0.0) * 0.5) / step).ceil() as i32;
         let major = self.major_every.max(1);
-        let raw = half_x.max(half_z).saturating_add(OVERFLOW_STUDS);
+        // Clamp before rounding: infinite bounds cast to `i32::MAX`, and `raw + major - 1` would
+        // overflow. NaN extents cast to 0 and fall back to the default minimum.
+        let raw = half_x.max(half_z).saturating_add(OVERFLOW_STUDS).min(MAX_HALF_STUDS);
         let rounded = ((raw + major - 1) / major) * major;
         rounded.clamp(DEFAULT_HALF_STUDS, MAX_HALF_STUDS)
     }
@@ -211,6 +213,20 @@ mod tests {
         cfg.grow_to_fit(Some((Vec3::new(-2000.0, -96.0, -20.0), Vec3::new(2000.0, 124.0, 20.0))));
         assert_eq!(cfg.y_level, 24.0);
         assert!(cfg.half_studs >= 100 + OVERFLOW_STUDS);
+
+        // Non-finite bounds neither overflow nor move the height on an edit.
+        let mut odd = GroundConfig::default();
+        odd.grow_to_fit(Some((Vec3::splat(f32::NEG_INFINITY), Vec3::splat(f32::INFINITY))));
+        assert_eq!(odd.half_studs, MAX_HALF_STUDS);
+        assert_eq!(odd.y_level, 24.0);
+        let mut odd = GroundConfig::default();
+        odd.follow_model_bounds(Some((Vec3::splat(f32::NEG_INFINITY), Vec3::splat(f32::INFINITY))));
+        assert_eq!(odd.half_studs, MAX_HALF_STUDS);
+        let mut odd = GroundConfig::default();
+        odd.grow_to_fit(Some((Vec3::splat(f32::NAN), Vec3::splat(f32::NAN))));
+        assert_eq!(odd.half_studs, DEFAULT_HALF_STUDS);
+        odd.follow_model_bounds(Some((Vec3::new(f32::NAN, 0.0, 0.0), Vec3::new(10.0, 24.0, f32::NAN))));
+        assert_eq!(odd.half_studs, DEFAULT_HALF_STUDS);
 
         // Explicit small half_studs for exact vertex-count verification.
         cfg.half_studs = 4;
