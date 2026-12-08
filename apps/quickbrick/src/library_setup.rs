@@ -12,6 +12,7 @@ use quickbrick_ldraw::{
     default_custom_parts_dir, default_unofficial_library_path, default_user_library_dir, default_user_library_path,
     download_zip_resumable_cancellable,
 };
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -75,12 +76,23 @@ pub struct LibrarySetup {
     extra_libraries_dirty: bool,
     /// The user clicked "Re-download" and has not yet confirmed or backed out.
     confirm_redownload: bool,
+    /// The user clicked "Remove" for `ldrawunf.zip` and has not yet confirmed or backed out.
+    confirm_remove_unofficial: bool,
+    /// Picked `.dat` files waiting for the user to confirm overwriting existing custom parts.
+    pending_import: Option<Vec<PathBuf>>,
+    /// Outcome of the last part import (replaced files, official-name collisions, failures).
+    import_notice: Option<String>,
+    /// Lowercase ids of parts in the loaded library that win over a custom part of the same name
+    /// (the custom-parts folder's own files are excluded). Snapshot taken when a library loads.
+    shadowing_ids: HashSet<String>,
 }
 
 impl LibrarySetup {
     pub fn open_window(&mut self) {
         self.window_open = true;
         self.confirm_redownload = false;
+        self.confirm_remove_unofficial = false;
+        self.pending_import = None;
     }
 
     /// Record which library the app has loaded, shown in the dialog.
@@ -164,6 +176,7 @@ impl LibrarySetup {
                     SetupEvent::Ready(loaded) => {
                         self.status = LibrarySetupStatus::Idle;
                         self.window_open = false;
+                        self.shadowing_ids = snapshot_shadowing_ids(&loaded.index, &Self::default_custom_dir());
                         ready = Some(*loaded);
                         finished = true;
                     }
@@ -308,6 +321,17 @@ impl LibrarySetup {
     fn reload_current_library(&mut self, egui_ctx: egui::Context) {
         if let Some(primary) = self.loaded_path.clone() {
             self.start_load_path(primary, egui_ctx);
+        }
+    }
+
+    /// Copy `files` into the custom parts folder, record a notice for replaced files, official-name
+    /// collisions and failures, and reload the library if anything was copied.
+    fn run_import(&mut self, files: &[PathBuf], custom_dir: &Path, egui_ctx: &egui::Context) {
+        let outcome = import_dat_files(files, custom_dir);
+        let collisions = official_collisions(&self.shadowing_ids, &outcome.copied);
+        self.import_notice = outcome.notice(&collisions);
+        if !outcome.copied.is_empty() {
+            self.reload_current_library(egui_ctx.clone());
         }
     }
 
@@ -479,15 +503,30 @@ impl LibrarySetup {
                 self.start_download_unofficial(egui_ctx.clone());
             }
             if unf_installed
+                && !self.confirm_remove_unofficial
                 && ui
                     .small_button("Remove")
                     .on_hover_text("Delete local ldrawunf.zip and reload")
                     .clicked()
             {
-                let _ = fs::remove_file(&unf_path);
-                self.reload_current_library(egui_ctx.clone());
+                self.confirm_remove_unofficial = true;
             }
         });
+        if !unf_installed {
+            self.confirm_remove_unofficial = false;
+        } else if self.confirm_remove_unofficial {
+            ui.label(format!("This deletes {} and reloads the library.", unf_path.display()));
+            ui.horizontal(|ui| {
+                if ui.button("Confirm remove").clicked() {
+                    let _ = fs::remove_file(&unf_path);
+                    self.confirm_remove_unofficial = false;
+                    self.reload_current_library(egui_ctx.clone());
+                }
+                if ui.button("Keep").clicked() {
+                    self.confirm_remove_unofficial = false;
+                }
+            });
+        }
         ui.small(if unf_installed {
             format!("Unofficial parts installed at {}", unf_path.display())
         } else {
@@ -508,19 +547,11 @@ impl LibrarySetup {
                     .add_filter("LDraw Part (*.dat)", &["dat"])
                     .pick_files()
                 && !files.is_empty()
-                && fs::create_dir_all(&custom_dir).is_ok()
             {
-                let mut copied = false;
-                for src in files {
-                    if let Some(name) = src.file_name() {
-                        let dest = custom_dir.join(name);
-                        if fs::copy(&src, &dest).is_ok() {
-                            copied = true;
-                        }
-                    }
-                }
-                if copied {
-                    self.reload_current_library(egui_ctx.clone());
+                if existing_destinations(&files, &custom_dir).is_empty() {
+                    self.run_import(&files, &custom_dir, egui_ctx);
+                } else {
+                    self.pending_import = Some(files);
                 }
             }
             if ui
@@ -553,6 +584,30 @@ impl LibrarySetup {
                 self.reload_current_library(egui_ctx.clone());
             }
         });
+        if let Some(files) = self.pending_import.clone() {
+            let names = existing_destinations(&files, &custom_dir).join(", ");
+            ui.colored_label(
+                egui::Color32::from_rgb(235, 180, 80),
+                format!("{names} already exists in the custom parts folder and will be replaced."),
+            );
+            ui.horizontal(|ui| {
+                if ui.button("Confirm overwrite").clicked() {
+                    self.pending_import = None;
+                    self.run_import(&files, &custom_dir, egui_ctx);
+                }
+                if ui.button("Cancel import").clicked() {
+                    self.pending_import = None;
+                }
+            });
+        }
+        if let Some(notice) = self.import_notice.clone() {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(egui::Color32::from_rgb(235, 180, 80), notice);
+                if ui.small_button("Dismiss").clicked() {
+                    self.import_notice = None;
+                }
+            });
+        }
         ui.small(format!("Custom parts folder: {}", custom_dir.display()));
 
         if !self.extra_libraries.is_empty() {
@@ -670,6 +725,104 @@ pub fn write_remembered_path(file: &Path, path: &Path) -> io::Result<()> {
     fs::write(file, format!("{text}\n"))
 }
 
+/// Result of copying `.dat` files into the custom parts folder.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ImportOutcome {
+    /// File names copied (including ones that replaced an existing file).
+    copied: Vec<String>,
+    /// File names that replaced an existing file.
+    replaced: Vec<String>,
+    /// File names that could not be copied.
+    failed: Vec<String>,
+}
+
+impl ImportOutcome {
+    /// Message for the user, or `None` when nothing needs their attention.
+    fn notice(&self, collisions: &[String]) -> Option<String> {
+        let mut parts = Vec::new();
+        if !self.replaced.is_empty() {
+            parts.push(format!("Replaced existing custom part: {}.", self.replaced.join(", ")));
+        }
+        if !collisions.is_empty() {
+            parts.push(format!(
+                "Warning: {} already exists in the loaded library, and the library part takes precedence \
+                 over a custom part of the same name, so your file will be ignored. Rename the file to use it.",
+                collisions.join(", ")
+            ));
+        }
+        if !self.failed.is_empty() {
+            parts.push(format!("Could not import: {}.", self.failed.join(", ")));
+        }
+        (!parts.is_empty()).then(|| parts.join(" "))
+    }
+}
+
+/// File names among `files` that already exist in `custom_dir` (so importing would replace them).
+fn existing_destinations(files: &[PathBuf], custom_dir: &Path) -> Vec<String> {
+    files
+        .iter()
+        .filter_map(|f| f.file_name())
+        .filter(|name| custom_dir.join(name).exists())
+        .map(|name| name.to_string_lossy().into_owned())
+        .collect()
+}
+
+/// Copy `files` into `custom_dir` (created if missing), overwriting same-named files.
+fn import_dat_files(files: &[PathBuf], custom_dir: &Path) -> ImportOutcome {
+    let mut outcome = ImportOutcome::default();
+    if fs::create_dir_all(custom_dir).is_err() {
+        outcome.failed = files
+            .iter()
+            .filter_map(|f| f.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .collect();
+        return outcome;
+    }
+    for src in files {
+        let Some(name) = src.file_name() else { continue };
+        let label = name.to_string_lossy().into_owned();
+        let dest = custom_dir.join(name);
+        let existed = dest.exists();
+        if fs::copy(src, &dest).is_ok() {
+            if existed {
+                outcome.replaced.push(label.clone());
+            }
+            outcome.copied.push(label);
+        } else {
+            outcome.failed.push(label);
+        }
+    }
+    outcome
+}
+
+/// Ids of loaded parts that would shadow a custom part of the same name: every indexed id except
+/// those that are the custom parts folder's own files.
+fn snapshot_shadowing_ids(index: &PartIndex, custom_dir: &Path) -> HashSet<String> {
+    let own: HashSet<String> = fs::read_dir(custom_dir)
+        .map(|rd| {
+            rd.filter_map(Result::ok)
+                .map(|e| e.file_name().to_string_lossy().to_ascii_lowercase())
+                .collect()
+        })
+        .unwrap_or_default();
+    index
+        .entries()
+        .iter()
+        .map(|e| e.id.as_str().to_owned())
+        .filter(|id| !own.contains(id))
+        .collect()
+}
+
+/// Imported file names that match an id in `shadowing_ids` (case-insensitive), so the library
+/// part wins and the imported file is ignored.
+fn official_collisions(shadowing_ids: &HashSet<String>, names: &[String]) -> Vec<String> {
+    names
+        .iter()
+        .filter(|n| shadowing_ids.contains(&n.to_ascii_lowercase()))
+        .cloned()
+        .collect()
+}
+
 fn bytes_to_mib(bytes: u64) -> f64 {
     bytes as f64 / (1024.0 * 1024.0)
 }
@@ -743,6 +896,64 @@ mod tests {
         fs::write(&file, "  \n").unwrap();
         assert_eq!(read_remembered_path(&file), None);
 
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("quickbrick-libsetup-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn official_collisions_match_case_insensitively() {
+        let ids: HashSet<String> = ["3001.dat".to_owned()].into();
+        let names = vec!["3001.DAT".to_owned(), "mine.dat".to_owned()];
+        assert_eq!(official_collisions(&ids, &names), vec!["3001.DAT".to_owned()]);
+        assert!(official_collisions(&ids, &["mine.dat".to_owned()]).is_empty());
+    }
+
+    #[test]
+    fn import_reports_replaced_files_and_collision_warning() {
+        let dir = scratch("import");
+        let src = dir.join("src");
+        let custom = dir.join("custom");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&custom).unwrap();
+        fs::write(src.join("a.dat"), "0 A\n").unwrap();
+        fs::write(src.join("3001.dat"), "0 B\n").unwrap();
+        fs::write(custom.join("a.dat"), "0 old\n").unwrap();
+        let files = vec![src.join("a.dat"), src.join("3001.dat")];
+
+        assert_eq!(existing_destinations(&files, &custom), vec!["a.dat".to_owned()]);
+        let outcome = import_dat_files(&files, &custom);
+        assert_eq!(outcome.replaced, vec!["a.dat".to_owned()]);
+        assert_eq!(fs::read_to_string(custom.join("a.dat")).unwrap(), "0 A\n");
+
+        let ids: HashSet<String> = ["3001.dat".to_owned()].into();
+        let collisions = official_collisions(&ids, &outcome.copied);
+        let notice = outcome.notice(&collisions).unwrap();
+        assert!(notice.contains("Replaced existing custom part: a.dat"));
+        assert!(notice.contains("3001.dat") && notice.contains("takes precedence"));
+        assert!(ImportOutcome::default().notice(&[]).is_none());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn snapshot_excludes_custom_folders_own_files() {
+        let dir = scratch("snapshot");
+        let lib = dir.join("lib");
+        let custom = dir.join("custom");
+        fs::create_dir_all(lib.join("parts")).unwrap();
+        fs::create_dir_all(&custom).unwrap();
+        fs::write(lib.join("parts/3001.dat"), "0 Brick\n").unwrap();
+        fs::write(lib.join("parts/3002.dat"), "0 Brick\n").unwrap();
+        fs::write(custom.join("3002.dat"), "0 mine\n").unwrap();
+        let index = PartIndex::build(LibrarySource::Folder(lib)).unwrap();
+        let ids = snapshot_shadowing_ids(&index, &custom);
+        assert!(ids.contains("3001.dat"));
+        assert!(!ids.contains("3002.dat"));
         fs::remove_dir_all(&dir).unwrap();
     }
 
