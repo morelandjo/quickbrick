@@ -16,5 +16,6 @@ RFC. Small features and bug fixes do not need one.
 | RFC | Title | Status |
 |---|---|---|
 | [0001](0001-mvp-document-model.md) | MVP document model (D1–D4) | accepted |
+| [0002](0002-offline-photoreal-renderer.md) | M11 offline & photoreal path-tracing renderer | draft |
 
 Likely next topics: the native `.qbk` format, the part-ID mapping source, the offline renderer.

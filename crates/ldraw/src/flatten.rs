@@ -14,9 +14,10 @@ pub enum StudDetail {
     /// Expand official `stud*.dat` primitives in full.
     #[default]
     Full,
-    /// Replace male `stud*.dat` primitives with a low-poly 6-sided prism (16 triangles, no edges).
+    /// Replace standard studs ([`quickbrick_core::is_standard_stud`]) with a low-poly 6-sided prism
+    /// (16 triangles, no edges).
     Simplified,
-    /// Omit male `stud*.dat` geometry completely (0 triangles, 0 edges).
+    /// Omit standard stud geometry completely (0 triangles, 0 edges).
     Omitted,
 }
 
@@ -63,6 +64,8 @@ pub struct FlattenedOptionalLine {
 /// A sub-file or primitive reference encountered during flattening, with its composed transform.
 ///
 /// Preserved so connectivity inference (#22) can locate `stud*.dat` primitives in part-local space.
+/// References are collected recursively, so a stud primitive nested inside another one (for
+/// example `stud.dat` inside the Scala `stud5.dat`) is listed too, at the same position.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SubfileVisit {
     pub part: PartId,
@@ -339,7 +342,7 @@ fn flatten_file<R: PartResolver>(
                 });
 
                 let key = normalise_part_name(&sub.file);
-                if stud_detail != StudDetail::Full && is_male_stud_primitive(&key) {
+                if stud_detail != StudDetail::Full && quickbrick_core::is_standard_stud(&key) {
                     if stud_detail == StudDetail::Simplified {
                         emit_simplified_stud(out, child_color, composed, child_invert, child_culled);
                     }
@@ -498,25 +501,6 @@ fn emit_triangle(out: &mut FlattenedMesh, color: ColorId, p0: Vec3, p1: Vec3, p2
     });
 }
 
-/// Returns `true` if `norm_key` refers to a male LDraw stud primitive (`stud.dat`, `stud2.dat`,
-/// etc.), excluding underside posts/tubes (`stud3*.dat`, `stud4*.dat`).
-fn is_male_stud_primitive(norm_key: &str) -> bool {
-    let base = norm_key.rsplit('/').next().unwrap_or(norm_key);
-    let Some(stem) = base.strip_suffix(".dat") else {
-        return false;
-    };
-    if stem == "stud" {
-        return true;
-    }
-    let Some(rest) = stem.strip_prefix("stud") else {
-        return false;
-    };
-    if rest.starts_with('3') || rest.starts_with('4') {
-        return false;
-    }
-    rest.starts_with(|c: char| c.is_ascii_digit())
-}
-
 /// Emit a 6-sided low-poly stud prism (radius 6 LDU, height 4 LDU along `-Y`) for `StudDetail::Simplified`.
 fn emit_simplified_stud(out: &mut FlattenedMesh, color: ColorId, transform: Affine3A, invert: bool, bfc_culled: bool) {
     const SIDES: usize = 6;
@@ -610,5 +594,39 @@ mod tests {
             }
         }
         assert_eq!((caps, sides), (4, 12));
+    }
+
+    #[test]
+    fn only_standard_studs_are_simplified_and_nested_ones_are_reached() {
+        let mut resolver = MemoryResolver::new();
+        let tri = "0 BFC CERTIFY CCW\n3 16 0 0 0 6 -4 0 0 -4 6\n3 16 0 0 0 6 -4 0 0 -4 6\n";
+        resolver.insert(
+            "stud.dat",
+            parse_str(&format!("0 Stud\n{tri}"), Some("stud.dat")).unwrap(),
+        );
+        // Truncated stud: not a full 12 x 4 cylinder, so it keeps its own geometry.
+        resolver.insert(
+            "stud10.dat",
+            parse_str(&format!("0 Stud Truncated\n{tri}"), Some("stud10.dat")).unwrap(),
+        );
+        // Scala stud: own surround geometry plus a nested standard stud.
+        let scala = format!("0 Stud Scala\n{tri}1 16 0 0 0 1 0 0 0 1 0 0 0 1 stud.dat\n");
+        resolver.insert("stud5.dat", parse_str(&scala, Some("stud5.dat")).unwrap());
+        let part = "\
+0 Part
+0 BFC CERTIFY CCW
+1 16 0 0 0 1 0 0 0 1 0 0 0 1 stud10.dat
+1 16 20 0 0 1 0 0 0 1 0 0 0 1 stud5.dat
+";
+        resolver.insert("part.dat", parse_str(part, Some("part.dat")).unwrap());
+
+        let full = flatten_part_with_lod("part.dat", ColorId(4), &resolver, StudDetail::Full).unwrap();
+        let simp = flatten_part_with_lod("part.dat", ColorId(4), &resolver, StudDetail::Simplified).unwrap();
+        // stud10 (2) + stud5 surround (2) + nested stud (2).
+        assert_eq!(full.triangles.len(), 6);
+        // stud10 (2) + stud5 surround (2) + nested stud as a 16-triangle prism.
+        assert_eq!(simp.triangles.len(), 2 + 2 + 16);
+        assert_eq!(full.subfile_refs.len(), 3);
+        assert_eq!(simp.subfile_refs.len(), 3);
     }
 }

@@ -27,6 +27,8 @@ pub enum RenderError {
     LengthMismatch { expected: usize, actual: usize },
     #[error("RGBA buffer length {0} is not a whole number of 4-byte pixels")]
     PartialPixel(usize),
+    #[error("GPU error: {0}")]
+    Gpu(String),
 }
 
 /// A headless `wgpu` device + queue suitable for offscreen rendering and CI snapshot tests.
@@ -41,20 +43,51 @@ impl HeadlessContext {
     /// `QUICKBRICK_FORCE_FALLBACK_ADAPTER=1` is set, and falling back to a software adapter
     /// (such as Mesa lavapipe) automatically.
     pub fn new() -> Result<Self, RenderError> {
+        Self::with_power_preference(wgpu::PowerPreference::LowPower)
+    }
+
+    /// Initialise a headless `wgpu` device preferring a high-performance discrete GPU adapter
+    /// (used by compute-heavy workloads like the offline path tracer).
+    pub fn new_high_performance() -> Result<Self, RenderError> {
+        Self::with_power_preference(wgpu::PowerPreference::HighPerformance)
+    }
+
+    /// Like [`Self::new_high_performance`] / [`Self::new`], but requests the adapter's real
+    /// `max_storage_buffer_binding_size` and `max_buffer_size` instead of the WebGPU defaults
+    /// (128 MiB / 256 MiB), so compute workloads with large storage buffers (the path tracer's
+    /// scene BVH) fit. Every other limit stays at its default. The viewport and snapshot renderers
+    /// keep using [`Self::new`], whose device is unchanged.
+    pub fn new_compute(power_preference: wgpu::PowerPreference) -> Result<Self, RenderError> {
+        Self::create(power_preference, true)
+    }
+
+    fn with_power_preference(power_preference: wgpu::PowerPreference) -> Result<Self, RenderError> {
+        Self::create(power_preference, false)
+    }
+
+    fn create(power_preference: wgpu::PowerPreference, raise_buffer_limits: bool) -> Result<Self, RenderError> {
         let instance = wgpu::Instance::default();
         let prefer_fallback = std::env::var("QUICKBRICK_FORCE_FALLBACK_ADAPTER")
             .ok()
             .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
 
         let adapter = if prefer_fallback {
-            request_adapter(&instance, true).or_else(|_| request_adapter(&instance, false))?
+            request_adapter(&instance, power_preference, true)
+                .or_else(|_| request_adapter(&instance, power_preference, false))?
         } else {
-            request_adapter(&instance, false).or_else(|_| request_adapter(&instance, true))?
+            request_adapter(&instance, power_preference, false)
+                .or_else(|_| request_adapter(&instance, power_preference, true))?
         };
 
         let adapter_info = adapter.get_info();
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
-            .map_err(|e| RenderError::Device(e.to_string()))?;
+        let mut descriptor = wgpu::DeviceDescriptor::default();
+        if raise_buffer_limits {
+            let supported = adapter.limits();
+            descriptor.required_limits.max_storage_buffer_binding_size = supported.max_storage_buffer_binding_size;
+            descriptor.required_limits.max_buffer_size = supported.max_buffer_size;
+        }
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&descriptor)).map_err(|e| RenderError::Device(e.to_string()))?;
 
         Ok(Self {
             adapter_info,
@@ -64,9 +97,13 @@ impl HeadlessContext {
     }
 }
 
-fn request_adapter(instance: &wgpu::Instance, force_fallback_adapter: bool) -> Result<wgpu::Adapter, RenderError> {
+fn request_adapter(
+    instance: &wgpu::Instance,
+    power_preference: wgpu::PowerPreference,
+    force_fallback_adapter: bool,
+) -> Result<wgpu::Adapter, RenderError> {
     pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::LowPower,
+        power_preference,
         compatible_surface: None,
         force_fallback_adapter,
         apply_limit_buckets: false,

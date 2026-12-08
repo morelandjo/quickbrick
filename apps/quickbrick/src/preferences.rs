@@ -18,6 +18,8 @@ pub struct UserPreferences {
     /// Additional user-imported custom part library ZIP archives or folders layered behind the
     /// official LDraw library.
     pub extra_libraries: Vec<PathBuf>,
+    /// Preferred offline path-tracer backend (`"auto"`, `"gpu"`, `"igpu"`, or `"cpu"`).
+    pub render_backend: String,
 }
 
 /// Default location of the preferences file (`<data dir>/quickbrick/preferences.json`).
@@ -79,6 +81,7 @@ mod tests {
         let prefs = UserPreferences {
             official_colors_only: true,
             extra_libraries: vec![PathBuf::from("/tmp/custom-pack.zip")],
+            render_backend: "gpu".to_owned(),
         };
         save_preferences(&path, &prefs).unwrap();
         assert_eq!(load_preferences(&path), prefs);
@@ -86,6 +89,7 @@ mod tests {
         let cleared = UserPreferences {
             official_colors_only: false,
             extra_libraries: Vec::new(),
+            render_backend: String::new(),
         };
         save_preferences(&path, &cleared).unwrap();
         assert_eq!(load_preferences(&path), cleared);

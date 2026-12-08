@@ -22,7 +22,7 @@ const PER_READ_TIMEOUT: Duration = Duration::from_secs(60);
 pub const LDRAW_COMPLETE_ZIP_URL: &str = "https://library.ldraw.org/library/updates/complete.zip";
 
 /// Official LDraw Unofficial Parts (`ldrawunf.zip`) download URL (CC BY 4.0).
-pub const LDRAW_UNOFFICIAL_ZIP_URL: &str = "https://library.ldraw.org/library/updates/ldrawunf.zip";
+pub const LDRAW_UNOFFICIAL_ZIP_URL: &str = "https://library.ldraw.org/library/unofficial/ldrawunf.zip";
 
 /// Official LDCad Shadow Library archive URL (CC BY-SA 4.0).
 pub const LDCAD_SHADOW_ZIP_URL: &str =

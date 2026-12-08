@@ -7,6 +7,7 @@ pub mod ground;
 pub mod harness;
 pub mod lines;
 pub mod lod;
+pub mod pathtrace;
 pub mod pipeline;
 pub mod thumbnail;
 
@@ -20,6 +21,10 @@ pub use lines::{ConditionalLineVertex, EdgeVertex, LineRenderer, is_conditional_
 pub use lod::{
     STUD_DIAMETER_LDU, STUD_LOD_HYSTERESIS, StudLodConfig, StudLodLevel, projected_stud_pixels, select_stud_lod,
     select_stud_lod_with_hysteresis, stud_lod_for_pixels_with_hysteresis,
+};
+pub use pathtrace::{
+    BackgroundMode, PtConfig, PtLighting, PtMaterial, PtMeshInput, PtPlacementInput, PtScene, PtSession, PtStats,
+    RenderBackend, StudioPreset, render_to_png, render_to_rgba8,
 };
 pub use pipeline::{GpuMesh, InstancedRenderer, MeshVertex, RenderInstance};
 pub use thumbnail::{

@@ -1,6 +1,7 @@
 //! QuickBrick command-line tool (layer 3): conversion, validation, library and MCP entry points.
 
 mod connectivity;
+mod render;
 
 use quickbrick_connect::{
     CollisionWorld, ConnectorKind, DEFAULT_INWARD_TOLERANCE, Obb, body_bounds, resolve_connectivity,
@@ -40,6 +41,8 @@ SUBCOMMANDS:
     mcp [--library PATH] [--model PATH] [--root DIR]
                 Run the stdio MCP server over core model commands; --root confines
                 the model paths its tools may read and write to DIR
+    render <INPUT> <OUTPUT.png> [--width W] [--height H] [--samples N] [--backend auto|gpu|cpu] [--studio light|dark|warm]
+                Render a model to a path-traced PNG image (GPU compute or CPU fallback)
     help        Print this message
 ";
 
@@ -58,6 +61,7 @@ fn run(args: &[String]) -> ExitCode {
         Some("library") => run_library(&args[1..]),
         Some("connectivity") => run_connectivity(&args[1..]),
         Some("mcp") => run_mcp(&args[1..]),
+        Some("render") => render::run_render(&args[1..]),
         Some(other) => {
             eprintln!("quickbrick-cli: unknown argument '{other}'\n\n{USAGE}");
             ExitCode::from(2)
