@@ -743,6 +743,22 @@ mod tests {
     }
 
     #[test]
+    fn pathtrace_shader_stack_size_matches_rust_constant() {
+        let decl = "const BVH_STACK_SIZE: u32 = ";
+        let start = SHADER_WGSL.find(decl).map(|i| i + decl.len());
+        let value = start.and_then(|s| {
+            let rest = &SHADER_WGSL[s..];
+            rest[..rest.find('u')?].trim().parse::<usize>().ok()
+        });
+        assert_eq!(value, Some(super::super::bvh::BVH_STACK_SIZE));
+        assert!(super::super::bvh::BVH_STACK_SIZE > super::super::bvh::BVH_MAX_DEPTH as usize);
+        assert!(
+            !SHADER_WGSL.contains("array<u32, 48>"),
+            "traversal stacks must use BVH_STACK_SIZE"
+        );
+    }
+
+    #[test]
     fn pathtrace_tiles_single_for_small_and_4k_images() {
         for (w, h) in [(1, 1), (64, 48), (1280, 720), (1920, 1080), (3840, 2160)] {
             let tiles = plan_tiles(w, h, DEFAULT_LIMITS, None);

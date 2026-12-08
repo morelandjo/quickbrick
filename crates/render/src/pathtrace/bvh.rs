@@ -289,6 +289,16 @@ pub fn transform_aabb(min: Vec3, max: Vec3, transform: Affine3A) -> (Vec3, Vec3)
 const MAX_LEAF_PRIMS: usize = 4;
 const SAH_BINS: usize = 8;
 
+/// Deepest node level (root = 0) any TLAS or BLAS may have. The builder falls back to median
+/// splits, and finally to an oversized leaf, so no tree exceeds it.
+pub const BVH_MAX_DEPTH: u32 = 31;
+
+/// Traversal stack slots for one level of the 2-level BVH (TLAS and BLAS each use their own
+/// stack). Depth-first traversal that pops a node and pushes up to two children holds at most
+/// `max_depth + 1` entries, so this can never overflow for a tree built here. `pathtrace.wgsl`
+/// declares the same value as `BVH_STACK_SIZE`; a test in `gpu.rs` checks they match.
+pub const BVH_STACK_SIZE: usize = BVH_MAX_DEPTH as usize + 1;
+
 /// Build a BLAS over `triangles[start..start+count]` (reordering that slice in place) and append
 /// its nodes to `out_nodes`. Returns `(root_node_index, local_aabb)`.
 pub fn build_blas(triangles: &mut [PtTriangle], base_offset: u32, out_nodes: &mut Vec<BvhNode>) -> (u32, (Vec3, Vec3)) {
@@ -305,7 +315,8 @@ pub fn build_blas(triangles: &mut [PtTriangle], base_offset: u32, out_nodes: &mu
         })
         .collect();
     out_nodes.push(BvhNode::empty());
-    let (bmin, bmax) = build_bvh_recursive(triangles, &mut prim_bounds, base_offset, root as usize, out_nodes);
+    let (bmin, bmax) = build_bvh_recursive(triangles, &mut prim_bounds, base_offset, root as usize, 0, out_nodes);
+    debug_assert!(bvh_depth(out_nodes, root) <= BVH_MAX_DEPTH);
     (root, (bmin, bmax))
 }
 
@@ -319,14 +330,29 @@ pub fn build_tlas(instances: &mut [PtInstance], aabbs: &[(Vec3, Vec3)], out_node
     }
     let mut prim_bounds: Vec<(Vec3, Vec3, Vec3)> = aabbs.iter().map(|&(lo, hi)| (lo, hi, (lo + hi) * 0.5)).collect();
     out_nodes.push(BvhNode::empty());
-    build_bvh_recursive(instances, &mut prim_bounds, 0, 0, out_nodes)
+    let aabb = build_bvh_recursive(instances, &mut prim_bounds, 0, 0, 0, out_nodes);
+    debug_assert!(bvh_depth(out_nodes, 0) <= BVH_MAX_DEPTH);
+    aabb
 }
 
-fn build_bvh_recursive<T>(
+/// Levels below a node of `count` primitives that halving splits need to reach leaves of at most
+/// `MAX_LEAF_PRIMS`.
+fn median_levels_needed(count: usize) -> u32 {
+    let mut levels = 0;
+    let mut n = count;
+    while n > MAX_LEAF_PRIMS {
+        n = n.div_ceil(2);
+        levels += 1;
+    }
+    levels
+}
+
+fn build_bvh_recursive<T: Copy>(
     items: &mut [T],
     bounds: &mut [(Vec3, Vec3, Vec3)],
     first_index: u32,
     node_idx: usize,
+    depth: u32,
     nodes: &mut Vec<BvhNode>,
 ) -> (Vec3, Vec3) {
     let mut bmin = Vec3::splat(f32::INFINITY);
@@ -345,7 +371,8 @@ fn build_bvh_recursive<T>(
     let padded_max = bmax + pad;
 
     let count = items.len();
-    if count <= MAX_LEAF_PRIMS {
+    // At the depth cap the node must be a leaf, however many primitives it holds.
+    if count <= MAX_LEAF_PRIMS || depth >= BVH_MAX_DEPTH {
         nodes[node_idx] = BvhNode {
             bounds_min: padded_min.to_array(),
             left_or_first: first_index,
@@ -356,22 +383,26 @@ fn build_bvh_recursive<T>(
     }
 
     let c_extent = cmax - cmin;
-    let (best_axis, best_split_pos) = find_best_sah_split(bounds, cmin, c_extent);
-    let Some(axis) = best_axis else {
-        nodes[node_idx] = BvhNode {
-            bounds_min: padded_min.to_array(),
-            left_or_first: first_index,
-            bounds_max: padded_max.to_array(),
-            count: count as u32,
+    let mid = if depth + median_levels_needed(count) >= BVH_MAX_DEPTH {
+        // Unbalanced SAH splits have used up the depth budget: exact median splits halve the
+        // primitive count per level, so the subtree's leaves land at depth <= BVH_MAX_DEPTH.
+        median_split(items, bounds, c_extent.max_position())
+    } else {
+        let (best_axis, best_split_pos) = find_best_sah_split(bounds, cmin, c_extent);
+        let Some(axis) = best_axis else {
+            nodes[node_idx] = BvhNode {
+                bounds_min: padded_min.to_array(),
+                left_or_first: first_index,
+                bounds_max: padded_max.to_array(),
+                count: count as u32,
+            };
+            return (bmin, bmax);
         };
-        return (bmin, bmax);
-    };
 
-    // Partition `items` and `bounds` in place around `best_split_pos`.
-    let mut mid = partition_in_place(items, bounds, axis, best_split_pos);
-    if mid == 0 || mid == count {
-        mid = count / 2;
-    }
+        // Partition `items` and `bounds` in place around `best_split_pos`.
+        let mid = partition_in_place(items, bounds, axis, best_split_pos);
+        if mid == 0 || mid == count { count / 2 } else { mid }
+    };
 
     let left_idx = nodes.len();
     nodes.push(BvhNode::empty());
@@ -385,8 +416,15 @@ fn build_bvh_recursive<T>(
 
     let (left_items, right_items) = items.split_at_mut(mid);
     let (left_bounds, right_bounds) = bounds.split_at_mut(mid);
-    build_bvh_recursive(left_items, left_bounds, first_index, left_idx, nodes);
-    build_bvh_recursive(right_items, right_bounds, first_index + mid as u32, left_idx + 1, nodes);
+    build_bvh_recursive(left_items, left_bounds, first_index, left_idx, depth + 1, nodes);
+    build_bvh_recursive(
+        right_items,
+        right_bounds,
+        first_index + mid as u32,
+        left_idx + 1,
+        depth + 1,
+        nodes,
+    );
 
     (bmin, bmax)
 }
@@ -469,6 +507,19 @@ fn aabb_area(min: Vec3, max: Vec3) -> f32 {
     2.0 * (e.x * e.y + e.y * e.z + e.z * e.x)
 }
 
+/// Reorder `items` and `bounds` so the lower half by centroid on `axis` comes first; returns the
+/// split index `len / 2`.
+fn median_split<T: Copy>(items: &mut [T], bounds: &mut [(Vec3, Vec3, Vec3)], axis: usize) -> usize {
+    let mid = items.len() / 2;
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.select_nth_unstable_by(mid, |&a, &b| bounds[a].2[axis].total_cmp(&bounds[b].2[axis]));
+    let sorted_items: Vec<T> = order.iter().map(|&i| items[i]).collect();
+    let sorted_bounds: Vec<(Vec3, Vec3, Vec3)> = order.iter().map(|&i| bounds[i]).collect();
+    items.copy_from_slice(&sorted_items);
+    bounds.copy_from_slice(&sorted_bounds);
+    mid
+}
+
 fn partition_in_place<T>(items: &mut [T], bounds: &mut [(Vec3, Vec3, Vec3)], axis: usize, split_pos: f32) -> usize {
     let mut i = 0usize;
     let mut j = items.len();
@@ -482,4 +533,100 @@ fn partition_in_place<T>(items: &mut [T], bounds: &mut [(Vec3, Vec3, Vec3)], axi
         }
     }
     i
+}
+
+/// Maximum depth (root = 0) of any node in the BLAS rooted at `root` within `nodes`.
+#[must_use]
+pub fn bvh_depth(nodes: &[BvhNode], root: u32) -> u32 {
+    let mut max_depth = 0u32;
+    let mut work = vec![(root, 0u32)];
+    while let Some((idx, depth)) = work.pop() {
+        max_depth = max_depth.max(depth);
+        let Some(node) = nodes.get(idx as usize) else {
+            continue;
+        };
+        if node.count == 0 && node.left_or_first != 0 {
+            work.push((node.left_or_first, depth + 1));
+            work.push((node.left_or_first + 1, depth + 1));
+        }
+    }
+    max_depth
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Collinear thin triangles at geometrically growing positions along X. Binned SAH peels a
+    /// few primitives off the far end per split, so the old unbounded build reached depth 35 on
+    /// this input (measured), above `BVH_MAX_DEPTH`.
+    fn collinear_geometric_triangles(n: usize) -> Vec<PtTriangle> {
+        (0..n)
+            .map(|i| {
+                let x = 1.5_f32.powi(i as i32);
+                let p0 = Vec3::new(x, 0.0, 0.0);
+                PtTriangle::new(
+                    p0,
+                    p0 + Vec3::new(0.01, 0.0, 0.0),
+                    p0 + Vec3::new(0.0, 0.01, 0.0),
+                    Vec3::Z,
+                )
+            })
+            .collect()
+    }
+
+    fn assert_leaves_cover(nodes: &[BvhNode], root: u32, n: usize) {
+        let mut covered = vec![false; n];
+        let mut work = vec![root];
+        while let Some(idx) = work.pop() {
+            let node = nodes[idx as usize];
+            if node.count > 0 {
+                for i in node.left_or_first..node.left_or_first + node.count {
+                    assert!(!covered[i as usize], "primitive {i} in two leaves");
+                    covered[i as usize] = true;
+                }
+            } else {
+                work.push(node.left_or_first);
+                work.push(node.left_or_first + 1);
+            }
+        }
+        assert!(covered.iter().all(|&c| c), "some primitives are in no leaf");
+    }
+
+    #[test]
+    fn pathtrace_bvh_depth_is_bounded_for_degenerate_input() {
+        let mut tris = collinear_geometric_triangles(200);
+        let mut nodes = vec![BvhNode::empty(); 3];
+        let (root, _) = build_blas(&mut tris, 0, &mut nodes);
+        let depth = bvh_depth(&nodes, root);
+        assert!(depth <= BVH_MAX_DEPTH, "depth {depth} > {BVH_MAX_DEPTH}");
+        assert!(
+            depth >= BVH_MAX_DEPTH - 2,
+            "input no longer exercises the cap (depth {depth})"
+        );
+        assert_leaves_cover(&nodes, root, tris.len());
+
+        // Many coincident triangles: centroids cannot be split, depth stays trivially bounded.
+        let p = Vec3::ONE;
+        let mut same = vec![PtTriangle::new(p, p + Vec3::X, p + Vec3::Y, Vec3::Z); 500];
+        let mut nodes = Vec::new();
+        let (root, _) = build_blas(&mut same, 0, &mut nodes);
+        assert!(bvh_depth(&nodes, root) <= BVH_MAX_DEPTH);
+        assert_leaves_cover(&nodes, root, same.len());
+    }
+
+    #[test]
+    fn pathtrace_bvh_median_fallback_respects_cap_for_large_inputs() {
+        // A geometric prefix that drives SAH deep, followed by a dense cluster that then has to
+        // be split by medians inside the remaining depth budget.
+        let mut tris = collinear_geometric_triangles(200);
+        tris.extend((0..20_000).map(|i| {
+            let p0 = Vec3::new(1.0 + (i as f32) * 1e-4, (i % 7) as f32 * 1e-3, 0.0);
+            PtTriangle::new(p0, p0 + Vec3::splat(1e-4), p0 + Vec3::new(0.0, 1e-4, 1e-4), Vec3::Z)
+        }));
+        let mut nodes = Vec::new();
+        let (root, _) = build_blas(&mut tris, 0, &mut nodes);
+        assert!(bvh_depth(&nodes, root) <= BVH_MAX_DEPTH);
+        assert_leaves_cover(&nodes, root, tris.len());
+    }
 }

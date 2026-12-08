@@ -72,6 +72,9 @@ struct PtUniforms {
 @group(0) @binding(7) var<storage, read_write> rgba_out: array<u32>;
 
 const RAY_EPS: f32 = 0.02;
+// Traversal stack slots per BVH level. Must equal `bvh::BVH_STACK_SIZE` (BVH_MAX_DEPTH + 1); a
+// test in gpu.rs checks it. Built trees never exceed BVH_MAX_DEPTH, so the stack cannot overflow.
+const BVH_STACK_SIZE: u32 = 32u;
 const PI: f32 = 3.14159265359;
 const TAU: f32 = 6.28318530718;
 
@@ -246,7 +249,7 @@ fn intersect_blas(inst: PtInstance, ro: vec3<f32>, rd: vec3<f32>, max_t: f32) ->
     var best_n = vec3<f32>(0.0, 0.0, 0.0);
     var found = false;
 
-    var stack: array<u32, 48>;
+    var stack: array<u32, BVH_STACK_SIZE>;
     var sp: u32 = 0u;
     stack[0] = inst.blas_root;
     sp = 1u;
@@ -275,7 +278,7 @@ fn intersect_blas(inst: PtInstance, ro: vec3<f32>, rd: vec3<f32>, max_t: f32) ->
             let dl = ray_aabb(lro, inv_lrd, blas_nodes[left].bounds_min, blas_nodes[left].bounds_max, best_t);
             let dr = ray_aabb(lro, inv_lrd, blas_nodes[right].bounds_min, blas_nodes[right].bounds_max, best_t);
             if dl >= 0.0 && dr >= 0.0 {
-                if sp + 2u <= 48u {
+                if sp + 2u <= BVH_STACK_SIZE {
                     if dl <= dr {
                         stack[sp] = right;
                         stack[sp + 1u] = left;
@@ -286,12 +289,12 @@ fn intersect_blas(inst: PtInstance, ro: vec3<f32>, rd: vec3<f32>, max_t: f32) ->
                     sp += 2u;
                 }
             } else if dl >= 0.0 {
-                if sp < 48u {
+                if sp < BVH_STACK_SIZE {
                     stack[sp] = left;
                     sp += 1u;
                 }
             } else if dr >= 0.0 {
-                if sp < 48u {
+                if sp < BVH_STACK_SIZE {
                     stack[sp] = right;
                     sp += 1u;
                 }
@@ -310,16 +313,17 @@ fn intersect_blas_any(inst: PtInstance, ro: vec3<f32>, rd: vec3<f32>) -> bool {
     let lrd = transform_dir_inv(inst, rd);
     let inv_lrd = safe_inv(lrd);
 
-    var stack: array<u32, 48>;
+    if ray_aabb(lro, inv_lrd, blas_nodes[inst.blas_root].bounds_min, blas_nodes[inst.blas_root].bounds_max, 1e30) < 0.0 {
+        return false;
+    }
+    // Every pushed node's box was already hit, so popped nodes need no re-test.
+    var stack: array<u32, BVH_STACK_SIZE>;
     var sp: u32 = 1u;
     stack[0] = inst.blas_root;
 
     while sp > 0u {
         sp -= 1u;
         let node = blas_nodes[stack[sp]];
-        if ray_aabb(lro, inv_lrd, node.bounds_min, node.bounds_max, 1e30) < 0.0 {
-            continue;
-        }
         if node.count > 0u {
             let first = node.left_or_first;
             let end = first + node.count;
@@ -328,10 +332,15 @@ fn intersect_blas_any(inst: PtInstance, ro: vec3<f32>, rd: vec3<f32>) -> bool {
                     return true;
                 }
             }
-        } else if sp + 2u <= 48u {
-            stack[sp] = node.left_or_first;
-            stack[sp + 1u] = node.left_or_first + 1u;
-            sp += 2u;
+        } else {
+            for (var c = 0u; c < 2u; c++) {
+                let child = node.left_or_first + c;
+                if ray_aabb(lro, inv_lrd, blas_nodes[child].bounds_min, blas_nodes[child].bounds_max, 1e30) >= 0.0
+                    && sp < BVH_STACK_SIZE {
+                    stack[sp] = child;
+                    sp += 1u;
+                }
+            }
         }
     }
     return false;
@@ -356,7 +365,7 @@ fn intersect_scene(ro: vec3<f32>, rd: vec3<f32>) -> Hit {
 
     if u.instance_count > 0u {
         let inv_rd = safe_inv(rd);
-        var stack: array<u32, 48>;
+        var stack: array<u32, BVH_STACK_SIZE>;
         var sp: u32 = 1u;
         stack[0] = 0u;
 
@@ -385,7 +394,7 @@ fn intersect_scene(ro: vec3<f32>, rd: vec3<f32>) -> Hit {
                 let dl = ray_aabb(ro, inv_rd, tlas_nodes[left].bounds_min, tlas_nodes[left].bounds_max, res.t);
                 let dr = ray_aabb(ro, inv_rd, tlas_nodes[right].bounds_min, tlas_nodes[right].bounds_max, res.t);
                 if dl >= 0.0 && dr >= 0.0 {
-                    if sp + 2u <= 48u {
+                    if sp + 2u <= BVH_STACK_SIZE {
                         if dl <= dr {
                             stack[sp] = right;
                             stack[sp + 1u] = left;
@@ -396,12 +405,12 @@ fn intersect_scene(ro: vec3<f32>, rd: vec3<f32>) -> Hit {
                         sp += 2u;
                     }
                 } else if dl >= 0.0 {
-                    if sp < 48u {
+                    if sp < BVH_STACK_SIZE {
                         stack[sp] = left;
                         sp += 1u;
                     }
                 } else if dr >= 0.0 {
-                    if sp < 48u {
+                    if sp < BVH_STACK_SIZE {
                         stack[sp] = right;
                         sp += 1u;
                     }
@@ -424,16 +433,17 @@ fn occluded(ro: vec3<f32>, rd: vec3<f32>) -> bool {
         return false;
     }
     let inv_rd = safe_inv(rd);
-    var stack: array<u32, 48>;
+    if ray_aabb(ro, inv_rd, tlas_nodes[0].bounds_min, tlas_nodes[0].bounds_max, 1e30) < 0.0 {
+        return false;
+    }
+    // Every pushed node's box was already hit, so popped nodes need no re-test.
+    var stack: array<u32, BVH_STACK_SIZE>;
     var sp: u32 = 1u;
     stack[0] = 0u;
 
     while sp > 0u {
         sp -= 1u;
         let node = tlas_nodes[stack[sp]];
-        if ray_aabb(ro, inv_rd, node.bounds_min, node.bounds_max, 1e30) < 0.0 {
-            continue;
-        }
         if node.count > 0u {
             let first = node.left_or_first;
             let end = first + node.count;
@@ -442,10 +452,15 @@ fn occluded(ro: vec3<f32>, rd: vec3<f32>) -> bool {
                     return true;
                 }
             }
-        } else if sp + 2u <= 48u {
-            stack[sp] = node.left_or_first;
-            stack[sp + 1u] = node.left_or_first + 1u;
-            sp += 2u;
+        } else {
+            for (var c = 0u; c < 2u; c++) {
+                let child = node.left_or_first + c;
+                if ray_aabb(ro, inv_rd, tlas_nodes[child].bounds_min, tlas_nodes[child].bounds_max, 1e30) >= 0.0
+                    && sp < BVH_STACK_SIZE {
+                    stack[sp] = child;
+                    sp += 1u;
+                }
+            }
         }
     }
     return false;

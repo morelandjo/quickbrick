@@ -1,12 +1,11 @@
 //! Multi-core CPU path tracer sharing the exact flat 2-level BVH, materials, studio lighting,
 //! and ACES tonemapping of the WGSL GPU compute backend.
 
-use super::bvh::{BvhNode, PtInstance, PtMaterial, PtTriangle, linear_to_srgb, srgb_to_linear};
+use super::bvh::{BVH_STACK_SIZE, BvhNode, PtInstance, PtMaterial, PtTriangle, linear_to_srgb, srgb_to_linear};
 use super::{BackgroundMode, PtLighting, PtScene, StudioPreset, inv_aces_linear};
 use quickbrick_core::{Mat4, Vec3};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-const BVH_STACK_CAP: usize = 64;
 const RAY_EPS: f32 = 0.02; // 0.02 LDU (~0.008 mm) avoids self-intersection on adjacent brick faces.
 
 /// Progressive CPU path-tracing accumulator (linear RGB + sample count per pixel).
@@ -334,7 +333,7 @@ fn intersect_scene(
 
     if !scene.tlas_nodes.is_empty() && !scene.instances.is_empty() {
         let inv_rd = safe_inv(rd);
-        let mut stack = [0u32; BVH_STACK_CAP];
+        let mut stack = [0u32; BVH_STACK_SIZE];
         let mut sp = 0usize;
         stack[sp] = 0;
         sp += 1;
@@ -396,17 +395,17 @@ fn occluded(scene: &PtScene, ro: Vec3, rd: Vec3, floor_y: f32, check_floor: bool
         return false;
     }
     let inv_rd = safe_inv(rd);
-    let mut stack = [0u32; BVH_STACK_CAP];
-    let mut sp = 0usize;
-    stack[sp] = 0;
-    sp += 1;
+    let root = &scene.tlas_nodes[0];
+    if ray_aabb(ro, inv_rd, root.bounds_min, root.bounds_max, f32::INFINITY).is_none() {
+        return false;
+    }
+    // Every pushed node's box was already hit, so popped nodes need no re-test.
+    let mut stack = [0u32; BVH_STACK_SIZE];
+    let mut sp = 1usize;
 
     while sp > 0 {
         sp -= 1;
         let node = &scene.tlas_nodes[stack[sp] as usize];
-        if ray_aabb(ro, inv_rd, node.bounds_min, node.bounds_max, f32::INFINITY).is_none() {
-            continue;
-        }
         if node.count > 0 {
             let first = node.left_or_first as usize;
             let end = first + node.count as usize;
@@ -415,10 +414,8 @@ fn occluded(scene: &PtScene, ro: Vec3, rd: Vec3, floor_y: f32, check_floor: bool
                     return true;
                 }
             }
-        } else if sp + 2 <= BVH_STACK_CAP {
-            stack[sp] = node.left_or_first;
-            stack[sp + 1] = node.left_or_first + 1;
-            sp += 2;
+        } else {
+            push_hit_children_any(&mut stack, &mut sp, &scene.tlas_nodes, node.left_or_first, ro, inv_rd);
         }
     }
     false
@@ -433,7 +430,7 @@ fn intersect_instance(scene: &PtScene, inst: &PtInstance, ro: Vec3, rd: Vec3, ma
     let mut best_n = Vec3::ZERO;
     let mut hit = false;
 
-    let mut stack = [0u32; BVH_STACK_CAP];
+    let mut stack = [0u32; BVH_STACK_SIZE];
     let mut sp = 0usize;
     stack[sp] = inst.blas_root;
     sp += 1;
@@ -483,17 +480,17 @@ fn intersect_instance_any(scene: &PtScene, inst: &PtInstance, ro: Vec3, rd: Vec3
     let lrd = transform_dir_inv(inst, rd);
     let inv_lrd = safe_inv(lrd);
 
-    let mut stack = [0u32; BVH_STACK_CAP];
-    let mut sp = 0usize;
-    stack[sp] = inst.blas_root;
-    sp += 1;
+    let root = &scene.blas_nodes[inst.blas_root as usize];
+    if ray_aabb(lro, inv_lrd, root.bounds_min, root.bounds_max, f32::INFINITY).is_none() {
+        return false;
+    }
+    let mut stack = [0u32; BVH_STACK_SIZE];
+    stack[0] = inst.blas_root;
+    let mut sp = 1usize;
 
     while sp > 0 {
         sp -= 1;
         let node = &scene.blas_nodes[stack[sp] as usize];
-        if ray_aabb(lro, inv_lrd, node.bounds_min, node.bounds_max, f32::INFINITY).is_none() {
-            continue;
-        }
         if node.count > 0 {
             let first = node.left_or_first as usize;
             let end = first + node.count as usize;
@@ -502,26 +499,52 @@ fn intersect_instance_any(scene: &PtScene, inst: &PtInstance, ro: Vec3, rd: Vec3
                     return true;
                 }
             }
-        } else if sp + 2 <= BVH_STACK_CAP {
-            stack[sp] = node.left_or_first;
-            stack[sp + 1] = node.left_or_first + 1;
-            sp += 2;
+        } else {
+            push_hit_children_any(&mut stack, &mut sp, &scene.blas_nodes, node.left_or_first, lro, inv_lrd);
         }
     }
     false
 }
 
+/// Any-hit traversal: push only the children of `left` / `left + 1` whose boxes the ray hits.
+#[inline]
+fn push_hit_children_any(
+    stack: &mut [u32; BVH_STACK_SIZE],
+    sp: &mut usize,
+    nodes: &[BvhNode],
+    left: u32,
+    ro: Vec3,
+    inv_rd: Vec3,
+) {
+    for child in [left, left + 1] {
+        let c = &nodes[child as usize];
+        if ray_aabb(ro, inv_rd, c.bounds_min, c.bounds_max, f32::INFINITY).is_some() {
+            debug_assert!(*sp < BVH_STACK_SIZE, "BVH deeper than BVH_MAX_DEPTH");
+            if *sp < BVH_STACK_SIZE {
+                stack[*sp] = child;
+                *sp += 1;
+            }
+        }
+    }
+}
+
 #[inline]
 fn push_children(
-    stack: &mut [u32; BVH_STACK_CAP],
+    stack: &mut [u32; BVH_STACK_SIZE],
     sp: &mut usize,
     left: u32,
     dl: Option<f32>,
     right: u32,
     dr: Option<f32>,
 ) {
+    // Cannot fire for trees from `bvh::build_*` (depth <= BVH_MAX_DEPTH); the guards below only
+    // keep a malformed tree from panicking in release builds.
+    debug_assert!(
+        *sp + usize::from(dl.is_some()) + usize::from(dr.is_some()) <= BVH_STACK_SIZE,
+        "BVH deeper than BVH_MAX_DEPTH"
+    );
     match (dl, dr) {
-        (Some(tl), Some(tr)) if *sp + 2 <= BVH_STACK_CAP => {
+        (Some(tl), Some(tr)) if *sp + 2 <= BVH_STACK_SIZE => {
             // Push farther child first so nearer child is popped first.
             if tl <= tr {
                 stack[*sp] = right;
@@ -532,11 +555,11 @@ fn push_children(
             }
             *sp += 2;
         }
-        (Some(_), None) if *sp < BVH_STACK_CAP => {
+        (Some(_), None) if *sp < BVH_STACK_SIZE => {
             stack[*sp] = left;
             *sp += 1;
         }
-        (None, Some(_)) if *sp < BVH_STACK_CAP => {
+        (None, Some(_)) if *sp < BVH_STACK_SIZE => {
             stack[*sp] = right;
             *sp += 1;
         }
