@@ -25,11 +25,18 @@ pub struct GroundConfig {
     pub y_level: f32,
 }
 
+/// Default minimum half-extent of the ground grid in studs (32×32 stud footprint).
+const DEFAULT_HALF_STUDS: i32 = 16;
+/// Extra studs of margin drawn past the model's X/Z footprint on each side.
+const OVERFLOW_STUDS: i32 = 6;
+/// Upper bound on ground half-extent in studs (512×512) to keep line buffers bounded.
+const MAX_HALF_STUDS: i32 = 256;
+
 impl Default for GroundConfig {
     fn default() -> Self {
         Self {
             mode: GroundMode::Grid,
-            half_studs: 16,
+            half_studs: DEFAULT_HALF_STUDS,
             major_every: 4,
             y_level: 24.0,
         }
@@ -37,11 +44,22 @@ impl Default for GroundConfig {
 }
 
 impl GroundConfig {
-    /// Update `y_level` to sit flush under a model's axis-aligned bounding box `(min, max)`.
+    /// Update `y_level` to sit flush under a model's axis-aligned bounding box `(min, max)` and
+    /// expand `half_studs` to cover the model's X/Z footprint with a slight overflow margin.
     pub fn follow_model_bounds(&mut self, bounds: Option<(Vec3, Vec3)>) {
-        if let Some((_, max)) = bounds {
-            self.y_level = max.y;
-        }
+        let Some((min, max)) = bounds else {
+            self.half_studs = DEFAULT_HALF_STUDS;
+            self.y_level = 24.0;
+            return;
+        };
+        self.y_level = max.y;
+        let step = LDU_PER_STUD as f32;
+        let half_x = (((max.x - min.x).max(0.0) * 0.5) / step).ceil() as i32;
+        let half_z = (((max.z - min.z).max(0.0) * 0.5) / step).ceil() as i32;
+        let major = self.major_every.max(1);
+        let raw = half_x.max(half_z).saturating_add(OVERFLOW_STUDS);
+        let rounded = ((raw + major - 1) / major) * major;
+        self.half_studs = rounded.clamp(DEFAULT_HALF_STUDS, MAX_HALF_STUDS);
     }
 }
 
@@ -158,6 +176,16 @@ mod tests {
         };
         cfg.follow_model_bounds(Some((Vec3::new(-40.0, -24.0, -20.0), Vec3::new(40.0, 24.0, 20.0))));
         assert_eq!(cfg.y_level, 24.0);
+        // Small model keeps the default 16-stud minimum half-extent.
+        assert_eq!(cfg.half_studs, DEFAULT_HALF_STUDS);
+
+        // Large 80x60 stud model expands half_studs past 40 studs with overflow.
+        cfg.follow_model_bounds(Some((Vec3::new(-800.0, -240.0, -600.0), Vec3::new(800.0, 24.0, 600.0))));
+        assert!(cfg.half_studs >= 40 + OVERFLOW_STUDS);
+        assert_eq!(cfg.half_studs % cfg.major_every, 0);
+
+        // Explicit small half_studs for exact vertex-count verification.
+        cfg.half_studs = 4;
 
         // Center (13, -27) snaps to (20, -20) on the 20 LDU stud grid.
         let verts = build_ground_grid_vertices(&cfg, 13.0, -27.0);
