@@ -46,6 +46,9 @@ jobs:
           path: dist/*
 
   build-macos:
+    # macOS release builds are paused while the project isn't shipping macOS builds. To turn
+    # them back on, delete this `if:` and add `build-macos` back to `publish.needs`.
+    if: false
     strategy:
       matrix:
         include:
@@ -122,7 +125,7 @@ jobs:
 
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build-linux, build-macos, build-windows]
+    needs: [build-linux, build-windows]
     # Pinned rather than ubuntu-latest so the apt minisign version is known (0.11 on 24.04, which
     # reads the unencrypted keys `minisign -G -W` writes).
     runs-on: ubuntu-24.04
