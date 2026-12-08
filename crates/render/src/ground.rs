@@ -44,22 +44,40 @@ impl Default for GroundConfig {
 }
 
 impl GroundConfig {
-    /// Update `y_level` to sit flush under a model's axis-aligned bounding box `(min, max)` and
-    /// expand `half_studs` to cover the model's X/Z footprint with a slight overflow margin.
+    /// Load-time fit: set `y_level` flush under a model's axis-aligned bounding box `(min, max)`
+    /// and size `half_studs` to its X/Z footprint (shrinking too). `None` restores the defaults.
+    ///
+    /// Call this only when a model is loaded or replaced; edits use [`Self::grow_to_fit`], so the
+    /// ghost placement plane does not jump while the user builds.
     pub fn follow_model_bounds(&mut self, bounds: Option<(Vec3, Vec3)>) {
-        let Some((min, max)) = bounds else {
+        let Some((_, max)) = bounds else {
             self.half_studs = DEFAULT_HALF_STUDS;
             self.y_level = 24.0;
             return;
         };
         self.y_level = max.y;
+        self.half_studs = self.fit_half_studs(bounds);
+    }
+
+    /// Edit-time fit: grow `half_studs` to cover the model's X/Z footprint. Never shrinks the
+    /// grid and never moves `y_level`.
+    pub fn grow_to_fit(&mut self, bounds: Option<(Vec3, Vec3)>) {
+        self.half_studs = self.half_studs.max(self.fit_half_studs(bounds));
+    }
+
+    /// Half-extent in studs covering `bounds`' X/Z footprint plus overflow margin, rounded up to
+    /// a major line and clamped to `[DEFAULT_HALF_STUDS, MAX_HALF_STUDS]`.
+    fn fit_half_studs(&self, bounds: Option<(Vec3, Vec3)>) -> i32 {
+        let Some((min, max)) = bounds else {
+            return DEFAULT_HALF_STUDS;
+        };
         let step = LDU_PER_STUD as f32;
         let half_x = (((max.x - min.x).max(0.0) * 0.5) / step).ceil() as i32;
         let half_z = (((max.z - min.z).max(0.0) * 0.5) / step).ceil() as i32;
         let major = self.major_every.max(1);
         let raw = half_x.max(half_z).saturating_add(OVERFLOW_STUDS);
         let rounded = ((raw + major - 1) / major) * major;
-        self.half_studs = rounded.clamp(DEFAULT_HALF_STUDS, MAX_HALF_STUDS);
+        rounded.clamp(DEFAULT_HALF_STUDS, MAX_HALF_STUDS)
     }
 }
 
@@ -183,6 +201,16 @@ mod tests {
         cfg.follow_model_bounds(Some((Vec3::new(-800.0, -240.0, -600.0), Vec3::new(800.0, 24.0, 600.0))));
         assert!(cfg.half_studs >= 40 + OVERFLOW_STUDS);
         assert_eq!(cfg.half_studs % cfg.major_every, 0);
+
+        // Edits grow the grid but never move the placement plane, even when the model's top
+        // moves (here: lowered to y = -96), and never shrink the grid.
+        let grown = cfg.half_studs;
+        cfg.grow_to_fit(Some((Vec3::new(-40.0, -96.0, -20.0), Vec3::new(40.0, -48.0, 20.0))));
+        assert_eq!(cfg.y_level, 24.0);
+        assert_eq!(cfg.half_studs, grown, "grow_to_fit never shrinks");
+        cfg.grow_to_fit(Some((Vec3::new(-2000.0, -96.0, -20.0), Vec3::new(2000.0, 124.0, 20.0))));
+        assert_eq!(cfg.y_level, 24.0);
+        assert!(cfg.half_studs >= 100 + OVERFLOW_STUDS);
 
         // Explicit small half_studs for exact vertex-count verification.
         cfg.half_studs = 4;

@@ -1211,7 +1211,8 @@ impl QuickBrickApp {
                 self.scene_base_instances = instances.clone();
                 self.scene_base_part_lines = Arc::clone(&part_lines);
                 self.scene_base_bounds = model_bounds;
-                self.ground.follow_model_bounds(model_bounds);
+                // Edits only grow the grid; the placement plane (`y_level`) moves on load/new.
+                self.ground.grow_to_fit(model_bounds);
             } else {
                 self.scene_base_key = None;
             }
@@ -3237,6 +3238,33 @@ mod tests {
         assert!(!Arc::ptr_eq(&tris, &stale), "stale library pick triangles survived");
         assert_eq!(tris.len(), 1);
         assert_eq!(tris[0][1], Vec3::new(10.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn edits_grow_the_ground_grid_but_keep_its_height() {
+        let mut app = QuickBrickApp::with_library(None, ColorTable::default(), egui::Context::default());
+        app.load_model_bytes(ONE_BRICK.as_bytes(), Path::new("one.ldr"), CameraFit::KeepView);
+        let y_level = app.ground.y_level;
+        let half_studs = app.ground.half_studs;
+
+        // Add a brick lower (+Y in LDraw) and far along X, which widens and lowers the bounds.
+        app.model.insert(
+            PartId::new("3001.dat"),
+            ColorId(4),
+            Affine3A::from_translation(Vec3::new(4000.0, 200.0, 0.0)),
+        );
+        app.mark_model_changed();
+        app.rebuild_scene();
+        assert_eq!(app.ground.y_level, y_level, "an edit must not move the placement plane");
+        assert!(app.ground.half_studs > half_studs, "the grid grows to fit the model");
+
+        // Loading a model still re-fits the height.
+        app.load_model_bytes(
+            b"1 4 0 200 0 1 0 0 0 1 0 0 0 1 3001.dat\n",
+            Path::new("low.ldr"),
+            CameraFit::KeepView,
+        );
+        assert_ne!(app.ground.y_level, y_level);
     }
 
     #[test]
