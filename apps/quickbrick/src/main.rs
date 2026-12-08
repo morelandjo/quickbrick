@@ -39,10 +39,10 @@ use quickbrick_connect::{
 };
 use quickbrick_core::{Affine3A, ColorId, ColorTable, CommandStack, Model, PartId, Vec3};
 use quickbrick_ldraw::{
-    BakedMeshCache, Document, FlattenedMesh, MemoryResolver, ModelFormat, OverlayResolver, PartColorCatalog, PartIndex,
-    PartResolver, StudDetail, default_mesh_cache_dir, download_rebrickable_catalog, extract_mpd_custom_parts,
-    extract_studio_io_custom_parts, flatten_part_with_lod, line_color_for_placement, locate_library,
-    open_any_model_bytes, save_model_mpd_with_custom_parts,
+    BakedMeshCache, Document, FlattenedMesh, MemoryResolver, OverlayResolver, PartColorCatalog, PartIndex,
+    PartResolver, StudDetail, collect_custom_parts, default_mesh_cache_dir, download_rebrickable_catalog,
+    flatten_part_with_lod, line_color_for_placement, locate_library, open_any_model_bytes,
+    save_model_mpd_with_custom_parts,
 };
 use quickbrick_render::{
     Camera, CameraPreset, ConditionalLineVertex, EdgeVertex, GroundConfig, GroundMode, MeshVertex, RenderInstance,
@@ -298,7 +298,7 @@ impl Drop for QuickBrickApp {
         if self.dirty && !self.model.is_empty() {
             // Unsaved work the user did not discard: keep it in this session's slot (released by
             // the lock drop, so the next start offers it).
-            let _ = store.write(&self.model, self.loaded_path.as_deref());
+            let _ = store.write(&self.model, &self.custom_parts, self.loaded_path.as_deref());
         } else {
             store.close_clean();
         }
@@ -782,7 +782,9 @@ impl QuickBrickApp {
         // Move the work into this session's own slot before deleting the orphan, so a crash in
         // between never loses it.
         let moved = match &self.autosave {
-            Some(store) => store.write(&self.model, self.loaded_path.as_deref()).is_ok(),
+            Some(store) => store
+                .write(&self.model, &self.custom_parts, self.loaded_path.as_deref())
+                .is_ok(),
             None => true,
         };
         if moved {
@@ -849,21 +851,10 @@ impl QuickBrickApp {
                 self.gizmo.drag = None;
                 self.gizmo.hovered_axis = None;
                 self.clear_custom_parts();
-                if format == ModelFormat::StudioIo {
-                    let mut missing: Vec<String> = Vec::new();
-                    for p in self.model.placements() {
-                        let key = p.part.as_str().to_ascii_lowercase();
-                        let in_lib = self.library.as_ref().is_some_and(|lib| lib.get(&key).is_some());
-                        if !in_lib && !missing.contains(&key) {
-                            missing.push(key);
-                        }
-                    }
-                    if !missing.is_empty() {
-                        self.custom_parts = extract_studio_io_custom_parts(bytes, &missing);
-                    }
-                } else if matches!(format, ModelFormat::Mpd | ModelFormat::Ldr) {
-                    self.custom_parts = extract_mpd_custom_parts(bytes);
-                }
+                let library = self.library.as_ref();
+                self.custom_parts = collect_custom_parts(bytes, format, &self.model, |key| {
+                    library.is_some_and(|lib| lib.get(key).is_some())
+                });
                 if !self.custom_parts.is_empty() {
                     for key in self.custom_parts.keys() {
                         for detail in [StudDetail::Full, StudDetail::Simplified, StudDetail::Omitted] {
@@ -1688,7 +1679,10 @@ impl QuickBrickApp {
             AutosaveDecision::WriteNow => {
                 // On failure, retry after a full interval rather than every frame.
                 self.last_autosave = Instant::now();
-                if store.write(&self.model, self.loaded_path.as_deref()).is_ok() {
+                if store
+                    .write(&self.model, &self.custom_parts, self.loaded_path.as_deref())
+                    .is_ok()
+                {
                     self.autosaved_generation = Some(self.edit_generation);
                     None
                 } else {
@@ -2961,7 +2955,9 @@ mod tests {
             let mut model = Model::new();
             model.insert(PartId::new("3001.dat"), ColorId(4), Affine3A::IDENTITY);
             model.insert(PartId::new("3001.dat"), ColorId(4), Affine3A::IDENTITY);
-            crashed.write(&model, Some(&original)).unwrap();
+            crashed
+                .write(&model, &quickbrick_ldraw::CustomParts::new(), Some(&original))
+                .unwrap();
         }
         let orphan_slot = autosave::slot_paths(&dir.join("autosave"), "crashed").mpd;
 

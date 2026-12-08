@@ -9,7 +9,7 @@
 //! liveness, so pid reuse cannot make a dead slot look alive or a live one look dead.
 
 use quickbrick_core::Model;
-use quickbrick_ldraw::save_model_mpd;
+use quickbrick_ldraw::{CustomParts, save_model_mpd_with_custom_parts};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -189,12 +189,15 @@ impl AutosaveStore {
     }
 
     /// Atomically persist `model` and optional `source_path` to this session's slot.
-    pub fn write(&self, model: &Model, source_path: Option<&Path>) -> io::Result<()> {
+    ///
+    /// Custom parts that `model` places (and their nested sub-files) are embedded from
+    /// `custom_parts` as `0 FILE` blocks, so recovering the slot restores their geometry.
+    pub fn write(&self, model: &Model, custom_parts: &CustomParts, source_path: Option<&Path>) -> io::Result<()> {
         let model_name = source_path
             .and_then(|p| p.file_name())
             .and_then(|s| s.to_str())
             .unwrap_or("untitled.mpd");
-        let mpd_text = save_model_mpd(model, model_name);
+        let mpd_text = save_model_mpd_with_custom_parts(model, model_name, custom_parts);
         let saved_unix_secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let meta = AutosaveMeta {
             source_path: source_path.map(Path::to_path_buf),
@@ -399,16 +402,17 @@ mod tests {
     fn live_sessions_are_never_offered_and_dead_ones_are() {
         let dir = test_dir("liveness");
         let alive = AutosaveStore::open(dir.clone(), "alive").unwrap();
-        alive.write(&one_brick(), None).unwrap();
+        alive.write(&one_brick(), &CustomParts::new(), None).unwrap();
         let dead = AutosaveStore::open(dir.clone(), "dead").unwrap();
-        dead.write(&one_brick(), Some(Path::new("/tmp/ship.mpd"))).unwrap();
+        dead.write(&one_brick(), &CustomParts::new(), Some(Path::new("/tmp/ship.mpd")))
+            .unwrap();
         drop(dead); // Lock released as if the process had crashed; files stay.
 
         // The same slot cannot be opened twice while held.
         assert!(AutosaveStore::open(dir.clone(), "alive").is_err());
 
         let me = AutosaveStore::open(dir.clone(), "me").unwrap();
-        me.write(&one_brick(), None).unwrap();
+        me.write(&one_brick(), &CustomParts::new(), None).unwrap();
         let orphans = me.find_orphans();
         assert_eq!(orphans.len(), 1, "only the dead session is recoverable");
         assert_eq!(orphans[0].meta.source_path, Some(PathBuf::from("/tmp/ship.mpd")));
@@ -541,7 +545,9 @@ mod tests {
     fn autosave_round_trips_and_clears() {
         let dir = test_dir("roundtrip");
         let store = AutosaveStore::open(dir.clone(), "writer").unwrap();
-        store.write(&one_brick(), Some(Path::new("/tmp/ship.mpd"))).unwrap();
+        store
+            .write(&one_brick(), &CustomParts::new(), Some(Path::new("/tmp/ship.mpd")))
+            .unwrap();
         drop(store);
 
         let reader = AutosaveStore::open(dir.clone(), "reader").unwrap();
@@ -551,6 +557,49 @@ mod tests {
         assert!(String::from_utf8_lossy(&snap.mpd_bytes).contains("3001.dat"));
         snap.remove();
         assert!(reader.find_orphans().is_empty());
+
+        drop(reader);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn autosave_round_trips_custom_part_geometry() {
+        use quickbrick_ldraw::{open_any_model_with_custom_parts, parse_str};
+
+        let dir = test_dir("custom");
+        let mut model = one_brick();
+        model.insert(PartId::new("bl_5850.dat"), ColorId(1), Affine3A::IDENTITY);
+        let mut custom = CustomParts::new();
+        custom.insert(
+            "bl_5850.dat".to_owned(),
+            parse_str(
+                "0 FILE bl_5850.dat\n3 16 0 0 0 1 0 0 0 0 1\n1 16 0 0 0 1 0 0 0 1 0 0 0 1 s/bl_5850s01.dat\n",
+                None,
+            )
+            .unwrap(),
+        );
+        custom.insert(
+            "s/bl_5850s01.dat".to_owned(),
+            parse_str("0 FILE s/bl_5850s01.dat\n3 16 0 0 0 2 0 0 0 0 2\n", None).unwrap(),
+        );
+
+        let store = AutosaveStore::open(dir.clone(), "writer").unwrap();
+        store.write(&model, &custom, Some(Path::new("/tmp/ship.mpd"))).unwrap();
+        drop(store);
+
+        let reader = AutosaveStore::open(dir.clone(), "reader").unwrap();
+        let snap = reader.find_orphans().pop().expect("recovery snapshot should exist");
+        // Recovery opens the slot like any other file; nothing here is in a library.
+        let (recovered, _, parts) =
+            open_any_model_with_custom_parts(&snap.mpd_bytes, Some("ship.mpd"), |_| false).unwrap();
+        assert_eq!(recovered.len(), 2);
+        assert!(recovered.placements().iter().any(|p| p.part.as_str() == "bl_5850.dat"));
+        assert!(parts.contains_key("bl_5850.dat"));
+        assert!(
+            parts.contains_key("s/bl_5850s01.dat"),
+            "nested custom sub-file survives recovery"
+        );
+        snap.remove();
 
         drop(reader);
         let _ = fs::remove_dir_all(&dir);
