@@ -2581,7 +2581,7 @@ dependencies = [
 
 [[package]]
 name = "quickbrick"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "eframe",
@@ -2594,12 +2594,13 @@ dependencies = [
  "rfd",
  "serde",
  "serde_json",
+ "tokio",
  "ureq",
 ]
 
 [[package]]
 name = "quickbrick-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "quickbrick-connect",
  "quickbrick-core",
@@ -2610,21 +2611,21 @@ dependencies = [
 
 [[package]]
 name = "quickbrick-connect"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "quickbrick-core",
 ]
 
 [[package]]
 name = "quickbrick-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "glam",
 ]
 
 [[package]]
 name = "quickbrick-ldraw"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "flate2",
  "quickbrick-core",
@@ -2635,7 +2636,7 @@ dependencies = [
 
 [[package]]
 name = "quickbrick-mcp"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "quickbrick-connect",
  "quickbrick-core",
@@ -2649,7 +2650,7 @@ dependencies = [
 
 [[package]]
 name = "quickbrick-render"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bytemuck",
  "png",
@@ -4560,7 +4561,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "xtask"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "quickbrick-ldraw",

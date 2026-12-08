@@ -99,6 +99,8 @@ pub struct UpdaterState {
     banner_dismissed: bool,
     window_open: bool,
     about_open: bool,
+    /// Set when the user clicks "Restart Now" after an update finishes installing.
+    restart_requested: bool,
     /// User preference "Check for updates automatically" (loaded by [`Self::startup_check`]).
     auto_check: bool,
     /// `QUICKBRICK_NO_UPDATE_CHECK` is set, which overrides the preference.
@@ -119,6 +121,17 @@ impl UpdaterState {
 
     pub fn is_busy(&self) -> bool {
         matches!(self.status, UpdateStatus::Checking | UpdateStatus::Installing(_))
+    }
+
+    /// Returns `true` once when the user clicks "Restart Now" after an update has installed.
+    pub fn take_restart_requested(&mut self) -> bool {
+        std::mem::take(&mut self.restart_requested)
+    }
+
+    /// Simulate a "Restart Now" click.
+    #[cfg(test)]
+    pub fn set_restart_requested(&mut self) {
+        self.restart_requested = true;
     }
 
     /// Load the automatic-check preference and, when it is on and not disabled by
@@ -266,6 +279,9 @@ impl UpdaterState {
                             egui::Color32::from_rgb(74, 222, 128),
                             format!("Updated to {ver}! Restart QuickBrick to use the new version."),
                         );
+                        if ui.button("Restart Now").clicked() {
+                            self.restart_requested = true;
+                        }
                         if ui.button("Dismiss").clicked() {
                             self.banner_dismissed = true;
                         }
@@ -365,8 +381,12 @@ impl UpdaterState {
                         UpdateStatus::InstalledRestartRequired(ver) => {
                             ui.colored_label(
                                 egui::Color32::from_rgb(74, 222, 128),
-                                format!("Updated to {ver}. Close and relaunch QuickBrick to apply."),
+                                format!("Updated to {ver}. Restart QuickBrick to use the new version."),
                             );
+                            ui.add_space(6.0);
+                            if ui.button("Restart Now").clicked() {
+                                self.restart_requested = true;
+                            }
                         }
                         UpdateStatus::Error(err) => {
                             ui.colored_label(egui::Color32::from_rgb(235, 95, 95), err);
@@ -447,6 +467,42 @@ fn install_target_path(xdg_bin_home: Option<&OsStr>, home: Option<&OsStr>) -> Op
     let absolute = |v: Option<&OsStr>| v.map(Path::new).filter(|p| p.is_absolute()).map(Path::to_path_buf);
     let bin_dir = absolute(xdg_bin_home).or_else(|| absolute(home).map(|h| h.join(".local").join("bin")))?;
     Some(bin_dir.join("quickbrick"))
+}
+
+/// Resolve the executable path to spawn when restarting after an in-app update.
+///
+/// On Linux, replacing the running binary via atomic rename causes `/proc/self/exe` (and
+/// `std::env::current_exe()`) to carry a trailing `" (deleted)"` suffix. We therefore prefer the
+/// user install target path (`~/.local/bin/quickbrick` or `$XDG_BIN_HOME/quickbrick`) when it
+/// exists on disk, and strip any `" (deleted)"` suffix as a fallback.
+#[must_use]
+pub fn relaunch_executable_path() -> Option<PathBuf> {
+    let xdg_bin_home = std::env::var_os("XDG_BIN_HOME");
+    let home = std::env::var_os("HOME");
+    let current = std::env::current_exe().ok();
+    resolve_relaunch_path(xdg_bin_home.as_deref(), home.as_deref(), current.as_deref(), |p| {
+        p.is_file()
+    })
+}
+
+fn resolve_relaunch_path(
+    xdg_bin_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+    current_exe: Option<&Path>,
+    exists: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    if let Some(target) = install_target_path(xdg_bin_home, home)
+        && exists(&target)
+    {
+        return Some(target);
+    }
+    let exe = current_exe?;
+    if let Some(s) = exe.to_str()
+        && let Some(stripped) = s.strip_suffix(" (deleted)")
+    {
+        return Some(PathBuf::from(stripped));
+    }
+    Some(exe.to_path_buf())
 }
 
 /// Whether the running executable `exe` is the binary `install-user.sh` would overwrite.
@@ -1350,5 +1406,27 @@ mod tests {
             sums,
             Some("https://evil.example/SHA256SUMS.txt.minisig")
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relaunch_path_prefers_install_target_and_strips_linux_deleted_suffix() {
+        let home = Some(OsStr::new("/home/u"));
+        let target = PathBuf::from("/home/u/.local/bin/quickbrick");
+        // When the updated install target exists, launch it even if current_exe says "(deleted)".
+        assert_eq!(
+            resolve_relaunch_path(
+                None,
+                home,
+                Some(Path::new("/home/u/.local/bin/quickbrick (deleted)")),
+                |p| p == target,
+            ),
+            Some(target.clone())
+        );
+        // When no user install exists, strip Linux's " (deleted)" suffix from current_exe.
+        assert_eq!(
+            resolve_relaunch_path(None, home, Some(Path::new("/tmp/quickbrick (deleted)")), |_| false,),
+            Some(PathBuf::from("/tmp/quickbrick"))
+        );
     }
 }

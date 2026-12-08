@@ -35,9 +35,9 @@ use placement::{GhostPlacement, PlacementCommitError};
 use preferences::UserPreferences;
 use quickbrick_connect::{
     CollisionWorld, DEFAULT_INWARD_TOLERANCE, GridMode, Obb, PartConnectivity, PickHit, PickTarget, Ray,
-    WorldConnector, body_bounds, infer_connectivity, pick_ray, world_connectors,
+    WorldConnector, body_bounds, infer_connectivity, pick_ray, ray_intersect_obb, world_connectors,
 };
-use quickbrick_core::{Affine3A, ColorId, ColorTable, CommandStack, Model, PartId, Vec3};
+use quickbrick_core::{Affine3A, ColorId, ColorTable, CommandStack, Model, PartId, PlacementId, Vec3};
 use quickbrick_ldraw::{
     BakedMeshCache, Document, FlattenedMesh, ImportOptions, LddColorMap, MemoryResolver, ModelFormat, OverlayResolver,
     PartColorCatalog, PartIndex, PartResolver, StudDetail, collect_custom_parts_with_report, default_mesh_cache_dir,
@@ -80,6 +80,8 @@ enum DocAction {
     Open,
     /// Load the first pending recovery snapshot.
     Recover,
+    /// Relaunch the newly installed QuickBrick binary after an in-app update and close this window.
+    Restart,
     Quit,
 }
 
@@ -111,10 +113,14 @@ enum DocPrompt {
 
 /// Flattened part meshes by `(lower-case part name, StudDetail)`, kept across scene rebuilds so
 /// each part/LOD tier is flattened once per session rather than once per placement on every load.
+type TriangleList = Arc<Vec<[Vec3; 3]>>;
+
 #[derive(Default)]
 struct PartMeshCache {
     /// `None` records a part that could not be flattened, so it is not retried.
     meshes: HashMap<(String, StudDetail), Option<Arc<FlattenedMesh>>>,
+    /// Cached triangle arrays for narrow-phase ray picking, built once per unique part.
+    pick_triangles: HashMap<String, TriangleList>,
     /// Number of times a part was actually flattened.
     flatten_count: usize,
 }
@@ -180,6 +186,25 @@ impl PartMeshCache {
         self.meshes.insert(cache_key, mesh.clone());
         mesh
     }
+
+    /// Cached local-space triangle list for narrow-phase ray picking (built once per part key).
+    fn get_pick_triangles(
+        &mut self,
+        key: &str,
+        library: Option<&PartIndex>,
+        custom_parts: &HashMap<String, Document>,
+    ) -> Option<Arc<Vec<[Vec3; 3]>>> {
+        if let Some(tris) = self.pick_triangles.get(key) {
+            return Some(Arc::clone(tris));
+        }
+        let mesh = self.get_with_custom(key, library, custom_parts)?;
+        if mesh.triangles.is_empty() {
+            return None;
+        }
+        let tris = Arc::new(mesh.triangles.iter().map(|t| t.vertices).collect::<Vec<_>>());
+        self.pick_triangles.insert(key.to_owned(), Arc::clone(&tris));
+        Some(tris)
+    }
 }
 
 /// A part's inferred connectivity and collision body bounds (local space).
@@ -237,6 +262,13 @@ struct QuickBrickApp {
     scene_part_to_mesh: HashMap<String, Vec<(ColorId, usize)>>,
     /// Number of model (non-ghost) instances and edge vertices at the start of the scene.
     scene_base_counts: (usize, usize),
+    /// Cached `(edit_generation, mesh_version)` for which `scene_base_instances`,
+    /// `scene_base_part_lines`, and `scene_base_bounds` are valid. Selection changes reuse these
+    /// directly instead of re-transforming every part's edge and conditional lines.
+    scene_base_key: Option<(u64, u64)>,
+    scene_base_instances: Vec<RenderInstance>,
+    scene_base_part_lines: Arc<PartLines>,
+    scene_base_bounds: Option<(Vec3, Vec3)>,
     /// Connectivity and body bounds by lower-case part name, inferred once per session.
     part_geometry: HashMap<String, PartGeometry>,
     /// Cached world connectors and collision world; `None` after a model change.
@@ -419,6 +451,10 @@ impl QuickBrickApp {
             scene_mesh_keys: Vec::new(),
             scene_part_to_mesh: HashMap::new(),
             scene_base_counts: (0, 0),
+            scene_base_key: None,
+            scene_base_instances: Vec::new(),
+            scene_base_part_lines: Arc::new(PartLines::default()),
+            scene_base_bounds: None,
             part_geometry: HashMap::new(),
             placement_world: None,
             watcher: None,
@@ -550,9 +586,48 @@ impl QuickBrickApp {
             DocAction::New => self.action_new(),
             DocAction::Open => self.action_open_dialog(),
             DocAction::Recover => self.recover_autosave(),
+            DocAction::Restart => self.action_restart(),
             DocAction::Quit => {
                 self.close_confirmed = true;
                 self.close_now = true;
+            }
+        }
+    }
+
+    /// The file the relaunched process should open: the saved model, or else the imported
+    /// source file (`.io`, `.lxf`, ...) of an open import.
+    fn relaunch_model_path(&self) -> Option<&Path> {
+        self.loaded_path.as_deref().or(self.imported_source.as_deref())
+    }
+
+    /// Handle a pending "Restart Now" click. The click stays pending while another question is
+    /// open (`request_doc_action` would drop it), so it is handled once that question closes.
+    /// Returns `true` if the click was consumed.
+    fn poll_restart_request(&mut self) -> bool {
+        if self.prompt.is_some() || !self.updater.take_restart_requested() {
+            return false;
+        }
+        self.request_doc_action(DocAction::Restart);
+        true
+    }
+
+    /// Spawn the updated QuickBrick binary and close this instance cleanly.
+    fn action_restart(&mut self) {
+        let Some(exe) = updater::relaunch_executable_path() else {
+            self.status_message = "Could not locate QuickBrick executable to restart".to_owned();
+            return;
+        };
+        let mut cmd = std::process::Command::new(&exe);
+        if let Some(path) = self.relaunch_model_path() {
+            cmd.arg(path);
+        }
+        match cmd.spawn() {
+            Ok(_) => {
+                self.close_confirmed = true;
+                self.close_now = true;
+            }
+            Err(err) => {
+                self.status_message = format!("Could not restart {}: {err}", exe.display());
             }
         }
     }
@@ -723,6 +798,7 @@ impl QuickBrickApp {
             store.clear();
         }
         self.placement_world = None;
+        self.scene_base_key = None;
         self.rebuild_scene();
         self.ground.follow_model_bounds(None);
         self.camera = Camera::default();
@@ -823,18 +899,27 @@ impl QuickBrickApp {
         }
     }
 
+    /// Drop every per-part cache entry for `key` (meshes at each stud tier, pick triangles and
+    /// connectivity), so a custom part that shadows or stops shadowing a library part is rebuilt.
+    fn invalidate_part_key(&mut self, key: &str) {
+        for detail in [StudDetail::Full, StudDetail::Simplified, StudDetail::Omitted] {
+            self.part_meshes.meshes.remove(&(key.to_owned(), detail));
+        }
+        self.part_meshes.pick_triangles.remove(key);
+        self.part_geometry.remove(key);
+    }
+
     fn clear_custom_parts(&mut self) {
         if self.custom_parts.is_empty() {
             return;
         }
-        for key in self.custom_parts.keys() {
-            for detail in [StudDetail::Full, StudDetail::Simplified, StudDetail::Omitted] {
-                self.part_meshes.meshes.remove(&(key.clone(), detail));
-            }
-            self.part_geometry.remove(key);
+        let keys: Vec<String> = self.custom_parts.keys().cloned().collect();
+        for key in &keys {
+            self.invalidate_part_key(key);
         }
         self.custom_parts.clear();
         self.scene_mesh_keys.clear();
+        self.scene_base_key = None;
     }
 
     fn load_model_bytes(&mut self, bytes: &[u8], path: &Path, fit: CameraFit) {
@@ -876,11 +961,9 @@ impl QuickBrickApp {
                 self.custom_parts = custom_parts;
                 report.warnings.extend(custom_warnings);
                 if !self.custom_parts.is_empty() {
-                    for key in self.custom_parts.keys() {
-                        for detail in [StudDetail::Full, StudDetail::Simplified, StudDetail::Omitted] {
-                            self.part_meshes.meshes.remove(&(key.clone(), detail));
-                        }
-                        self.part_geometry.remove(key);
+                    let keys: Vec<String> = self.custom_parts.keys().cloned().collect();
+                    for key in &keys {
+                        self.invalidate_part_key(key);
                     }
                     self.scene_mesh_keys.clear();
                 }
@@ -1049,83 +1132,111 @@ impl QuickBrickApp {
             (Arc::new(verts), map)
         };
 
-        let mut instances: Vec<RenderInstance> = Vec::with_capacity(self.model.len() + 1);
-        let mut edges: Vec<EdgeVertex> = Vec::new();
-        let mut part_lines = PartLines::default();
-        let mut model_bounds: Option<(Vec3, Vec3)> = None;
+        let base_cache_hit =
+            self.gizmo.drag.is_none() && self.scene_base_key == Some((self.edit_generation, self.mesh_version));
 
-        for placement in self.model.placements() {
-            let key = placement.part.as_str().to_ascii_lowercase();
-            let flattened = self
-                .part_meshes
-                .get_with_custom(&key, self.library.as_ref(), &self.custom_parts);
-            // Lines without male-stud outlines, drawn when the instance's stud LOD tier is not
-            // `Full` (shared by `Simplified` and `Omitted`; see `PartLines`).
-            let reduced = self
-                .part_meshes
-                .get_lod(&key, StudDetail::Omitted, self.library.as_ref());
+        let (instances, part_lines, model_bounds) = if base_cache_hit {
+            (
+                self.scene_base_instances.clone(),
+                Arc::clone(&self.scene_base_part_lines),
+                self.scene_base_bounds,
+            )
+        } else {
+            let mut instances: Vec<RenderInstance> = Vec::with_capacity(self.model.len() + 1);
+            let mut part_lines = PartLines::default();
+            let mut model_bounds: Option<(Vec3, Vec3)> = None;
 
-            if let Some(groups) = part_to_mesh.get(&key) {
-                for (idx, &(sub_color, mesh_id)) in groups.iter().enumerate() {
-                    let effective_color = if sub_color == ColorId::MAIN {
-                        if placement.color == ColorId::MAIN {
-                            ColorId(15)
+            for placement in self.model.placements() {
+                let key = placement.part.as_str().to_ascii_lowercase();
+                let flattened = self
+                    .part_meshes
+                    .get_with_custom(&key, self.library.as_ref(), &self.custom_parts);
+                // Lines without male-stud outlines, drawn when the instance's stud LOD tier is not
+                // `Full` (shared by `Simplified` and `Omitted`; see `PartLines`).
+                let reduced = self.part_meshes.get_lod_with_custom(
+                    &key,
+                    StudDetail::Omitted,
+                    self.library.as_ref(),
+                    &self.custom_parts,
+                );
+
+                if let Some(groups) = part_to_mesh.get(&key) {
+                    for (idx, &(sub_color, mesh_id)) in groups.iter().enumerate() {
+                        let effective_color = if sub_color == ColorId::MAIN {
+                            if placement.color == ColorId::MAIN {
+                                ColorId(15)
+                            } else {
+                                placement.color
+                            }
                         } else {
-                            placement.color
+                            sub_color
+                        };
+                        let rgba = resolve_rgba(&self.colors, effective_color);
+                        instances.push(RenderInstance {
+                            mesh_id,
+                            color_id: effective_color,
+                            rgba,
+                            transform: placement.transform,
+                        });
+                        if idx == 0 {
+                            push_part_lines(
+                                &mut part_lines.full,
+                                flattened.as_deref(),
+                                placement.transform,
+                                placement.color,
+                                &self.colors,
+                            );
+                            push_part_lines(
+                                &mut part_lines.reduced,
+                                reduced.as_deref(),
+                                placement.transform,
+                                placement.color,
+                                &self.colors,
+                            );
+                        } else {
+                            part_lines.full.end_instance();
+                            part_lines.reduced.end_instance();
                         }
-                    } else {
-                        sub_color
-                    };
-                    let rgba = resolve_rgba(&self.colors, effective_color);
-                    instances.push(RenderInstance {
-                        mesh_id,
-                        color_id: effective_color,
-                        rgba,
-                        transform: placement.transform,
-                    });
-                    if idx == 0 {
-                        push_part_lines(
-                            &mut part_lines.full,
-                            flattened.as_deref(),
-                            placement.transform,
-                            placement.color,
-                            &self.colors,
-                        );
-                        push_part_lines(
-                            &mut part_lines.reduced,
-                            reduced.as_deref(),
-                            placement.transform,
-                            placement.color,
-                            &self.colors,
-                        );
-                    } else {
-                        part_lines.full.end_instance();
-                        part_lines.reduced.end_instance();
                     }
                 }
-            }
 
-            if let Some(mesh) = flattened.as_deref() {
-                if let Some((bmin, bmax)) = mesh.bounds {
-                    let wmin = placement.transform.transform_point3(bmin);
-                    let wmax = placement.transform.transform_point3(bmax);
-                    let lo = wmin.min(wmax);
-                    let hi = wmin.max(wmax);
+                if let Some(mesh) = flattened.as_deref() {
+                    if let Some((bmin, bmax)) = mesh.bounds {
+                        let wmin = placement.transform.transform_point3(bmin);
+                        let wmax = placement.transform.transform_point3(bmax);
+                        let lo = wmin.min(wmax);
+                        let hi = wmin.max(wmax);
+                        model_bounds = Some(match model_bounds {
+                            Some((cur_min, cur_max)) => (cur_min.min(lo), cur_max.max(hi)),
+                            None => (lo, hi),
+                        });
+                    }
+                } else {
+                    let pos = Vec3::from(placement.transform.translation);
+                    let lo = pos + Vec3::new(-40.0, 0.0, -20.0);
+                    let hi = pos + Vec3::new(40.0, 24.0, 20.0);
                     model_bounds = Some(match model_bounds {
                         Some((cur_min, cur_max)) => (cur_min.min(lo), cur_max.max(hi)),
                         None => (lo, hi),
                     });
                 }
-            } else {
-                let pos = Vec3::from(placement.transform.translation);
-                let lo = pos + Vec3::new(-40.0, 0.0, -20.0);
-                let hi = pos + Vec3::new(40.0, 24.0, 20.0);
-                model_bounds = Some(match model_bounds {
-                    Some((cur_min, cur_max)) => (cur_min.min(lo), cur_max.max(hi)),
-                    None => (lo, hi),
-                });
             }
-        }
+
+            let part_lines = Arc::new(part_lines);
+            if self.gizmo.drag.is_none() {
+                self.scene_base_key = Some((self.edit_generation, self.mesh_version));
+                self.scene_base_instances = instances.clone();
+                self.scene_base_part_lines = Arc::clone(&part_lines);
+                self.scene_base_bounds = model_bounds;
+                // Edits only grow the grid; the placement plane (`y_level`) moves on load/new.
+                self.ground.grow_to_fit(model_bounds);
+            } else {
+                self.scene_base_key = None;
+            }
+            (instances, part_lines, model_bounds)
+        };
+
+        let mut edges: Vec<EdgeVertex> = Vec::new();
 
         // Selection wireframe highlight (#26).
         let highlight_color = [0.15, 0.90, 1.0, 1.0];
@@ -1172,7 +1283,7 @@ impl QuickBrickApp {
             instances,
             edges,
             overlay_meshes,
-            part_lines: Arc::new(part_lines),
+            part_lines,
             model_center_xz: center_xz,
         };
         self.push_ghost_overlay(&mut scene);
@@ -1387,12 +1498,14 @@ impl QuickBrickApp {
     }
 
     /// Cast a screen-space pick ray from `(ndc_x, ndc_y)` into the current model.
+    ///
+    /// Runs an OBB broad-phase filter over all placements first so only the handful of parts along
+    /// the ray fetch their cached triangle arrays for narrow-phase testing.
     fn pick_hit_at_ndc(&mut self, ndc_x: f32, ndc_y: f32, aspect: f32) -> (Ray, Option<PickHit>) {
         let (origin, dir) = self.camera.screen_ray(ndc_x, ndc_y, aspect);
         let ray = Ray::new(origin, dir);
 
-        let mut owned_tris: Vec<Vec<[Vec3; 3]>> = Vec::with_capacity(self.model.len());
-        let mut obbs: Vec<Obb> = Vec::with_capacity(self.model.len());
+        let mut candidates: Vec<(PlacementId, Affine3A, Obb, Option<TriangleList>)> = Vec::new();
 
         for placement in self.model.placements() {
             let key = placement.part.as_str().to_ascii_lowercase();
@@ -1403,23 +1516,23 @@ impl QuickBrickApp {
                 .as_ref()
                 .and_then(|m| m.bounds)
                 .unwrap_or((Vec3::new(-40.0, 0.0, -20.0), Vec3::new(40.0, 24.0, 20.0)));
-            obbs.push(Obb::from_local_bounds(bmin, bmax, placement.transform, 0.0));
-            let tris = mesh
-                .map(|m| m.triangles.iter().map(|t| t.vertices).collect())
-                .unwrap_or_default();
-            owned_tris.push(tris);
+            let obb = Obb::from_local_bounds(bmin, bmax, placement.transform, 0.0);
+            if ray_intersect_obb(&ray, &obb).is_none() {
+                continue;
+            }
+            let tris = self
+                .part_meshes
+                .get_pick_triangles(&key, self.library.as_ref(), &self.custom_parts);
+            candidates.push((placement.id, placement.transform, obb, tris));
         }
 
-        let targets: Vec<PickTarget<'_>> = self
-            .model
-            .placements()
+        let targets: Vec<PickTarget<'_>> = candidates
             .iter()
-            .enumerate()
-            .map(|(i, p)| PickTarget {
-                placement_id: p.id,
-                transform: p.transform,
-                obb: obbs[i],
-                local_triangles: (!owned_tris[i].is_empty()).then_some(owned_tris[i].as_slice()),
+            .map(|(id, transform, obb, tris)| PickTarget {
+                placement_id: *id,
+                transform: *transform,
+                obb: *obb,
+                local_triangles: tris.as_deref().map(Vec::as_slice),
             })
             .collect();
 
@@ -1548,6 +1661,7 @@ impl QuickBrickApp {
         self.part_geometry.clear();
         self.scene_mesh_keys.clear();
         self.scene_part_to_mesh.clear();
+        self.scene_base_key = None;
         self.placement_world = None;
         self.dirty = was_dirty;
         self.rebuild_scene();
@@ -1779,19 +1893,38 @@ fn resolve_rgba(table: &ColorTable, color: ColorId) -> [f32; 4] {
 /// Colour of a flattened edge or conditional line (`color`, `main_color`) in a part placed in
 /// `placement`: 16 is the placement colour, 24 the edge colour of the line's main colour.
 ///
-/// Translucent surfaces (like Trans-Clear `47` or Glitter Trans-Clear `117`) have near-white
-/// `EDGE` entries in `LDConfig.ldr`; softening their line alpha avoids harsh white outlines
-/// across glass and patterned subparts.
+/// Translucent surfaces (like Trans-Clear `47`) and very dark surfaces (like Dark Brown `308` or
+/// Black `0`) have bright or white `EDGE` entries in `LDConfig.ldr` meant for unlit wireframe
+/// viewers; softening those keeps brick seams legible without distracting white outlines.
 fn line_rgba(table: &ColorTable, color: ColorId, main_color: ColorId, placement: ColorId) -> [f32; 4] {
     let (color, parent) = line_color_for_placement(color, main_color, placement);
-    let parent_alpha = table
-        .resolve(parent, parent)
-        .map_or(1.0, |c| f32::from(c.alpha) / 255.0);
+    let parent_resolved = table.resolve(parent, parent);
+    let parent_alpha = parent_resolved.as_ref().map_or(1.0, |c| f32::from(c.alpha) / 255.0);
     let alpha = if parent_alpha < 0.99 { 0.28 } else { 1.0 };
 
     if let Some(resolved) = table.resolve(color, parent) {
         let [r, g, b] = resolved.rgb;
-        [f32::from(r) / 255.0, f32::from(g) / 255.0, f32::from(b) / 255.0, alpha]
+        let edge = [f32::from(r) / 255.0, f32::from(g) / 255.0, f32::from(b) / 255.0];
+        if color == ColorId::EDGE
+            && let Some(parent_c) = &parent_resolved
+        {
+            let base = [
+                f32::from(parent_c.rgb[0]) / 255.0,
+                f32::from(parent_c.rgb[1]) / 255.0,
+                f32::from(parent_c.rgb[2]) / 255.0,
+            ];
+            let luma = |c: [f32; 3]| 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
+            if luma(edge) > luma(base) + 0.12 {
+                // Subtle lifted tone of the brick's own colour instead of harsh white.
+                return [
+                    (base[0] + 0.16).min(0.42),
+                    (base[1] + 0.16).min(0.42),
+                    (base[2] + 0.16).min(0.42),
+                    if parent_alpha < 0.99 { 0.24 } else { 0.48 },
+                ];
+            }
+        }
+        [edge[0], edge[1], edge[2], alpha]
     } else if color == ColorId::EDGE {
         [0.12, 0.12, 0.12, alpha]
     } else {
@@ -2545,6 +2678,7 @@ impl eframe::App for QuickBrickApp {
                     ground: self.ground,
                     stud_lod: self.stud_lod,
                     scene: Arc::clone(&self.scene),
+                    egui_ctx: ui.ctx().clone(),
                     width,
                     height,
                 },
@@ -2612,6 +2746,9 @@ impl eframe::App for QuickBrickApp {
             self.save_preferences();
         }
         self.updater.ui_windows(ui.ctx());
+        if self.poll_restart_request() {
+            ui.ctx().request_repaint();
+        }
         self.ui_path_prompt(ui.ctx());
         self.show_prompt(ui.ctx());
     }
@@ -2643,6 +2780,24 @@ fn load_app_icon() -> Option<egui::IconData> {
 }
 
 fn main() -> anyhow::Result<()> {
+    // `rfd` uses `ashpd` with the `tokio` feature on Linux (xdg-desktop-portal), which requires an
+    // active Tokio reactor on the calling thread whenever native file dialogs are invoked.
+    // Without it the app still runs; only native file dialogs may fail.
+    #[cfg(target_os = "linux")]
+    let dialog_rt = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => Some(rt),
+        Err(err) => {
+            eprintln!("QuickBrick: could not start the file-dialog runtime, native file dialogs may fail: {err}");
+            None
+        }
+    };
+    #[cfg(target_os = "linux")]
+    let _rt_guard = dialog_rt.as_ref().map(tokio::runtime::Runtime::enter);
+
     let initial_file = std::env::args().nth(1).map(PathBuf::from);
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("QuickBrick")
@@ -3080,6 +3235,184 @@ mod tests {
         app.set_tool(ViewportTool::Paint);
         assert!(!app.gizmo_active());
         assert_eq!(app.color_picker.tool, ActiveTool::Paint);
+    }
+
+    #[test]
+    fn custom_override_of_a_cached_part_drops_stale_pick_triangles() {
+        let mut app = QuickBrickApp::with_library(None, ColorTable::default(), egui::Context::default());
+        // A previous model left library triangles for 3001.dat in the pick cache.
+        let stale: TriangleList = Arc::new(vec![[
+            Vec3::new(1000.0, 0.0, 0.0),
+            Vec3::new(1001.0, 0.0, 0.0),
+            Vec3::new(1000.0, 1.0, 0.0),
+        ]]);
+        app.part_meshes
+            .pick_triangles
+            .insert("3001.dat".to_owned(), Arc::clone(&stale));
+
+        // The new model embeds its own 3001.dat.
+        let mpd = "0 FILE main.ldr\n1 4 0 0 0 1 0 0 0 1 0 0 0 1 3001.dat\n\
+                   0 FILE 3001.dat\n3 16 0 0 0 10 0 0 0 10 0\n";
+        app.load_model_bytes(mpd.as_bytes(), Path::new("override.mpd"), CameraFit::KeepView);
+        assert!(app.custom_parts.contains_key("3001.dat"));
+
+        let tris = app
+            .part_meshes
+            .get_pick_triangles("3001.dat", None, &app.custom_parts)
+            .expect("custom part has triangles");
+        assert!(!Arc::ptr_eq(&tris, &stale), "stale library pick triangles survived");
+        assert_eq!(tris.len(), 1);
+        assert_eq!(tris[0][1], Vec3::new(10.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn edits_grow_the_ground_grid_but_keep_its_height() {
+        let mut app = QuickBrickApp::with_library(None, ColorTable::default(), egui::Context::default());
+        app.load_model_bytes(ONE_BRICK.as_bytes(), Path::new("one.ldr"), CameraFit::KeepView);
+        let y_level = app.ground.y_level;
+        let half_studs = app.ground.half_studs;
+
+        // Add a brick lower (+Y in LDraw) and far along X, which widens and lowers the bounds.
+        app.model.insert(
+            PartId::new("3001.dat"),
+            ColorId(4),
+            Affine3A::from_translation(Vec3::new(4000.0, 200.0, 0.0)),
+        );
+        app.mark_model_changed();
+        app.rebuild_scene();
+        assert_eq!(app.ground.y_level, y_level, "an edit must not move the placement plane");
+        assert!(app.ground.half_studs > half_studs, "the grid grows to fit the model");
+
+        // Loading a model still re-fits the height.
+        app.load_model_bytes(
+            b"1 4 0 200 0 1 0 0 0 1 0 0 0 1 3001.dat\n",
+            Path::new("low.ldr"),
+            CameraFit::KeepView,
+        );
+        assert_ne!(app.ground.y_level, y_level);
+    }
+
+    #[test]
+    fn restart_relaunches_with_the_saved_or_imported_model() {
+        let mut app = QuickBrickApp::with_library(None, ColorTable::default(), egui::Context::default());
+        assert_eq!(app.relaunch_model_path(), None);
+
+        app.imported_source = Some(PathBuf::from("ship.io"));
+        assert_eq!(app.relaunch_model_path(), Some(Path::new("ship.io")));
+
+        app.loaded_path = Some(PathBuf::from("ship.mpd"));
+        assert_eq!(app.relaunch_model_path(), Some(Path::new("ship.mpd")));
+    }
+
+    #[test]
+    fn restart_click_waits_while_another_question_is_open() {
+        let mut app = QuickBrickApp::with_library(None, ColorTable::default(), egui::Context::default());
+        add_brick(&mut app);
+        app.prompt = Some(DocPrompt::Unsaved(DocAction::New));
+        app.updater.set_restart_requested();
+
+        // The open question blocks the restart but the click is kept.
+        assert!(!app.poll_restart_request());
+        assert_eq!(app.prompt, Some(DocPrompt::Unsaved(DocAction::New)));
+
+        // Once the question closes, the pending click is handled (here: asks to save first).
+        app.answer_unsaved(DocAction::New, UnsavedChoice::Cancel);
+        assert!(app.poll_restart_request());
+        assert_eq!(app.prompt, Some(DocPrompt::Unsaved(DocAction::Restart)));
+        assert!(!app.poll_restart_request(), "the click is consumed once");
+    }
+
+    #[test]
+    fn selection_rebuild_after_an_edit_shows_the_edited_scene() {
+        let mut app = QuickBrickApp::with_library(None, ColorTable::default(), egui::Context::default());
+        app.load_model_bytes(ONE_BRICK.as_bytes(), Path::new("one.ldr"), CameraFit::KeepView);
+        let id = app.model.placements()[0].id;
+        // A selection-only rebuild fills the cached base scene.
+        app.selection.select_single(id, false);
+        app.rebuild_scene();
+        assert_eq!(app.scene.instances[0].color_id, ColorId(4));
+
+        // Paint, then change only the selection: the cached base must not resurrect red.
+        app.color_picker.active_color = ColorId(14);
+        assert!(
+            app.color_picker
+                .paint_placement(&mut app.model, &mut app.command_stack, id)
+                .unwrap()
+        );
+        app.mark_model_changed();
+        app.rebuild_scene();
+        app.selection.clear();
+        app.rebuild_scene();
+        assert_eq!(
+            app.scene_base_key,
+            Some((app.edit_generation, app.mesh_version)),
+            "the selection-only rebuild used the cache"
+        );
+        assert_eq!(app.scene.instances[0].color_id, ColorId(14));
+
+        // Nudge, then change only the selection: the moved transform is shown.
+        app.selection.select_single(id, false);
+        app.rebuild_scene();
+        let n = nudge_selection(
+            &mut app.model,
+            &mut app.command_stack,
+            &app.selection,
+            Vec3::new(20.0, 0.0, 0.0),
+        )
+        .unwrap();
+        assert_eq!(n, 1);
+        app.mark_model_changed();
+        app.rebuild_scene();
+        app.selection.clear();
+        app.rebuild_scene();
+        assert_eq!(
+            Vec3::from(app.scene.instances[0].transform.translation),
+            Vec3::new(20.0, 0.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn restart_on_a_dirty_model_asks_to_save_first() {
+        let mut app = QuickBrickApp::with_library(None, ColorTable::default(), egui::Context::default());
+        add_brick(&mut app);
+        app.request_doc_action(DocAction::Restart);
+        assert_eq!(app.prompt, Some(DocPrompt::Unsaved(DocAction::Restart)));
+        assert!(
+            !app.close_now && !app.close_confirmed,
+            "nothing restarts before the answer"
+        );
+
+        app.answer_unsaved(DocAction::Restart, UnsavedChoice::Cancel);
+        assert!(app.prompt.is_none());
+        assert!(app.dirty && !app.close_now);
+    }
+
+    #[test]
+    fn line_rgba_softens_bright_edges_of_dark_parts() {
+        let table = quickbrick_ldraw::parse_ldconfig_str(
+            "0 !COLOUR Black CODE 0 VALUE #1B2A34 EDGE #FFFFFF\n\
+             0 !COLOUR Red CODE 4 VALUE #C91A09 EDGE #333333\n\
+             0 !COLOUR Trans_Black CODE 40 VALUE #635F52 EDGE #FFFFFF ALPHA 128\n",
+        )
+        .unwrap();
+
+        // Black's white EDGE becomes a dim lift of black at reduced alpha.
+        let black = line_rgba(&table, ColorId::EDGE, ColorId::MAIN, ColorId(0));
+        assert!(black[..3].iter().all(|&c| c <= 0.42), "{black:?}");
+        assert!(black[..3].iter().all(|&c| c > 27.0 / 255.0), "{black:?}");
+        assert!((black[3] - 0.48).abs() < 1e-6);
+
+        // A darker-than-base edge (Red's #333333) is kept as is, fully opaque.
+        let red = line_rgba(&table, ColorId::EDGE, ColorId::MAIN, ColorId(4));
+        assert_eq!(red, [51.0 / 255.0, 51.0 / 255.0, 51.0 / 255.0, 1.0]);
+
+        // A translucent dark part is softened further.
+        let trans = line_rgba(&table, ColorId::EDGE, ColorId::MAIN, ColorId(40));
+        assert!((trans[3] - 0.24).abs() < 1e-6);
+
+        // Explicit (non-EDGE) line colours are never softened.
+        let explicit = line_rgba(&table, ColorId(4), ColorId::MAIN, ColorId(0));
+        assert_eq!(explicit[3], 1.0);
     }
 
     #[test]

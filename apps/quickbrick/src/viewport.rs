@@ -1,5 +1,6 @@
 //! 3D viewport integration via `egui_wgpu::CallbackTrait` with 4x MSAA and Depth32Float (issue #16).
 
+use eframe::egui;
 use eframe::egui_wgpu;
 use eframe::wgpu;
 use quickbrick_core::{Affine3A, ColorId, Vec3};
@@ -9,6 +10,11 @@ use quickbrick_render::{
     select_stud_lod, select_stud_lod_with_hysteresis,
 };
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Minimum interval between LOD-only line buffer re-uploads during rapid camera zoom so
+/// zooming across thousands of parts never stalls uploading multi-MB edge buffers every frame.
+const LINE_LOD_REUPLOAD_INTERVAL: Duration = Duration::from_millis(180);
 
 /// Number of LOD mesh tiers stored consecutively per distinct part (`Full`, `Simplified`, `Omitted`).
 pub const STUD_LOD_TIERS: usize = 3;
@@ -177,6 +183,12 @@ pub struct ViewportResources {
     line_tiers_uploaded: Vec<bool>,
     /// Per-frame scratch buffer of per-instance "Full tier" flags.
     line_tiers: Vec<bool>,
+    /// Reusable CPU scratch buffers for assembling edge & conditional line uploads without
+    /// reallocating multi-megabyte vectors on every update.
+    line_edges_scratch: Vec<EdgeVertex>,
+    line_conds_scratch: Vec<ConditionalLineVertex>,
+    /// Timestamp of the last GPU line upload, used to throttle LOD-only re-uploads during fast zoom.
+    last_line_upload: Option<Instant>,
 }
 
 impl ViewportResources {
@@ -270,6 +282,9 @@ impl ViewportResources {
             lines_uploaded: None,
             line_tiers_uploaded: Vec::new(),
             line_tiers: Vec::new(),
+            line_edges_scratch: Vec::new(),
+            line_conds_scratch: Vec::new(),
+            last_line_upload: None,
         }
     }
 
@@ -393,9 +408,19 @@ impl ViewportResources {
     }
 
     /// Upload ground, part and overlay lines, choosing each part instance's line set from its
-    /// resolved LOD tier in `lod_instances`. Re-assembles only when the scene, the ground or
-    /// any instance's tier changed since the last upload.
-    fn sync_lines(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, scene: &SceneData, ground: &GroundConfig) {
+    /// resolved LOD tier in `lod_instances`.
+    ///
+    /// Scene or ground changes upload immediately. Pure LOD tier transitions during rapid camera
+    /// zooming are throttled by [`LINE_LOD_REUPLOAD_INTERVAL`] (scheduling a trailing repaint so
+    /// the final stud outlines snap cleanly once zooming settles).
+    fn sync_lines(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &SceneData,
+        ground: &GroundConfig,
+        egui_ctx: &egui::Context,
+    ) {
         let part_count = scene.part_lines.full.ends.len().min(self.lod_instances.len());
         self.line_tiers.clear();
         self.line_tiers.extend(
@@ -405,24 +430,37 @@ impl ViewportResources {
                 .map(|(lod, base)| lod.mesh_id == base.mesh_id),
         );
         let key = (scene.version, *ground);
-        if self.lines_uploaded == Some(key) && self.line_tiers == self.line_tiers_uploaded {
+        let scene_changed = self.lines_uploaded != Some(key);
+        let tiers_changed = self.line_tiers != self.line_tiers_uploaded;
+        if !scene_changed && !tiers_changed {
+            return;
+        }
+        if !scene_changed
+            && let Some(last) = self.last_line_upload
+            && let Some(remaining) = LINE_LOD_REUPLOAD_INTERVAL.checked_sub(last.elapsed())
+        {
+            egui_ctx.request_repaint_after(remaining);
             return;
         }
 
         let (cx, cz) = scene.model_center_xz;
-        let mut edges = build_ground_grid_vertices(ground, cx, cz);
-        let mut conds = Vec::new();
+        self.line_edges_scratch.clear();
+        self.line_conds_scratch.clear();
+        self.line_edges_scratch
+            .extend(build_ground_grid_vertices(ground, cx, cz));
         let tiers = &self.line_tiers;
         assemble_part_lines(
             &scene.part_lines,
             |i| tiers.get(i).copied().unwrap_or(true),
-            &mut edges,
-            &mut conds,
+            &mut self.line_edges_scratch,
+            &mut self.line_conds_scratch,
         );
-        edges.extend_from_slice(&scene.edges);
-        self.lines.upload(device, queue, &edges, &conds);
+        self.line_edges_scratch.extend_from_slice(&scene.edges);
+        self.lines
+            .upload(device, queue, &self.line_edges_scratch, &self.line_conds_scratch);
 
         self.lines_uploaded = Some(key);
+        self.last_line_upload = Some(Instant::now());
         std::mem::swap(&mut self.line_tiers_uploaded, &mut self.line_tiers);
     }
 }
@@ -483,6 +521,7 @@ pub struct ViewportCallback {
     pub ground: GroundConfig,
     pub stud_lod: StudLodMode,
     pub scene: Arc<SceneData>,
+    pub egui_ctx: egui::Context,
     pub width: u32,
     pub height: u32,
 }
@@ -513,7 +552,7 @@ impl egui_wgpu::CallbackTrait for ViewportCallback {
             &mut res.lod_levels,
             &mut res.lod_instances,
         );
-        res.sync_lines(device, queue, &self.scene, &self.ground);
+        res.sync_lines(device, queue, &self.scene, &self.ground, &self.egui_ctx);
 
         if let (Some(resolved_view), Some(msaa_view)) = (&res.resolved_view, &res.msaa_view) {
             res.instanced.render_scene(
