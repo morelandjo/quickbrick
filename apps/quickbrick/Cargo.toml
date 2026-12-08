@@ -18,10 +18,13 @@ png.workspace = true
 rfd.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tokio.workspace = true
 ureq.workspace = true
 # Verifies the minisign (Ed25519) signature on SHA256SUMS.txt before the updater trusts it.
 minisign-verify = "0.3"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Reactor for rfd's xdg-desktop-portal backend (ashpd with the `tokio` feature); see `main`.
+tokio.workspace = true
 
 [lints]
 workspace = true

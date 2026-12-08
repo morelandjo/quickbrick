@@ -2782,11 +2782,20 @@ fn load_app_icon() -> Option<egui::IconData> {
 fn main() -> anyhow::Result<()> {
     // `rfd` uses `ashpd` with the `tokio` feature on Linux (xdg-desktop-portal), which requires an
     // active Tokio reactor on the calling thread whenever native file dialogs are invoked.
-    let dialog_rt = tokio::runtime::Builder::new_multi_thread()
+    // Without it the app still runs; only native file dialogs may fail.
+    #[cfg(target_os = "linux")]
+    let dialog_rt = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
         .build()
-        .ok();
+    {
+        Ok(rt) => Some(rt),
+        Err(err) => {
+            eprintln!("QuickBrick: could not start the file-dialog runtime, native file dialogs may fail: {err}");
+            None
+        }
+    };
+    #[cfg(target_os = "linux")]
     let _rt_guard = dialog_rt.as_ref().map(tokio::runtime::Runtime::enter);
 
     let initial_file = std::env::args().nth(1).map(PathBuf::from);
