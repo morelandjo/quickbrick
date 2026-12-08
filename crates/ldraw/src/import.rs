@@ -1138,6 +1138,92 @@ mod tests {
         assert!(warnings.is_empty(), "{warnings:?}");
     }
 
+    fn lxfml_with_transform(tf: &str) -> String {
+        format!(r#"<LXFML><Part designID="3001" materials="21"><Bone transformation="{tf}"/></Part></LXFML>"#)
+    }
+
+    #[test]
+    fn malformed_lxfml_transformations_are_errors() {
+        for (tf, needle) in [
+            ("1,0,0,0,1,0,0,0,1,0,0,abc", "bad float"),
+            ("1,0,0,0,1,0,0,0,1,0,0", "11 values"),
+            ("1,0,0,0,1,0,0,0,1,0,0,0,7", "more than 12"),
+            ("", "0 values"),
+            ("0,0,0,0,0,0,0,0,0,0,0,0", "invalid transform"),
+            ("1,0,0,2,0,0,0,0,1,0,0,0", "invalid transform"),
+            ("NaN,0,0,0,1,0,0,0,1,0,0,0", "invalid transform"),
+            ("1,0,0,0,1,0,0,0,1,inf,0,0", "invalid transform"),
+        ] {
+            let xml = lxfml_with_transform(tf);
+            match open_lxfml_bytes(xml.as_bytes(), None) {
+                Err(ImportError::InvalidLxfml(msg)) => assert!(msg.contains(needle), "{tf:?}: {msg}"),
+                other => panic!("{tf:?}: expected InvalidLxfml, got {other:?}"),
+            }
+        }
+        // Empty list entries are skipped, so a trailing comma is tolerated.
+        let ok = lxfml_with_transform("1,0,0,0,1,0,0,0,1,0,0,0,");
+        assert_eq!(open_lxfml_bytes(ok.as_bytes(), None).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn malformed_lxfml_documents_do_not_panic() {
+        assert!(matches!(
+            open_lxfml_bytes(b"<Bricks></Bricks>", None),
+            Err(ImportError::InvalidLxfml(_))
+        ));
+        // Truncated or odd markup is tolerated: parsing stops, nothing panics.
+        for xml in [
+            "<LXFML><Part designID=\"3001\" materials=\"21\"><Bone transformation=\"1,0,0",
+            "<LXFML><!-- unterminated comment",
+            "<LXFML><?pi unterminated",
+            "<LXFML><Part designID='3001' materials='x,0:0,'><Bone/></Part></LXFML>",
+            "<LXFML><Bone transformation=\"1,0,0,0,1,0,0,0,1,0,0,0\"/></LXFML>",
+            "<LXFML><Part materials=\"21\"><Bone transformation=\"1,0,0,0,1,0,0,0,1,0,0,0\"/></Part></LXFML>",
+        ] {
+            let model = open_lxfml_bytes(xml.as_bytes(), None).unwrap();
+            assert!(model.is_empty(), "{xml}");
+        }
+        // Only the first Bone of a Part is placed; a non-numeric material falls back to colour 16.
+        let xml = r#"<LXFML><Part designID="3001" materials="x"><Bone transformation="1,0,0,0,1,0,0,0,1,0,0,0"/><Bone transformation="1,0,0,0,1,0,0,0,1,1,0,0"/></Part></LXFML>"#;
+        let model = open_lxfml_bytes(xml.as_bytes(), None).unwrap();
+        assert_eq!(model.len(), 1);
+        assert_eq!(model.placements()[0].color, ColorId::MAIN);
+    }
+
+    #[test]
+    fn sniff_format_cases() {
+        assert_eq!(sniff_format(&make_zip(&[("model.ldr", b"0")])), ModelFormat::StudioIo);
+        assert_eq!(sniff_format(&make_zip(&[("./MODEL.LDR", b"0")])), ModelFormat::StudioIo);
+        assert_eq!(
+            sniff_format(&make_zip(&[("IMAGE100.LXFML", b"<LXFML/>")])),
+            ModelFormat::Lxf
+        );
+        assert_eq!(
+            sniff_format(&make_zip(&[("x/scene.lxfml", b"<LXFML/>")])),
+            ModelFormat::Lxf
+        );
+        // A zip with neither entry defaults to .io, whose importer then reports the missing entry.
+        let other = make_zip(&[("readme.txt", b"hi")]);
+        assert_eq!(sniff_format(&other), ModelFormat::StudioIo);
+        assert!(matches!(
+            open_any_model_bytes(&other, None),
+            Err(ImportError::MissingEntry(_))
+        ));
+
+        assert_eq!(sniff_format(b"<?xml version=\"1.0\"?><LXFML/>"), ModelFormat::Lxfml);
+        assert_eq!(sniff_format("\u{FEFF}  <LXFML>".as_bytes()), ModelFormat::Lxfml);
+        assert_eq!(sniff_format(b"\n<lxfml>"), ModelFormat::Lxfml);
+        assert_eq!(sniff_format(b"0 FILE main.ldr\n"), ModelFormat::Mpd);
+        assert_eq!(sniff_format(b""), ModelFormat::Mpd);
+        assert_eq!(sniff_format(b"PK"), ModelFormat::Mpd, "too short for a zip header");
+        assert_eq!(sniff_format(&[0xFF, 0xFE, 0x00]), ModelFormat::Mpd);
+
+        // A known extension wins over the content; an unknown one falls back to sniffing.
+        assert_eq!(detect_model_format(b"<LXFML/>", Some("a.ldr")), ModelFormat::Ldr);
+        assert_eq!(detect_model_format(b"<LXFML/>", Some("a.txt")), ModelFormat::Lxfml);
+        assert_eq!(detect_model_format(b"<LXFML/>", Some("A.LXF")), ModelFormat::Lxf);
+    }
+
     #[test]
     fn ldd_fallback_table_corrected_entries() {
         // Each pair was wrong in the earlier hand table; values match LDConfig.ldr LEGOID comments.
