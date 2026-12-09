@@ -415,6 +415,10 @@ struct RenderSignature {
 pub struct RenderDialog {
     pub render_camera: Camera,
     pub camera_initialised: bool,
+    /// The pose `ensure_camera_initialised` copied from the viewport, kept so an untouched
+    /// auto-initialised camera is not counted as per-document state. `None` once the camera
+    /// came from a saved model or was positioned explicitly.
+    camera_auto_pose: Option<Camera>,
     pub selected: RenderSelection,
     /// True after "Move View to Camera" or "Preview" until the user orbits away.
     pub view_locked_to_camera: bool,
@@ -486,6 +490,7 @@ impl Default for RenderDialog {
         Self {
             render_camera: Camera::default(),
             camera_initialised: false,
+            camera_auto_pose: None,
             selected: RenderSelection::None,
             view_locked_to_camera: false,
             dragging_camera_from_panel: false,
@@ -681,10 +686,24 @@ impl RenderDialog {
         }
     }
 
-    /// True if this model has Render Studio state (camera pose, point lights, HDRI, or floor
-    /// texture) that would be lost when saving to plain LDraw `.mpd`/`.ldr` instead of `.qbk`.
+    /// True if this document has per-document Render Studio state that saving to plain LDraw
+    /// `.mpd`/`.ldr` instead of `.qbk` would lose: point lights, or a Render Camera that was
+    /// positioned (or loaded from the file) rather than auto-initialised from the viewport.
+    ///
+    /// Lighting, HDRI and floor-texture settings are not counted: they are global preferences
+    /// that persist across sessions whatever format the model is saved in.
     #[must_use]
     pub fn has_lossy_render_state(&self) -> bool {
+        !self.point_lights.is_empty() || self.camera_positioned()
+    }
+
+    /// True once the Render Camera holds a pose that belongs to this document.
+    fn camera_positioned(&self) -> bool {
+        self.camera_initialised && self.camera_auto_pose != Some(self.render_camera)
+    }
+
+    /// True if there is any Render Studio state worth embedding in a `.qbk` or autosave.
+    fn has_render_state(&self) -> bool {
         self.camera_initialised
             || !self.point_lights.is_empty()
             || self.hdri_path.is_some()
@@ -696,7 +715,7 @@ impl RenderDialog {
     /// been initialised for this model.
     #[must_use]
     pub fn export_model_render_state(&self) -> Option<ModelRenderState> {
-        if !self.has_lossy_render_state() {
+        if !self.has_render_state() {
             return None;
         }
         Some(ModelRenderState {
@@ -712,6 +731,7 @@ impl RenderDialog {
         self.cancel_active_render();
         self.render_camera = Camera::from(state.camera);
         self.camera_initialised = true;
+        self.camera_auto_pose = None;
         self.selected = RenderSelection::None;
         self.view_locked_to_camera = false;
         self.show_viewport_overlay_image = false;
@@ -743,6 +763,7 @@ impl RenderDialog {
     pub fn reset_for_new_model(&mut self) {
         self.cancel_active_render();
         self.camera_initialised = false;
+        self.camera_auto_pose = None;
         self.selected = RenderSelection::None;
         self.view_locked_to_camera = false;
         self.show_viewport_overlay_image = false;
@@ -806,12 +827,14 @@ impl RenderDialog {
         if !self.camera_initialised {
             self.render_camera = viewport_camera;
             self.camera_initialised = true;
+            self.camera_auto_pose = Some(viewport_camera);
         }
     }
 
     pub fn move_camera_to_view(&mut self, viewport_camera: Camera) {
         self.render_camera = viewport_camera;
         self.camera_initialised = true;
+        self.camera_auto_pose = None;
         self.view_locked_to_camera = true;
         self.show_viewport_overlay_image = false;
     }
@@ -2503,6 +2526,35 @@ mod tests {
     use super::*;
     use quickbrick_core::Model;
     use quickbrick_ldraw::{CustomParts, open_any_model_bytes, save_model_mpd_with_custom_parts};
+
+    #[test]
+    fn global_hdri_and_auto_camera_are_not_lossy_but_point_lights_and_moved_camera_are() {
+        let mut dialog = RenderDialog::default();
+        let prefs = RenderPreferences {
+            hdri_path: Some(PathBuf::from("/nonexistent/qb-test-studio.hdr")),
+            floor_texture_path: Some(PathBuf::from("/nonexistent/qb-test-floor.jpg")),
+            ..RenderPreferences::default()
+        };
+        dialog.apply_preferences(&prefs, "");
+        // Entering Render mode auto-initialises the camera from the viewport.
+        dialog.ensure_camera_initialised(Camera::default());
+        assert!(
+            !dialog.has_lossy_render_state(),
+            "fresh doc with global HDRI is not lossy"
+        );
+
+        let mut with_light = RenderDialog::default();
+        assert!(with_light.add_point_light(Vec3::new(0.0, -40.0, 0.0)));
+        assert!(with_light.has_lossy_render_state());
+
+        dialog.translate_camera(Vec3::new(10.0, 0.0, 0.0));
+        assert!(
+            dialog.has_lossy_render_state(),
+            "a moved Render Camera is per-document state"
+        );
+        dialog.reset_for_new_model();
+        assert!(!dialog.has_lossy_render_state());
+    }
 
     #[test]
     fn model_render_meta_round_trips_in_mpd() {

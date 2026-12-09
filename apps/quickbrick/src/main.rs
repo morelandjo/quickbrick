@@ -127,6 +127,9 @@ enum DocPrompt {
     /// Saving to a non-`.qbk` LDraw format while Render Studio state (lights, camera, textures)
     /// is present: offer to save as `.qbk` instead or continue with the chosen LDraw format.
     ConfirmLossyFormat { path: PathBuf, then: Option<DocAction> },
+    /// "Save as .qbk" from the lossy-format question would replace an existing file at `path`:
+    /// confirm first, then run `then` if the save succeeded.
+    ConfirmReplace { path: PathBuf, then: Option<DocAction> },
 }
 
 /// Flattened part meshes by `(lower-case part name, StudDetail)`, kept across scene rebuilds so
@@ -331,6 +334,9 @@ struct QuickBrickApp {
     /// Set when `loaded_path` came from a recovered autosave: the file on disk may have changed
     /// since, so the first save to it asks before overwriting.
     recovered_from: Option<PathBuf>,
+    /// The user chose "Continue saving as .mpd/.ldr" for this document: do not ask again until
+    /// another document is opened or a new one started.
+    lossy_save_acknowledged: bool,
     /// The user already answered the save question for quitting; let the next close through.
     close_confirmed: bool,
     /// Send `ViewportCommand::Close` on the next frame (a confirmed Quit).
@@ -509,6 +515,7 @@ impl QuickBrickApp {
             pending_recovery: Vec::new(),
             prompt: None,
             recovered_from: None,
+            lossy_save_acknowledged: false,
             close_confirmed: false,
             close_now: false,
             status_message: "Ready (pick a part from the palette or open an .mpd/.ldr file)".to_owned(),
@@ -752,11 +759,11 @@ impl QuickBrickApp {
     fn answer_overwrite(&mut self, path: &Path, then: Option<DocAction>, choice: OverwriteChoice) {
         self.prompt = None;
         match choice {
-            OverwriteChoice::Cancel => return,
-            OverwriteChoice::Overwrite => self.save_to_path(path),
-            OverwriteChoice::SaveAs => self.action_save_as(),
+            OverwriteChoice::Cancel => {}
+            // Both go through the lossy-format check, which keeps `then` pending across its modal.
+            OverwriteChoice::Overwrite => self.request_save_to_path(path, then),
+            OverwriteChoice::SaveAs => self.action_save_as_then(then),
         }
-        self.continue_if_saved(then);
     }
 
     /// The user chose not to save: forget the unsaved edits and this session's recovery copy.
@@ -795,7 +802,7 @@ impl QuickBrickApp {
     /// Save to `path`, showing a confirmation modal first if `path` is a non-`.qbk` format and
     /// the document has Render Studio lighting/camera/texture state that won't be preserved.
     fn request_save_to_path(&mut self, path: &Path, then: Option<DocAction>) {
-        if !is_qbk_path(path) && self.render_dialog.has_lossy_render_state() {
+        if !is_qbk_path(path) && !self.lossy_save_acknowledged && self.render_dialog.has_lossy_render_state() {
             self.prompt = Some(DocPrompt::ConfirmLossyFormat {
                 path: path.to_path_buf(),
                 then,
@@ -811,14 +818,28 @@ impl QuickBrickApp {
         match choice {
             LossyFormatChoice::SaveAsQbk => {
                 let qbk_path = path.with_extension("qbk");
-                self.save_to_path(&qbk_path);
-                self.continue_if_saved(then);
+                if qbk_path.exists() && self.loaded_path.as_deref() != Some(qbk_path.as_path()) {
+                    self.prompt = Some(DocPrompt::ConfirmReplace { path: qbk_path, then });
+                } else {
+                    self.save_to_path(&qbk_path);
+                    self.continue_if_saved(then);
+                }
             }
             LossyFormatChoice::ContinueLossy => {
+                self.lossy_save_acknowledged = true;
                 self.save_to_path(path);
                 self.continue_if_saved(then);
             }
             LossyFormatChoice::Cancel => {}
+        }
+    }
+
+    /// Apply the user's answer to "replace the existing .qbk?" (`true` = replace).
+    fn answer_replace(&mut self, path: &Path, then: Option<DocAction>, replace: bool) {
+        self.prompt = None;
+        if replace {
+            self.save_to_path(path);
+            self.continue_if_saved(then);
         }
     }
 
@@ -939,6 +960,36 @@ impl QuickBrickApp {
                     self.answer_lossy_format(&path, then, choice);
                 }
             }
+            DocPrompt::ConfirmReplace { path, then } => {
+                let name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("The .qbk file")
+                    .to_owned();
+                let mut choice = None;
+                let response = egui::Modal::new(egui::Id::unique("replace_qbk_prompt")).show(ctx, |ui| {
+                    ui.heading("Replace existing file?");
+                    ui.label(format!(
+                        "{name} already exists in {}.\nReplacing it overwrites its contents.",
+                        path.parent().map_or_else(String::new, |p| p.display().to_string())
+                    ));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Replace").clicked() {
+                            choice = Some(true);
+                        }
+                        if ui.button("Cancel").clicked() {
+                            choice = Some(false);
+                        }
+                    });
+                });
+                if choice.is_none() && response.should_close() {
+                    choice = Some(false);
+                }
+                if let Some(replace) = choice {
+                    self.answer_replace(&path, then, replace);
+                }
+            }
         }
     }
 
@@ -955,6 +1006,7 @@ impl QuickBrickApp {
         self.imported_source = None;
         self.clear_custom_parts();
         self.recovered_from = None;
+        self.lossy_save_acknowledged = false;
         self.watcher = None;
         self.dirty = false;
         // Only this session's own slot; unresolved recoveries of other sessions stay offered.
@@ -1019,6 +1071,7 @@ impl QuickBrickApp {
         }
         // No live-reload watcher for a recovered document: the original file is not ours yet.
         self.watcher = None;
+        self.lossy_save_acknowledged = false;
         self.loaded_path = snap.meta.source_path.clone();
         self.recovered_from = snap.meta.source_path.clone();
         self.dirty = true;
@@ -1055,6 +1108,7 @@ impl QuickBrickApp {
                 self.load_model_bytes(&bytes, path, CameraFit::FitToModel);
                 self.dirty = false;
                 self.recovered_from = None;
+                self.lossy_save_acknowledged = false;
                 self.watcher = self
                     .loaded_path
                     .as_ref()
@@ -2037,7 +2091,7 @@ impl QuickBrickApp {
         } else {
             mpd_text.into_bytes()
         };
-        match fs::write(path, &bytes) {
+        match autosave::write_atomic(path, &bytes) {
             Ok(()) => {
                 self.loaded_path = Some(path.to_path_buf());
                 self.imported_source = None;
@@ -4147,6 +4201,81 @@ mod tests {
         assert_eq!(reloaded.model.len(), 2);
         assert_eq!(reloaded.render_dialog.point_lights.len(), 1);
         assert_eq!(reloaded.render_dialog.point_lights[0].position, [10.0, -60.0, 20.0]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn lossy_save_asks_once_per_document_and_confirms_replacing_an_existing_qbk() {
+        let dir = std::env::temp_dir().join(format!("qb_lossy_once_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mpd_path = dir.join("tower.mpd");
+        let qbk_path = dir.join("tower.qbk");
+        fs::write(&qbk_path, b"existing").unwrap();
+
+        let mut app = QuickBrickApp::with_library(None, ColorTable::default(), egui::Context::default());
+        app.load_model_bytes(TWO_BRICKS.as_bytes(), Path::new("tower.ldr"), CameraFit::KeepView);
+        assert!(app.render_dialog.add_point_light(Vec3::new(0.0, -40.0, 0.0)));
+        app.dirty = true;
+
+        // "Save as .qbk" onto an existing file asks first; Cancel leaves it untouched.
+        app.request_save_to_path(&mpd_path, Some(DocAction::New));
+        app.answer_lossy_format(&mpd_path, Some(DocAction::New), LossyFormatChoice::SaveAsQbk);
+        assert_eq!(
+            app.prompt,
+            Some(DocPrompt::ConfirmReplace {
+                path: qbk_path.clone(),
+                then: Some(DocAction::New)
+            })
+        );
+        app.answer_replace(&qbk_path, Some(DocAction::New), false);
+        assert_eq!(fs::read(&qbk_path).unwrap(), b"existing");
+        assert!(app.dirty);
+
+        // "Continue saving as .mpd" is remembered for this document.
+        app.request_save_to_path(&mpd_path, None);
+        app.answer_lossy_format(&mpd_path, None, LossyFormatChoice::ContinueLossy);
+        assert!(mpd_path.exists());
+        app.dirty = true;
+        app.request_save_to_path(&mpd_path, None);
+        assert!(
+            app.prompt.is_none(),
+            "second save of the same document does not ask again"
+        );
+        assert!(!app.dirty);
+
+        // A new document asks again.
+        app.action_new();
+        assert!(app.render_dialog.add_point_light(Vec3::new(0.0, -40.0, 0.0)));
+        app.request_save_to_path(&mpd_path, None);
+        assert!(matches!(app.prompt, Some(DocPrompt::ConfirmLossyFormat { .. })));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovered_overwrite_goes_through_lossy_check_and_keeps_pending_action() {
+        let dir = std::env::temp_dir().join(format!("qb_recovered_lossy_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let original = dir.join("house.ldr");
+        fs::write(&original, ONE_BRICK).unwrap();
+
+        let mut app = QuickBrickApp::with_library(None, ColorTable::default(), egui::Context::default());
+        app.open_file(&original);
+        app.recovered_from = Some(original.clone());
+        assert!(app.render_dialog.add_point_light(Vec3::new(0.0, -40.0, 0.0)));
+        app.dirty = true;
+
+        app.answer_overwrite(&original, Some(DocAction::Quit), OverwriteChoice::Overwrite);
+        assert_eq!(
+            app.prompt,
+            Some(DocPrompt::ConfirmLossyFormat {
+                path: original.clone(),
+                then: Some(DocAction::Quit)
+            })
+        );
+        assert_eq!(fs::read_to_string(&original).unwrap(), ONE_BRICK);
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -334,12 +334,17 @@ fn temp_path_for(target: &Path) -> PathBuf {
     target.with_file_name(format!(".{name}.{}.{n}.tmp", std::process::id()))
 }
 
-/// Write `bytes` to a unique temp file, fsync it, then rename it over `target`.
-fn write_atomic(target: &Path, bytes: &[u8]) -> io::Result<()> {
+/// Write `bytes` to a unique temp file in `target`'s directory, fsync it, then rename it over
+/// `target`, so a crash or full disk never leaves `target` truncated. An existing `target`'s
+/// permissions are carried over to the new file. Used for autosaves and all user saves.
+pub(crate) fn write_atomic(target: &Path, bytes: &[u8]) -> io::Result<()> {
     let tmp = temp_path_for(target);
     let result = (|| {
         let mut file = File::create(&tmp)?;
         file.write_all(bytes)?;
+        if let Ok(meta) = fs::metadata(target) {
+            file.set_permissions(meta.permissions())?;
+        }
         file.sync_all()?;
         drop(file);
         fs::rename(&tmp, target)
