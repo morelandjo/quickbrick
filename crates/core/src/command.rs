@@ -15,6 +15,14 @@ pub enum CommandError {
     MissingPlacement(PlacementId),
     /// Attempted to insert a placement at an explicit index past the end of the model (`index > len`).
     IndexOutOfBounds { index: usize, len: usize },
+    /// The model's [`PlacementId`] space is exhausted, so no new placement ID can be allocated.
+    IdSpaceExhausted,
+}
+
+impl From<crate::IdOverflowError> for CommandError {
+    fn from(_: crate::IdOverflowError) -> Self {
+        Self::IdSpaceExhausted
+    }
 }
 
 impl fmt::Display for CommandError {
@@ -25,6 +33,7 @@ impl fmt::Display for CommandError {
             Self::IndexOutOfBounds { index, len } => {
                 write!(f, "insertion index {index} out of bounds for model of length {len}")
             }
+            Self::IdSpaceExhausted => write!(f, "placement ID space exhausted"),
         }
     }
 }
@@ -253,7 +262,7 @@ mod tests {
 
         match choice {
             0 => {
-                let id = model.allocate_id();
+                let id = model.allocate_id().unwrap();
                 let part_num = 3001 + (rng.next_u64() % 5);
                 let index = if rng.next_u64().is_multiple_of(2) {
                     Some(rng.next_usize(model.len() + 1))
@@ -305,7 +314,7 @@ mod tests {
                 // Advance the real model's ID counter past anything allocated in shadow.
                 for p in shadow.placements() {
                     while model.peek_next_id() <= p.id.raw() {
-                        let _ = model.allocate_id();
+                        let _ = model.allocate_id().unwrap();
                     }
                 }
                 Command::Batch(cmds)
@@ -324,7 +333,9 @@ mod tests {
             // Seed with a few initial placements so initial_model is non-empty too.
             let seed_count = rng.next_usize(4);
             for _ in 0..seed_count {
-                model.insert(PartId::from("3001.dat"), ColorId(4), rng.next_transform());
+                model
+                    .insert(PartId::from("3001.dat"), ColorId(4), rng.next_transform())
+                    .unwrap();
             }
             let initial_placements = model.placements().to_vec();
 
@@ -339,7 +350,7 @@ mod tests {
                     let bad_cmd = match rng.next_usize(3) {
                         0 => Command::Add {
                             placement: Placement {
-                                id: model.allocate_id(),
+                                id: model.allocate_id().unwrap(),
                                 part: PartId::from("3001.dat"),
                                 color: ColorId(4),
                                 transform: Affine3A::IDENTITY,
@@ -381,7 +392,9 @@ mod tests {
     fn batch_failure_rolls_back_atomically() {
         let mut model = Model::new();
         let mut stack = CommandStack::new();
-        let id1 = model.insert(PartId::from("3001.dat"), ColorId(4), Affine3A::IDENTITY);
+        let id1 = model
+            .insert(PartId::from("3001.dat"), ColorId(4), Affine3A::IDENTITY)
+            .unwrap();
         let before = model.placements().to_vec();
 
         let bad_batch = Command::Batch(vec![
@@ -403,7 +416,7 @@ mod tests {
     fn executing_new_command_clears_redo_stack() {
         let mut model = Model::new();
         let mut stack = CommandStack::new();
-        let id = model.allocate_id();
+        let id = model.allocate_id().unwrap();
         stack
             .execute(
                 &mut model,
@@ -418,7 +431,7 @@ mod tests {
         assert!(stack.undo(&mut model).unwrap());
         assert!(stack.can_redo());
 
-        let id2 = model.allocate_id();
+        let id2 = model.allocate_id().unwrap();
         stack
             .execute(
                 &mut model,
@@ -435,7 +448,7 @@ mod tests {
     }
 
     fn one_placement(model: &mut Model, transform: Affine3A, color: ColorId) -> PlacementId {
-        let id = model.allocate_id();
+        let id = model.allocate_id().unwrap();
         assert!(model.insert_with_id(Placement {
             id,
             part: PartId::from("3001.dat"),
@@ -514,5 +527,25 @@ mod tests {
         assert_eq!(err, CommandError::MissingPlacement(id));
         assert_eq!(stack.undo_len(), 1);
         assert_eq!(stack.redo_len(), 0);
+    }
+
+    #[test]
+    fn id_allocation_failure_is_an_error_and_leaves_model_unchanged() {
+        let mut model = Model::new();
+        assert!(model.insert_with_id(Placement {
+            id: PlacementId::from_raw(u64::MAX),
+            part: PartId::from("3001.dat"),
+            color: ColorId(4),
+            transform: Affine3A::IDENTITY,
+        }));
+        let before = model.clone();
+        let err: CommandError = model.allocate_id().unwrap_err().into();
+        assert_eq!(err, CommandError::IdSpaceExhausted);
+        assert!(
+            model
+                .insert(PartId::from("3001.dat"), ColorId(4), Affine3A::IDENTITY)
+                .is_err()
+        );
+        assert_eq!(model, before);
     }
 }

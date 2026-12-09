@@ -180,7 +180,7 @@ fn insert_copies(
     let mut cmds = Vec::with_capacity(sources.len());
 
     for src in sources {
-        let id = model.allocate_id();
+        let id = model.allocate_id()?;
         new_ids.push(id);
         cmds.push(Command::add(Placement {
             id,
@@ -216,7 +216,9 @@ mod tests {
         let mut sel = SelectionState::default();
         let mut clip = Clipboard::default();
 
-        let id1 = model.insert(PartId::from("3001.dat"), ColorId(4), Affine3A::IDENTITY);
+        let id1 = model
+            .insert(PartId::from("3001.dat"), ColorId(4), Affine3A::IDENTITY)
+            .unwrap();
         sel.select_single(id1, false);
 
         // Copy + Paste (offset +20 X) -> 2 parts, undo returns to 1.

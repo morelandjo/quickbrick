@@ -265,7 +265,7 @@ mod tests {
         for (x, ids) in [(0.0, &mut stack_a), (500.0, &mut stack_b)] {
             for level in 0..3 {
                 let t = Affine3A::from_translation(Vec3::new(x, -24.0 * level as f32, 0.0));
-                let id = model.insert(PartId::from("3001.dat"), ColorId(4), t);
+                let id = model.insert(PartId::from("3001.dat"), ColorId(4), t).unwrap();
                 conns.extend(world_connectors(id, &brick, t));
                 ids.push(id);
             }
@@ -285,12 +285,16 @@ mod tests {
     #[test]
     fn retain_existing_drops_removed_ids() {
         let mut model = Model::new();
-        let a = model.insert(PartId::from("3001.dat"), ColorId(4), Affine3A::IDENTITY);
-        let b = model.insert(
-            PartId::from("3001.dat"),
-            ColorId(4),
-            Affine3A::from_translation(Vec3::new(100.0, 0.0, 0.0)),
-        );
+        let a = model
+            .insert(PartId::from("3001.dat"), ColorId(4), Affine3A::IDENTITY)
+            .unwrap();
+        let b = model
+            .insert(
+                PartId::from("3001.dat"),
+                ColorId(4),
+                Affine3A::from_translation(Vec3::new(100.0, 0.0, 0.0)),
+            )
+            .unwrap();
         let mut sel = SelectionState::default();
         sel.select_single(a, false);
         sel.select_single(b, true);
@@ -305,21 +309,27 @@ mod tests {
     #[test]
     fn all_six_selection_modes_work() {
         let mut model = Model::new();
-        let id1 = model.insert(
-            PartId::from("3001.dat"),
-            ColorId(4),
-            Affine3A::from_translation(Vec3::new(0.0, 0.0, 0.0)),
-        );
-        let id2 = model.insert(
-            PartId::from("3001.dat"),
-            ColorId(14),
-            Affine3A::from_translation(Vec3::new(0.0, -24.0, 0.0)),
-        );
-        let id3 = model.insert(
-            PartId::from("3003.dat"),
-            ColorId(4),
-            Affine3A::from_translation(Vec3::new(200.0, 0.0, 0.0)),
-        );
+        let id1 = model
+            .insert(
+                PartId::from("3001.dat"),
+                ColorId(4),
+                Affine3A::from_translation(Vec3::new(0.0, 0.0, 0.0)),
+            )
+            .unwrap();
+        let id2 = model
+            .insert(
+                PartId::from("3001.dat"),
+                ColorId(14),
+                Affine3A::from_translation(Vec3::new(0.0, -24.0, 0.0)),
+            )
+            .unwrap();
+        let id3 = model
+            .insert(
+                PartId::from("3003.dat"),
+                ColorId(4),
+                Affine3A::from_translation(Vec3::new(200.0, 0.0, 0.0)),
+            )
+            .unwrap();
 
         let mut sel = SelectionState::default();
 

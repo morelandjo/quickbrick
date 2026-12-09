@@ -97,7 +97,9 @@ impl GhostPlacement {
         if self.colliding {
             return Err(PlacementCommitError::Colliding);
         }
-        let id = model.allocate_id();
+        let id = model
+            .allocate_id()
+            .map_err(|e| PlacementCommitError::Command(e.into()))?;
         let placement = Placement {
             id,
             part: PartId::from(self.part_id.as_str()),
@@ -145,7 +147,9 @@ mod tests {
         let (conn, bounds) = brick_2x4();
         let mut model = Model::new();
         let mut stack = CommandStack::new();
-        let base_id = model.insert(PartId::from("3001.dat"), ColorId(4), Affine3A::IDENTITY);
+        let base_id = model
+            .insert(PartId::from("3001.dat"), ColorId(4), Affine3A::IDENTITY)
+            .unwrap();
 
         let scene_conns = world_connectors(base_id, &conn, Affine3A::IDENTITY);
         let mut world = CollisionWorld::new();
@@ -192,7 +196,9 @@ mod tests {
         let (conn, bounds) = brick_2x4();
         let mut model = Model::new();
         let mut stack = CommandStack::new();
-        let base_id = model.insert(PartId::from("3001.dat"), ColorId(4), Affine3A::IDENTITY);
+        let base_id = model
+            .insert(PartId::from("3001.dat"), ColorId(4), Affine3A::IDENTITY)
+            .unwrap();
         let mut world = CollisionWorld::new();
         world.insert(
             base_id,

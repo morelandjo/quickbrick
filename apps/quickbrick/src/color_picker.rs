@@ -468,7 +468,9 @@ mod tests {
         // Paint placement is undoable via CommandStack.
         let mut model = Model::new();
         let mut stack = CommandStack::new();
-        let id = model.insert(PartId::from("3001.dat"), ColorId(14), Affine3A::IDENTITY);
+        let id = model
+            .insert(PartId::from("3001.dat"), ColorId(14), Affine3A::IDENTITY)
+            .unwrap();
 
         assert!(picker.paint_placement(&mut model, &mut stack, id).unwrap());
         assert_eq!(model.get(id).unwrap().color, ColorId(1));

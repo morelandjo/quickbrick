@@ -240,18 +240,11 @@ impl Model {
     }
 
     /// Allocate a fresh monotonic [`PlacementId`] without inserting a placement yet, returning
-    /// [`IdOverflowError`] if the `u64` ID space has been exhausted.
-    pub fn try_allocate_id(&mut self) -> Result<PlacementId, IdOverflowError> {
+    /// [`IdOverflowError`] if the `u64` ID space has been exhausted (the model is left unchanged).
+    pub fn allocate_id(&mut self) -> Result<PlacementId, IdOverflowError> {
         let raw = self.next_id.ok_or(IdOverflowError)?;
         self.next_id = raw.checked_add(1);
         Ok(PlacementId(raw))
-    }
-
-    /// Allocate a fresh monotonic [`PlacementId`] without inserting a placement yet.
-    ///
-    /// Prefer [`Self::try_allocate_id`] when overflow must be handled explicitly.
-    pub fn allocate_id(&mut self) -> PlacementId {
-        self.try_allocate_id().unwrap_or(PlacementId(u64::MAX))
     }
 
     /// Peek at the next raw ID that would be allocated (useful for tests/diagnostics).
@@ -263,14 +256,14 @@ impl Model {
     }
 
     /// Insert a new placement and return its newly allocated [`PlacementId`], or
-    /// [`IdOverflowError`] if the ID counter is exhausted.
-    pub fn try_insert(
+    /// [`IdOverflowError`] if the ID counter is exhausted (the model is left unchanged).
+    pub fn insert(
         &mut self,
         part: PartId,
         color: ColorId,
         transform: Affine3A,
     ) -> Result<PlacementId, IdOverflowError> {
-        let id = self.try_allocate_id()?;
+        let id = self.allocate_id()?;
         self.placements.push(Placement {
             id,
             part,
@@ -278,18 +271,6 @@ impl Model {
             transform,
         });
         Ok(id)
-    }
-
-    /// Insert a new placement and return its newly allocated [`PlacementId`].
-    pub fn insert(&mut self, part: PartId, color: ColorId, transform: Affine3A) -> PlacementId {
-        let id = self.allocate_id();
-        self.placements.push(Placement {
-            id,
-            part,
-            color,
-            transform,
-        });
-        id
     }
 
     /// Insert a placement with a predetermined [`PlacementId`] (for example when undoing a removal).
@@ -373,8 +354,12 @@ mod tests {
         let mut model = Model::new();
         assert!(model.is_empty());
 
-        let id1 = model.insert(PartId::from("3001.dat"), ColorId(4), Affine3A::IDENTITY);
-        let id2 = model.insert(PartId::from("3002.dat"), ColorId(1), Affine3A::IDENTITY);
+        let id1 = model
+            .insert(PartId::from("3001.dat"), ColorId(4), Affine3A::IDENTITY)
+            .unwrap();
+        let id2 = model
+            .insert(PartId::from("3002.dat"), ColorId(1), Affine3A::IDENTITY)
+            .unwrap();
         assert_eq!(id1.raw(), 1);
         assert_eq!(id2.raw(), 2);
         assert_eq!(model.len(), 2);
@@ -390,7 +375,9 @@ mod tests {
         assert!(model.get(id1).is_none());
 
         // Next insert never reuses id1
-        let id3 = model.insert(PartId::from("3003.dat"), ColorId(2), Affine3A::IDENTITY);
+        let id3 = model
+            .insert(PartId::from("3003.dat"), ColorId(2), Affine3A::IDENTITY)
+            .unwrap();
         assert_eq!(id3.raw(), 3);
 
         // insert_with_id restores removed placement and rejects duplicates
@@ -406,7 +393,9 @@ mod tests {
             transform: Affine3A::IDENTITY,
         };
         assert!(model.insert_with_id(high));
-        let id_after = model.insert(PartId::from("3005.dat"), ColorId(0), Affine3A::IDENTITY);
+        let id_after = model
+            .insert(PartId::from("3005.dat"), ColorId(0), Affine3A::IDENTITY)
+            .unwrap();
         assert_eq!(id_after.raw(), 11);
     }
 
@@ -419,11 +408,13 @@ mod tests {
             color: ColorId(4),
             transform: Affine3A::IDENTITY,
         }));
-        assert_eq!(model.try_allocate_id(), Ok(PlacementId::from_raw(u64::MAX)));
-        assert_eq!(model.try_allocate_id(), Err(IdOverflowError));
+        assert_eq!(model.allocate_id(), Ok(PlacementId::from_raw(u64::MAX)));
+        assert_eq!(model.allocate_id(), Err(IdOverflowError));
+        let before = model.clone();
         assert_eq!(
-            model.try_insert(PartId::from("3001.dat"), ColorId(4), Affine3A::IDENTITY),
+            model.insert(PartId::from("3001.dat"), ColorId(4), Affine3A::IDENTITY),
             Err(IdOverflowError)
         );
+        assert_eq!(model, before, "failed insert must leave the model unchanged");
     }
 }

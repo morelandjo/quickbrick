@@ -370,11 +370,13 @@ mod tests {
 
     fn one_brick() -> Model {
         let mut model = Model::new();
-        model.insert(
-            PartId::new("3001.dat"),
-            ColorId(4),
-            Affine3A::from_translation(Vec3::new(20.0, 0.0, 0.0)),
-        );
+        model
+            .insert(
+                PartId::new("3001.dat"),
+                ColorId(4),
+                Affine3A::from_translation(Vec3::new(20.0, 0.0, 0.0)),
+            )
+            .unwrap();
         model
     }
 
@@ -588,7 +590,9 @@ mod tests {
 
         let dir = test_dir("custom");
         let mut model = one_brick();
-        model.insert(PartId::new("bl_5850.dat"), ColorId(1), Affine3A::IDENTITY);
+        model
+            .insert(PartId::new("bl_5850.dat"), ColorId(1), Affine3A::IDENTITY)
+            .unwrap();
         let mut custom = CustomParts::new();
         custom.insert(
             "bl_5850.dat".to_owned(),

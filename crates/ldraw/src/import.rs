@@ -554,7 +554,9 @@ fn parse_lxfml(bytes: &[u8], colors: &LddColorResolver<'_>) -> Result<(Model, BT
             validate_placement_transform(part_id.as_str(), transform).map_err(|kind: ParseErrorKind| {
                 ImportError::InvalidLxfml(format!("invalid transform for {}: {kind}", part_id.as_str()))
             })?;
-            model.insert(part_id.clone(), color, transform);
+            model
+                .insert(part_id.clone(), color, transform)
+                .map_err(|e| ImportError::InvalidLxfml(format!("cannot place {}: {e}", part_id.as_str())))?;
             *placed = true;
         }
     }

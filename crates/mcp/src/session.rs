@@ -290,7 +290,7 @@ impl ModelSession {
             }
         }
 
-        let id = self.model.allocate_id();
+        let id = self.model.allocate_id().map_err(|e| e.to_string())?;
         let placement = Placement {
             id,
             part: PartId::from(part),

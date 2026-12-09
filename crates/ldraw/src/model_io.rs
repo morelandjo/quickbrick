@@ -180,7 +180,9 @@ fn flatten_file_into_model(
             continue;
         }
 
-        model.insert(PartId::new(sub.file.clone()), resolved_color, composed);
+        model
+            .insert(PartId::new(sub.file.clone()), resolved_color, composed)
+            .map_err(|_| ctx.error(file, ParseErrorKind::PlacementIdsExhausted))?;
     }
     Ok(())
 }
@@ -453,8 +455,12 @@ mod tests {
     #[test]
     fn mpd_round_trips_embedded_custom_parts() {
         let mut model = Model::new();
-        model.insert(PartId::from("3001.dat"), ColorId(4), Affine3A::IDENTITY);
-        model.insert(PartId::from("bl_5850.dat"), ColorId(72), Affine3A::IDENTITY);
+        model
+            .insert(PartId::from("3001.dat"), ColorId(4), Affine3A::IDENTITY)
+            .unwrap();
+        model
+            .insert(PartId::from("bl_5850.dat"), ColorId(72), Affine3A::IDENTITY)
+            .unwrap();
 
         let custom_doc =
             crate::parser::parse_str("0 Custom Arch\n3 16 0 0 0 10 0 0 0 10 0\n", Some("bl_5850.dat")).unwrap();
@@ -480,8 +486,12 @@ mod tests {
     #[test]
     fn mpd_save_and_load_keep_nested_custom_subparts() {
         let mut model = Model::new();
-        model.insert(PartId::from("3001.dat"), ColorId(4), Affine3A::IDENTITY);
-        model.insert(PartId::from("bl_5850.dat"), ColorId(72), Affine3A::IDENTITY);
+        model
+            .insert(PartId::from("3001.dat"), ColorId(4), Affine3A::IDENTITY)
+            .unwrap();
+        model
+            .insert(PartId::from("bl_5850.dat"), ColorId(72), Affine3A::IDENTITY)
+            .unwrap();
 
         let mut custom_parts = HashMap::new();
         custom_parts.insert(
