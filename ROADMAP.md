@@ -40,7 +40,7 @@ One line each. Order may change.
 - **[M11 Rendering](https://github.com/morelandjo/quickbrick/milestone/12)**: partly shipped (v0.3.0, v0.4.0, v0.5.0): offline photoreal render and Render Studio. Still open: POV-Ray export, turntable and build animation, render queue.
 - **[M12 Creative tools](https://github.com/morelandjo/quickbrick/milestone/13)**: mosaic, sculpture, custom part designer.
 
-These are not yet broken into issues.
+M10 and M11 are tracked as issues in their milestones; M6–M9 and M12 are not yet broken into issues.
 
 ## Out of scope
 
