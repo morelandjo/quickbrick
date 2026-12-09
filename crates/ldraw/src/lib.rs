@@ -48,7 +48,7 @@ pub use import::{
     open_studio_io_bytes,
 };
 pub use library::{
-    LibraryError, LibrarySource, PartEntry, PartIndex, PartKind, SHADOW_ZIP_NAME, ShadowLibrary,
+    DuplicatePart, LibraryError, LibrarySource, PartEntry, PartIndex, PartKind, SHADOW_ZIP_NAME, ShadowLibrary,
     default_custom_parts_dir, default_unofficial_library_path, default_user_library_dir, default_user_library_path,
     locate_library, locate_shadow_library,
 };
@@ -58,4 +58,4 @@ pub use model_io::{
 };
 pub use parser::{parse_bytes, parse_line, parse_str};
 pub use search::{CategoryCount, PartSearchIndex};
-pub use writer::{write_document, write_document_to, write_file_lines, write_line};
+pub use writer::{try_write_document, write_document, write_document_to, write_file_lines, write_line};

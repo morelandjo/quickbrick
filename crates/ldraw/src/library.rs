@@ -233,8 +233,29 @@ struct IndexedSource {
     zip_archive: Option<Arc<Mutex<zip::ZipArchive<File>>>>,
 }
 
+/// A library entry that lost a canonical-ID clash to a higher-precedence entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DuplicatePart {
+    /// Canonical lowercase LDraw identifier that clashed.
+    pub id: PartId,
+    /// Archive/relative path of the entry that won.
+    pub winner_path: String,
+    /// Archive/relative path of the skipped duplicate entry.
+    pub loser_path: String,
+}
+
 /// In-memory metadata index over an LDraw library (ZIP or folder) plus optional layered overlay
 /// libraries (unofficial parts, custom-parts folders, or custom ZIP packs), built in place.
+///
+/// Duplicate canonical IDs resolve deterministically in the following precedence order:
+/// 1. Official `parts/` (including `parts/s/`)
+/// 2. Official `p/` (including `p/48/`, `p/8/`)
+/// 3. `unofficial/parts/` (including `unofficial/parts/s/`)
+/// 4. `unofficial/p/` (including `unofficial/p/48/`, `unofficial/p/8/`)
+/// 5. Merged overlay libraries in merge order
+///
+/// Within the same tier (for example, case-only duplicates on Linux), the lexicographically
+/// smaller relative path wins. Losing entries are recorded in [`Self::duplicates`].
 #[derive(Debug, Clone)]
 pub struct PartIndex {
     sources: Vec<IndexedSource>,
@@ -242,6 +263,7 @@ pub struct PartIndex {
     /// Index into `sources` for each entry in `entries` (`0` = primary library, `1..` = overlays).
     entry_source: Vec<usize>,
     by_id: HashMap<String, usize>,
+    duplicates: Vec<DuplicatePart>,
     ldconfig_path: Option<String>,
     /// Parsed LDraw AST cache keyed by canonical part/subpart/primitive ID so heavily reused
     /// primitives (`stud.dat`, `4-4cyli.dat`, etc.) are decompressed and parsed once per session.
@@ -251,7 +273,7 @@ pub struct PartIndex {
 impl PartIndex {
     /// Build a [`PartIndex`] in place from a [`LibrarySource::Zip`] or [`LibrarySource::Folder`].
     pub fn build(source: LibrarySource) -> Result<Self, LibraryError> {
-        let mut entries = Vec::new();
+        let mut raw_entries: Vec<(u8, PartEntry)> = Vec::new();
         let mut ldconfig_path = None;
         let mut zip_archive = None;
 
@@ -273,38 +295,59 @@ impl PartIndex {
                         continue;
                     }
 
-                    let Some((kind, canonical_id)) = classify_library_path(stripped) else {
+                    let Some((kind, canonical_id, rank)) = classify_library_path_ranked(stripped) else {
                         continue;
                     };
 
                     let header = parse_part_header(BufReader::new(entry), kind);
-                    entries.push(PartEntry {
-                        id: PartId::new(canonical_id),
-                        description: header.description,
-                        category: header.category,
-                        keywords: header.keywords,
-                        kind,
-                        archive_path: raw_name,
-                    });
+                    raw_entries.push((
+                        rank,
+                        PartEntry {
+                            id: PartId::new(canonical_id),
+                            description: header.description,
+                            category: header.category,
+                            keywords: header.keywords,
+                            kind,
+                            archive_path: raw_name,
+                        },
+                    ));
                 }
                 zip_archive = Some(Arc::new(Mutex::new(archive)));
             }
             LibrarySource::Folder(root) => {
-                walk_folder(root, root, 0, &mut entries, &mut ldconfig_path, false)?;
+                walk_folder(root, root, 0, &mut raw_entries, &mut ldconfig_path, false)?;
             }
         }
 
-        let entry_source = vec![0usize; entries.len()];
-        let mut by_id = HashMap::with_capacity(entries.len());
-        for (idx, entry) in entries.iter().enumerate() {
-            by_id.insert(entry.id.as_str().to_owned(), idx);
+        // Deterministic precedence: official parts > official p > unofficial parts > unofficial p,
+        // breaking ties within a tier by lexicographical archive/relative path.
+        raw_entries.sort_by(|(ra, a), (rb, b)| ra.cmp(rb).then_with(|| a.archive_path.cmp(&b.archive_path)));
+
+        let mut entries: Vec<PartEntry> = Vec::with_capacity(raw_entries.len());
+        let mut by_id: HashMap<String, usize> = HashMap::with_capacity(raw_entries.len());
+        let mut duplicates = Vec::new();
+        for (_, entry) in raw_entries {
+            let key = entry.id.as_str().to_owned();
+            if let Some(&winner_idx) = by_id.get(&key) {
+                duplicates.push(DuplicatePart {
+                    id: entry.id,
+                    winner_path: entries[winner_idx].archive_path.clone(),
+                    loser_path: entry.archive_path,
+                });
+            } else {
+                let idx = entries.len();
+                entries.push(entry);
+                by_id.insert(key, idx);
+            }
         }
+        let entry_source = vec![0usize; entries.len()];
 
         Ok(Self {
             sources: vec![IndexedSource { source, zip_archive }],
             entries,
             entry_source,
             by_id,
+            duplicates,
             ldconfig_path,
             doc_cache: Arc::new(RwLock::new(HashMap::new())),
         })
@@ -312,7 +355,8 @@ impl PartIndex {
 
     /// Merge an overlay library (ZIP archive or folder — standard LDraw layout or flat `.dat`
     /// directory) behind existing entries. Entries whose canonical ID is already present are
-    /// skipped so official parts always take precedence. Returns the number of new entries added.
+    /// skipped so official parts always take precedence, and are recorded in [`Self::duplicates`].
+    /// Returns the number of new entries added.
     pub fn merge_overlay_path(&mut self, path: &Path) -> Result<usize, LibraryError> {
         let source = if path.is_file() {
             LibrarySource::Zip(path.to_path_buf())
@@ -322,7 +366,7 @@ impl PartIndex {
             return Err(LibraryError::InvalidSource(path.to_path_buf()));
         };
 
-        let mut overlay_entries = Vec::new();
+        let mut overlay_entries: Vec<(u8, PartEntry)> = Vec::new();
         let mut unused_ldconfig = None;
         let mut zip_archive = None;
 
@@ -337,18 +381,21 @@ impl PartIndex {
                     }
                     let raw_name = entry.name()?.into_owned();
                     let norm = raw_name.replace('\\', "/");
-                    let Some((kind, canonical_id)) = classify_overlay_path(&norm) else {
+                    let Some((kind, canonical_id, rank)) = classify_overlay_path_ranked(&norm) else {
                         continue;
                     };
                     let header = parse_part_header(BufReader::new(entry), kind);
-                    overlay_entries.push(PartEntry {
-                        id: PartId::new(canonical_id),
-                        description: header.description,
-                        category: header.category,
-                        keywords: header.keywords,
-                        kind,
-                        archive_path: raw_name,
-                    });
+                    overlay_entries.push((
+                        rank,
+                        PartEntry {
+                            id: PartId::new(canonical_id),
+                            description: header.description,
+                            category: header.category,
+                            keywords: header.keywords,
+                            kind,
+                            archive_path: raw_name,
+                        },
+                    ));
                 }
                 zip_archive = Some(Arc::new(Mutex::new(archive)));
             }
@@ -357,12 +404,19 @@ impl PartIndex {
             }
         }
 
+        overlay_entries.sort_by(|(ra, a), (rb, b)| ra.cmp(rb).then_with(|| a.archive_path.cmp(&b.archive_path)));
+
         let source_idx = self.sources.len();
         self.sources.push(IndexedSource { source, zip_archive });
         let mut added = 0usize;
-        for entry in overlay_entries {
+        for (_, entry) in overlay_entries {
             let key = entry.id.as_str().to_owned();
-            if self.by_id.contains_key(&key) {
+            if let Some(&winner_idx) = self.by_id.get(&key) {
+                self.duplicates.push(DuplicatePart {
+                    id: entry.id,
+                    winner_path: self.entries[winner_idx].archive_path.clone(),
+                    loser_path: entry.archive_path,
+                });
                 continue;
             }
             let idx = self.entries.len();
@@ -375,6 +429,12 @@ impl PartIndex {
             self.doc_cache.write().unwrap_or_else(PoisonError::into_inner).clear();
         }
         Ok(added)
+    }
+
+    /// Entries that were skipped during indexing or overlay merging because a higher-precedence
+    /// entry already claimed the same canonical part ID.
+    pub fn duplicates(&self) -> &[DuplicatePart] {
+        &self.duplicates
     }
 
     pub fn source(&self) -> &LibrarySource {
@@ -690,7 +750,7 @@ fn walk_folder(
     root: &Path,
     dir: &Path,
     depth: usize,
-    entries: &mut Vec<PartEntry>,
+    entries: &mut Vec<(u8, PartEntry)>,
     ldconfig_path: &mut Option<String>,
     overlay_mode: bool,
 ) -> Result<(), LibraryError> {
@@ -720,23 +780,26 @@ fn walk_folder(
             continue;
         }
         let classified = if overlay_mode {
-            classify_overlay_path(&rel_str)
+            classify_overlay_path_ranked(&rel_str)
         } else {
-            classify_library_path(&rel_str)
+            classify_library_path_ranked(&rel_str)
         };
-        let Some((kind, canonical_id)) = classified else {
+        let Some((kind, canonical_id, rank)) = classified else {
             continue;
         };
         let file = File::open(&path)?;
         let header = parse_part_header(BufReader::new(file), kind);
-        entries.push(PartEntry {
-            id: PartId::new(canonical_id),
-            description: header.description,
-            category: header.category,
-            keywords: header.keywords,
-            kind,
-            archive_path: rel_str,
-        });
+        entries.push((
+            rank,
+            PartEntry {
+                id: PartId::new(canonical_id),
+                description: header.description,
+                category: header.category,
+                keywords: header.keywords,
+                kind,
+                archive_path: rel_str,
+            },
+        ));
     }
     Ok(())
 }
@@ -755,38 +818,50 @@ fn normalise_part_id(id: &str) -> String {
 }
 
 fn classify_library_path(rel: &str) -> Option<(PartKind, String)> {
+    classify_library_path_ranked(rel).map(|(kind, id, _)| (kind, id))
+}
+
+/// Classify a path inside a primary LDraw library (`parts/`, `p/`, `unofficial/parts/`,
+/// `unofficial/p/`), returning `(PartKind, canonical_id, precedence_rank)` where lower rank wins
+/// duplicate clashes: `0` = official `parts/`, `1` = official `p/`, `2` = `unofficial/parts/`,
+/// `3` = `unofficial/p/`.
+fn classify_library_path_ranked(rel: &str) -> Option<(PartKind, String, u8)> {
     let lower = rel.to_ascii_lowercase();
     if !lower.ends_with(".dat") {
         return None;
     }
-    if let Some(rest) = lower.strip_prefix("parts/s/") {
-        return Some((PartKind::Subpart, format!("s/{rest}")));
+    let (sub, rank_offset) = match lower.strip_prefix("unofficial/") {
+        Some(rest) => (rest, 2u8),
+        None => (lower.as_str(), 0u8),
+    };
+    if let Some(rest) = sub.strip_prefix("parts/s/") {
+        return Some((PartKind::Subpart, format!("s/{rest}"), rank_offset));
     }
-    if let Some(rest) = lower.strip_prefix("parts/") {
-        return Some((PartKind::Part, rest.to_owned()));
+    if let Some(rest) = sub.strip_prefix("parts/") {
+        return Some((PartKind::Part, rest.to_owned(), rank_offset));
     }
-    if let Some(rest) = lower.strip_prefix("p/48/") {
-        return Some((PartKind::HiResPrimitive, format!("48/{rest}")));
+    if let Some(rest) = sub.strip_prefix("p/48/") {
+        return Some((PartKind::HiResPrimitive, format!("48/{rest}"), rank_offset + 1));
     }
-    if let Some(rest) = lower.strip_prefix("p/8/") {
-        return Some((PartKind::LowResPrimitive, format!("8/{rest}")));
+    if let Some(rest) = sub.strip_prefix("p/8/") {
+        return Some((PartKind::LowResPrimitive, format!("8/{rest}"), rank_offset + 1));
     }
-    if let Some(rest) = lower.strip_prefix("p/") {
-        return Some((PartKind::Primitive, rest.to_owned()));
+    if let Some(rest) = sub.strip_prefix("p/") {
+        return Some((PartKind::Primitive, rest.to_owned(), rank_offset + 1));
     }
     None
 }
 
 /// Classify a path from an overlay library (unofficial archive, custom ZIP pack, or flat custom
-/// parts folder). Accepts standard LDraw trees (`parts/`, `p/`, with an optional single wrapper
-/// folder) as well as flat `.dat` files and `s/` / `48/` / `8/` subdirectories.
-fn classify_overlay_path(rel: &str) -> Option<(PartKind, String)> {
+/// parts folder). Accepts standard LDraw trees (`parts/`, `p/`, `unofficial/parts/`, with an
+/// optional single wrapper folder) as well as flat `.dat` files and `s/` / `48/` / `8/` subdirs.
+fn classify_overlay_path_ranked(rel: &str) -> Option<(PartKind, String, u8)> {
     let trimmed = rel.trim_start_matches('/');
-    if let Some(found) = classify_library_path(strip_ldraw_root(trimmed)) {
+    if let Some(found) = classify_library_path_ranked(strip_ldraw_root(trimmed)) {
         return Some(found);
     }
     if let Some((_, rest)) = trimmed.split_once('/')
-        && let Some(found) = classify_library_path(rest)
+        && let Some(found) = classify_library_path_ranked(rest)
     {
         return Some(found);
     }
@@ -795,16 +870,16 @@ fn classify_overlay_path(rel: &str) -> Option<(PartKind, String)> {
         return None;
     }
     if let Some(rest) = lower.strip_prefix("s/") {
-        return Some((PartKind::Subpart, format!("s/{rest}")));
+        return Some((PartKind::Subpart, format!("s/{rest}"), 0));
     }
     if let Some(rest) = lower.strip_prefix("48/") {
-        return Some((PartKind::HiResPrimitive, format!("48/{rest}")));
+        return Some((PartKind::HiResPrimitive, format!("48/{rest}"), 1));
     }
     if let Some(rest) = lower.strip_prefix("8/") {
-        return Some((PartKind::LowResPrimitive, format!("8/{rest}")));
+        return Some((PartKind::LowResPrimitive, format!("8/{rest}"), 1));
     }
     if !lower.contains('/') {
-        return Some((PartKind::Part, lower));
+        return Some((PartKind::Part, lower, 0));
     }
     None
 }
@@ -928,7 +1003,7 @@ mod tests {
         let mut entries = Vec::new();
         let mut ldconfig = None;
         walk_folder(&base, &base, 0, &mut entries, &mut ldconfig, false).unwrap();
-        let ids: Vec<&str> = entries.iter().map(|e| e.id.as_str()).collect();
+        let ids: Vec<&str> = entries.iter().map(|(_, e)| e.id.as_str()).collect();
         assert!(ids.iter().any(|id| id.ends_with("3001.dat")), "{ids:?}");
         assert!(!ids.iter().any(|id| id.contains("9999")), "{ids:?}");
         assert_eq!(entries.len(), 1, "{ids:?}");
@@ -1094,6 +1169,74 @@ mod tests {
         assert_eq!(index.get("99999.dat").unwrap().description, "Unofficial Pack Part");
         assert!(index.read_entry_bytes("custom1.dat").is_ok());
         assert!(index.read_entry_bytes("99999.dat").is_ok());
+        // The skipped custom override of 3001.dat is recorded as a duplicate loser.
+        assert_eq!(index.duplicates().len(), 1);
+        assert_eq!(index.duplicates()[0].id.as_str(), "3001.dat");
+        assert_eq!(index.duplicates()[0].winner_path, "parts/3001.dat");
+        assert_eq!(index.duplicates()[0].loser_path, "3001.dat");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unofficial_folder_is_indexed_with_deterministic_precedence_and_duplicate_list() {
+        let base = std::env::temp_dir().join(format!("quickbrick-unofficial-dup-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("parts")).unwrap();
+        fs::create_dir_all(base.join("p")).unwrap();
+        fs::create_dir_all(base.join("unofficial/parts")).unwrap();
+        fs::create_dir_all(base.join("unofficial/p")).unwrap();
+
+        // Official part + unofficial part with same ID -> official wins.
+        fs::write(base.join("parts/3001.dat"), "0 Official Brick\n").unwrap();
+        fs::write(base.join("unofficial/parts/3001.dat"), "0 Unofficial Shadow\n").unwrap();
+        // Part in both parts/ and p/ -> parts/ wins.
+        fs::write(base.join("parts/clash.dat"), "0 From Parts\n").unwrap();
+        fs::write(base.join("p/clash.dat"), "0 From Primitives\n").unwrap();
+        // Unofficial-only part & primitive -> both indexed.
+        fs::write(base.join("unofficial/parts/u100.dat"), "0 Unofficial Only Part\n").unwrap();
+        fs::write(base.join("unofficial/p/uprim.dat"), "0 Unofficial Primitive\n").unwrap();
+
+        let index = PartIndex::build(LibrarySource::Folder(base.clone())).unwrap();
+        assert_eq!(index.len(), 4);
+        assert_eq!(index.get("3001.dat").unwrap().description, "Official Brick");
+        assert_eq!(index.get("clash.dat").unwrap().description, "From Parts");
+        assert_eq!(index.get("u100.dat").unwrap().description, "Unofficial Only Part");
+        assert_eq!(index.get("uprim.dat").unwrap().description, "Unofficial Primitive");
+
+        // Both losing duplicates are recorded deterministically.
+        assert_eq!(index.duplicates().len(), 2);
+        assert!(
+            index
+                .duplicates()
+                .iter()
+                .any(|d| d.id.as_str() == "3001.dat" && d.loser_path == "unofficial/parts/3001.dat")
+        );
+        assert!(
+            index
+                .duplicates()
+                .iter()
+                .any(|d| d.id.as_str() == "clash.dat" && d.loser_path == "p/clash.dat")
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn folder_walk_handles_symlink_loop_without_recursing() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!("quickbrick-symlink-loop-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("parts")).unwrap();
+        fs::write(base.join("parts/3001.dat"), "0 Real Brick\n").unwrap();
+        // Create a directory symlink loop inside parts/.
+        symlink(&base, base.join("parts/loop_to_root")).unwrap();
+
+        let index = PartIndex::build(LibrarySource::Folder(base.clone())).unwrap();
+        assert_eq!(index.len(), 1);
+        assert_eq!(index.get("3001.dat").unwrap().description, "Real Brick");
 
         let _ = fs::remove_dir_all(&base);
     }

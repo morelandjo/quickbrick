@@ -384,6 +384,21 @@ fn run_library_status(args: &[String]) -> ExitCode {
             let colors = index.load_color_table().map(|t| t.len()).unwrap_or(0);
             println!("Library ({kind_str}): {path_display}");
             println!("Entries: {total} total ({parts} parts)");
+            let dups = index.duplicates();
+            if !dups.is_empty() {
+                println!("Duplicates skipped: {}", dups.len());
+                for dup in dups.iter().take(10) {
+                    println!(
+                        "  - {}: kept {}, skipped {}",
+                        dup.id.as_str(),
+                        dup.winner_path,
+                        dup.loser_path
+                    );
+                }
+                if dups.len() > 10 {
+                    println!("  ... and {} more", dups.len() - 10);
+                }
+            }
             println!("LDConfig colours: {colors}");
             println!("Cache dir: {}", default_mesh_cache_dir().display());
             ExitCode::SUCCESS

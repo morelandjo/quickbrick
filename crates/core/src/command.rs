@@ -13,6 +13,8 @@ pub enum CommandError {
     DuplicatePlacement(PlacementId),
     /// Attempted to modify or remove a [`PlacementId`] that does not exist in the model.
     MissingPlacement(PlacementId),
+    /// Attempted to insert a placement at an explicit index past the end of the model (`index > len`).
+    IndexOutOfBounds { index: usize, len: usize },
 }
 
 impl fmt::Display for CommandError {
@@ -20,6 +22,9 @@ impl fmt::Display for CommandError {
         match self {
             Self::DuplicatePlacement(id) => write!(f, "placement {id} already exists"),
             Self::MissingPlacement(id) => write!(f, "placement {id} not found"),
+            Self::IndexOutOfBounds { index, len } => {
+                write!(f, "insertion index {index} out of bounds for model of length {len}")
+            }
         }
     }
 }
@@ -62,6 +67,14 @@ impl Command {
     pub fn apply(&self, model: &mut Model) -> Result<Self, CommandError> {
         match self {
             Self::Add { placement, index } => {
+                if let Some(idx) = *index
+                    && idx > model.len()
+                {
+                    return Err(CommandError::IndexOutOfBounds {
+                        index: idx,
+                        len: model.len(),
+                    });
+                }
                 let inserted = match *index {
                     Some(idx) => model.insert_at_with_id(idx, placement.clone()),
                     None => model.insert_with_id(placement.clone()),
@@ -242,12 +255,20 @@ mod tests {
             0 => {
                 let id = model.allocate_id();
                 let part_num = 3001 + (rng.next_u64() % 5);
-                Command::add(Placement {
-                    id,
-                    part: PartId::from(format!("{part_num}.dat")),
-                    color: ColorId((rng.next_u64() % 16) as u32),
-                    transform: rng.next_transform(),
-                })
+                let index = if rng.next_u64().is_multiple_of(2) {
+                    Some(rng.next_usize(model.len() + 1))
+                } else {
+                    None
+                };
+                Command::Add {
+                    placement: Placement {
+                        id,
+                        part: PartId::from(format!("{part_num}.dat")),
+                        color: ColorId((rng.next_u64() % 16) as u32),
+                        transform: rng.next_transform(),
+                    },
+                    index,
+                }
             }
             1 => {
                 let idx = rng.next_usize(model.len());
@@ -309,6 +330,30 @@ mod tests {
 
             let steps = 1 + rng.next_usize(40);
             for _ in 0..steps {
+                // Periodically inject an invalid command (out-of-bounds index, duplicate ID, or
+                // missing ID) and verify it fails cleanly without mutating model or history.
+                if rng.next_usize(6) == 0 {
+                    let before_placements = model.placements().to_vec();
+                    let before_undo = stack.undo_len();
+                    let before_redo = stack.redo_len();
+                    let bad_cmd = match rng.next_usize(3) {
+                        0 => Command::Add {
+                            placement: Placement {
+                                id: model.allocate_id(),
+                                part: PartId::from("3001.dat"),
+                                color: ColorId(4),
+                                transform: Affine3A::IDENTITY,
+                            },
+                            index: Some(model.len() + 1),
+                        },
+                        1 if !model.is_empty() => Command::add(model.placements()[0].clone()),
+                        _ => Command::Remove(PlacementId::from_raw(999_999)),
+                    };
+                    assert!(stack.execute(&mut model, bad_cmd).is_err());
+                    assert_eq!(model.placements(), before_placements.as_slice());
+                    assert_eq!(stack.undo_len(), before_undo);
+                    assert_eq!(stack.redo_len(), before_redo);
+                }
                 let cmd = gen_random_command(&mut rng, &mut model, true);
                 stack.execute(&mut model, cmd).unwrap();
             }

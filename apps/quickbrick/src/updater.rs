@@ -61,6 +61,7 @@ pub struct AvailableUpdate {
     pub release_url: String,
     pub notes: String,
     pub linux_tarball_url: Option<String>,
+    pub linux_tarball_size: Option<u64>,
     pub checksums_url: Option<String>,
     pub signature_url: Option<String>,
     /// Whether in-place self-update is possible; decided once when the check finishes.
@@ -69,15 +70,25 @@ pub struct AvailableUpdate {
     pub missing_signing_key: bool,
 }
 
+/// Progress snapshot emitted while downloading, verifying, and installing a release.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InstallProgress {
+    pub message: String,
+    /// Overall progress in `0.0..=1.0`.
+    pub fraction: f32,
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+}
+
 /// Current state of the in-app updater.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub enum UpdateStatus {
     #[default]
     Idle,
     Checking,
     UpToDate,
     Available(AvailableUpdate),
-    Installing(String),
+    Installing(InstallProgress),
     InstalledRestartRequired(String),
     Error(String),
 }
@@ -87,7 +98,7 @@ enum UpdateEvent {
         silent: bool,
         result: Result<Option<AvailableUpdate>, String>,
     },
-    InstallProgress(String),
+    InstallProgress(InstallProgress),
     InstallFinished(Result<String, String>),
 }
 
@@ -95,6 +106,8 @@ enum UpdateEvent {
 #[derive(Default)]
 pub struct UpdaterState {
     status: UpdateStatus,
+    /// Cached release metadata kept visible in the update popup while downloading and after install.
+    latest_release: Option<AvailableUpdate>,
     rx: Option<mpsc::Receiver<UpdateEvent>>,
     banner_dismissed: bool,
     window_open: bool,
@@ -171,17 +184,24 @@ impl UpdaterState {
     }
 
     /// Start downloading, signature and SHA-256 verifying, and installing `update` (user-local Linux
-    /// installs).
+    /// installs). Opens the update popup so progress, release notes, and Restart Now stay together.
     pub fn start_self_update(&mut self, update: AvailableUpdate, egui_ctx: egui::Context) {
         if self.is_busy() || !update.can_self_update {
             return;
         }
+        self.latest_release = Some(update.clone());
+        self.window_open = true;
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
-        self.status = UpdateStatus::Installing(format!("Downloading {}...", update.version));
+        self.status = UpdateStatus::Installing(InstallProgress {
+            message: format!("Preparing update {}...", update.version),
+            fraction: 0.02,
+            downloaded_bytes: 0,
+            total_bytes: update.linux_tarball_size,
+        });
         thread::spawn(move || {
-            let result = run_linux_self_update(&update, |msg| {
-                let _ = tx.send(UpdateEvent::InstallProgress(msg));
+            let result = run_linux_self_update(&update, |progress| {
+                let _ = tx.send(UpdateEvent::InstallProgress(progress));
                 egui_ctx.request_repaint();
             });
             let _ = tx.send(UpdateEvent::InstallFinished(result));
@@ -200,9 +220,11 @@ impl UpdaterState {
                         match result {
                             Ok(Some(update)) => {
                                 self.banner_dismissed = false;
+                                self.latest_release = Some(update.clone());
                                 self.status = UpdateStatus::Available(update);
                             }
                             Ok(None) => {
+                                self.latest_release = None;
                                 self.status = if silent {
                                     UpdateStatus::Idle
                                 } else {
@@ -218,8 +240,8 @@ impl UpdaterState {
                             }
                         }
                     }
-                    UpdateEvent::InstallProgress(msg) => {
-                        self.status = UpdateStatus::Installing(msg);
+                    UpdateEvent::InstallProgress(progress) => {
+                        self.status = UpdateStatus::Installing(progress);
                     }
                     UpdateEvent::InstallFinished(res) => {
                         done = true;
@@ -236,9 +258,11 @@ impl UpdaterState {
         }
     }
 
-    /// Render a non-intrusive top banner when a newer release is available or finished installing.
+    /// Render a minimal top notification bar when a newer release is available (or if the user
+    /// closed the update popup while an update is downloading / ready to restart). Clicking
+    /// **Update Now** opens the update popup with release notes, download progress, and restart.
     pub fn ui_banner(&mut self, ui: &mut egui::Ui) {
-        if self.banner_dismissed {
+        if self.banner_dismissed || self.window_open {
             return;
         }
         match self.status.clone() {
@@ -252,11 +276,8 @@ impl UpdaterState {
                                 update.version
                             ),
                         );
-                        if update.can_self_update && ui.button("Update Now").clicked() {
-                            self.start_self_update(update.clone(), ui.ctx().clone());
-                        }
-                        if ui.button("Download Page").clicked() {
-                            ui.ctx().open_url(egui::OpenUrl::new_tab(&update.release_url));
+                        if ui.button("Update Now").clicked() {
+                            self.window_open = true;
                         }
                         if ui.button("Dismiss").clicked() {
                             self.banner_dismissed = true;
@@ -264,11 +285,14 @@ impl UpdaterState {
                     });
                 });
             }
-            UpdateStatus::Installing(msg) => {
+            UpdateStatus::Installing(progress) => {
                 egui::Panel::top("update_banner").show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(msg);
+                        ui.label(format!("Updating QuickBrick ({:.0}%)...", progress.fraction * 100.0));
+                        if ui.button("Show Progress").clicked() {
+                            self.window_open = true;
+                        }
                     });
                 });
             }
@@ -277,10 +301,10 @@ impl UpdaterState {
                     ui.horizontal(|ui| {
                         ui.colored_label(
                             egui::Color32::from_rgb(74, 222, 128),
-                            format!("Updated to {ver}! Restart QuickBrick to use the new version."),
+                            format!("QuickBrick {ver} is ready to apply."),
                         );
-                        if ui.button("Restart Now").clicked() {
-                            self.restart_requested = true;
+                        if ui.button("Open Update").clicked() {
+                            self.window_open = true;
                         }
                         if ui.button("Dismiss").clicked() {
                             self.banner_dismissed = true;
@@ -308,19 +332,56 @@ impl UpdaterState {
         ui.small("Checking contacts GitHub's API (api.github.com) for the latest release.");
     }
 
-    /// Render the **Check for Updates** and **About QuickBrick** windows when open.
+    /// Render the **Update QuickBrick** popup (release notes, download progress bar, and Restart
+    /// Now) and **About QuickBrick** window when open.
     pub fn ui_windows(&mut self, ctx: &egui::Context) {
         if self.window_open {
             let mut open = self.window_open;
             let status_snapshot = self.status.clone();
-            egui::Window::new("Software Updates")
+            let release_snapshot = self.latest_release.clone();
+            let mut close_clicked = false;
+            egui::Window::new("Update QuickBrick")
                 .open(&mut open)
                 .collapsible(false)
-                .resizable(false)
-                .default_width(380.0)
+                .resizable(true)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .default_width(480.0)
+                .min_width(380.0)
                 .show(ctx, |ui| {
-                    ui.label(format!("Installed version: v{CURRENT_VERSION}"));
+                    ui.horizontal(|ui| {
+                        if let Some(rel) = &release_snapshot {
+                            ui.strong(format!("v{CURRENT_VERSION} → {}", rel.version));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.hyperlink_to("View on GitHub", &rel.release_url);
+                            });
+                        } else {
+                            ui.label(format!("Installed version: v{CURRENT_VERSION}"));
+                        }
+                    });
                     ui.separator();
+
+                    // Show GitHub Release notes whenever we have release metadata (available,
+                    // downloading, ready to restart, or retry after error).
+                    if let Some(rel) = &release_snapshot {
+                        ui.strong(format!("What's new in {}", rel.version));
+                        ui.add_space(4.0);
+                        egui::Frame::NONE
+                            .fill(egui::Color32::from_rgb(24, 28, 36))
+                            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(56, 62, 76)))
+                            .corner_radius(egui::CornerRadius::same(6))
+                            .inner_margin(egui::Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                egui::ScrollArea::vertical()
+                                    .id_salt("update_release_notes_scroll")
+                                    .max_height(240.0)
+                                    .show(ui, |ui| {
+                                        render_release_notes(ui, &rel.notes);
+                                    });
+                            });
+                        ui.add_space(8.0);
+                    }
+
                     match status_snapshot {
                         UpdateStatus::Idle => {
                             if ui.button("Check Now").clicked() {
@@ -344,55 +405,90 @@ impl UpdaterState {
                             }
                         }
                         UpdateStatus::Available(update) => {
-                            ui.strong(format!("New version available: {}", update.version));
-                            if !update.notes.trim().is_empty() {
-                                ui.add_space(4.0);
-                                egui::ScrollArea::vertical().max_height(140.0).show(ui, |ui| {
-                                    ui.label(&update.notes);
-                                });
-                            }
-                            ui.add_space(6.0);
                             ui.horizontal(|ui| {
-                                if update.can_self_update && ui.button("Download & Install Update").clicked() {
-                                    self.start_self_update(update.clone(), ctx.clone());
+                                if update.can_self_update {
+                                    let btn = egui::Button::new("Download & Install")
+                                        .fill(egui::Color32::from_rgb(37, 99, 235));
+                                    if ui.add(btn).clicked() {
+                                        self.start_self_update(update.clone(), ctx.clone());
+                                    }
                                 }
                                 if ui.button("Open Release Page").clicked() {
                                     ctx.open_url(egui::OpenUrl::new_tab(&update.release_url));
                                 }
+                                if ui.button("Later").clicked() {
+                                    close_clicked = true;
+                                }
                             });
                             if update.missing_signing_key {
+                                ui.add_space(4.0);
                                 ui.small(
                                     "This build has no update signing key, so it cannot install updates \
                                      itself: download the new version from GitHub Releases.",
                                 );
                             } else if !update.can_self_update {
+                                ui.add_space(4.0);
                                 ui.small(
                                     "In-app install only updates a user install made by install-user.sh on Linux, from a signed \
                                      release: download the new version from GitHub Releases.",
                                 );
                             }
                         }
-                        UpdateStatus::Installing(msg) => {
+                        UpdateStatus::Installing(progress) => {
+                            let bar = egui::ProgressBar::new(progress.fraction.clamp(0.0, 1.0))
+                                .show_percentage()
+                                .animate(true)
+                                .text(&progress.message);
+                            ui.add(bar);
+                            ui.add_space(4.0);
                             ui.horizontal(|ui| {
                                 ui.spinner();
-                                ui.label(msg);
+                                if let Some(total) = progress.total_bytes
+                                    && progress.downloaded_bytes > 0
+                                {
+                                    ui.small(format!(
+                                        "{} / {}",
+                                        format_bytes_mb(progress.downloaded_bytes),
+                                        format_bytes_mb(total)
+                                    ));
+                                } else {
+                                    ui.small("Please wait while the update is verified and installed...");
+                                }
                             });
                         }
                         UpdateStatus::InstalledRestartRequired(ver) => {
+                            let bar = egui::ProgressBar::new(1.0)
+                                .fill(egui::Color32::from_rgb(34, 197, 94))
+                                .text(format!("Updated to {ver}"));
+                            ui.add(bar);
+                            ui.add_space(6.0);
                             ui.colored_label(
                                 egui::Color32::from_rgb(74, 222, 128),
-                                format!("Updated to {ver}. Restart QuickBrick to use the new version."),
+                                format!("QuickBrick {ver} is installed. Restart to apply the update."),
                             );
                             ui.add_space(6.0);
-                            if ui.button("Restart Now").clicked() {
-                                self.restart_requested = true;
-                            }
+                            ui.horizontal(|ui| {
+                                let restart_btn = egui::Button::new("Restart Now")
+                                    .fill(egui::Color32::from_rgb(22, 163, 74));
+                                if ui.add(restart_btn).clicked() {
+                                    self.restart_requested = true;
+                                }
+                                if ui.button("Later").clicked() {
+                                    close_clicked = true;
+                                }
+                            });
                         }
                         UpdateStatus::Error(err) => {
                             ui.colored_label(egui::Color32::from_rgb(235, 95, 95), err);
-                            ui.add_space(4.0);
+                            ui.add_space(6.0);
                             ui.horizontal(|ui| {
-                                if ui.button("Retry").clicked() {
+                                if let Some(rel) = release_snapshot.clone()
+                                    && rel.can_self_update
+                                    && ui.button("Retry Download").clicked()
+                                {
+                                    self.start_self_update(rel, ctx.clone());
+                                }
+                                if ui.button("Check Again").clicked() {
                                     self.start_check(false, ctx.clone());
                                 }
                                 if ui.button("Open Releases Page").clicked() {
@@ -401,10 +497,12 @@ impl UpdaterState {
                             });
                         }
                     }
+
+                    ui.add_space(4.0);
                     ui.separator();
                     self.ui_auto_check_toggle(ui);
                 });
-            self.window_open = open;
+            self.window_open = open && !close_clicked;
         }
 
         if self.about_open {
@@ -605,6 +703,8 @@ struct GhRelease {
 struct GhAsset {
     name: String,
     browser_download_url: String,
+    #[serde(default)]
+    size: Option<u64>,
 }
 
 fn user_agent() -> String {
@@ -653,7 +753,12 @@ fn fetch_latest_release() -> Result<Option<AvailableUpdate>, String> {
             .map(|a| a.browser_download_url.clone())
             .filter(|url| is_trusted_asset_url(url))
     };
-    let linux_tarball_url = trusted_asset(LINUX_TARBALL_ASSET);
+    let linux_tarball_asset = rel
+        .assets
+        .iter()
+        .find(|a| a.name == LINUX_TARBALL_ASSET && is_trusted_asset_url(&a.browser_download_url));
+    let linux_tarball_url = linux_tarball_asset.map(|a| a.browser_download_url.clone());
+    let linux_tarball_size = linux_tarball_asset.and_then(|a| a.size);
     let checksums_url = trusted_asset(CHECKSUMS_ASSET);
     let signature_url = trusted_asset(SIGNATURE_ASSET);
     let has_signing_key = embedded_public_key().is_some();
@@ -675,6 +780,7 @@ fn fetch_latest_release() -> Result<Option<AvailableUpdate>, String> {
         release_url,
         notes: rel.body,
         linux_tarball_url,
+        linux_tarball_size,
         checksums_url,
         signature_url,
         can_self_update,
@@ -759,10 +865,59 @@ fn create_new_private_file(path: &Path) -> std::io::Result<fs::File> {
     options.open(path)
 }
 
+/// Render GitHub Release markdown notes cleanly inside the update popup.
+fn render_release_notes(ui: &mut egui::Ui, notes: &str) {
+    let trimmed = notes.trim();
+    if trimmed.is_empty() {
+        ui.weak("No release notes were included for this release.");
+        return;
+    }
+    for raw_line in trimmed.lines() {
+        let line = raw_line.trim_end();
+        if line.trim().is_empty() {
+            ui.add_space(4.0);
+        } else if let Some(heading) = line
+            .strip_prefix("### ")
+            .or_else(|| line.strip_prefix("## "))
+            .or_else(|| line.strip_prefix("# "))
+        {
+            ui.add_space(2.0);
+            ui.strong(heading.trim());
+        } else if let Some(bullet) = line
+            .trim_start()
+            .strip_prefix("- ")
+            .or_else(|| line.trim_start().strip_prefix("* "))
+        {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("•");
+                ui.label(bullet.trim());
+            });
+        } else {
+            ui.label(line);
+        }
+    }
+}
+
+fn format_bytes_mb(bytes: u64) -> String {
+    format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+}
+
 /// Copy `reader` into `writer`, hashing as it goes, and return the lowercase SHA-256 hex digest.
+#[cfg(test)]
 fn copy_and_hash(reader: &mut impl Read, writer: &mut impl Write) -> std::io::Result<String> {
+    copy_and_hash_with_progress(reader, writer, |_| {})
+}
+
+/// Same as [`copy_and_hash`], invoking `on_bytes(total_copied)` as chunks arrive.
+fn copy_and_hash_with_progress(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    mut on_bytes: impl FnMut(u64),
+) -> std::io::Result<String> {
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
+    let mut copied = 0u64;
+    let mut last_reported = 0u64;
     loop {
         let n = match reader.read(&mut buf) {
             Ok(0) => break,
@@ -773,12 +928,23 @@ fn copy_and_hash(reader: &mut impl Read, writer: &mut impl Write) -> std::io::Re
         let chunk = buf.get(..n).unwrap_or_default();
         hasher.update(chunk);
         writer.write_all(chunk)?;
+        copied = copied.saturating_add(n as u64);
+        if copied.saturating_sub(last_reported) >= 128 * 1024 {
+            last_reported = copied;
+            on_bytes(copied);
+        }
+    }
+    if copied != last_reported {
+        on_bytes(copied);
     }
     writer.flush()?;
     Ok(hasher.finalize_hex())
 }
 
-fn run_linux_self_update(update: &AvailableUpdate, mut on_progress: impl FnMut(String)) -> Result<String, String> {
+fn run_linux_self_update(
+    update: &AvailableUpdate,
+    mut on_progress: impl FnMut(InstallProgress),
+) -> Result<String, String> {
     let tarball_url = update
         .linux_tarball_url
         .as_deref()
@@ -809,7 +975,13 @@ fn run_linux_self_update(update: &AvailableUpdate, mut on_progress: impl FnMut(S
         .build();
     let agent = ureq::Agent::new_with_config(config);
 
-    on_progress(format!("Downloading {CHECKSUMS_ASSET}..."));
+    let known_total = update.linux_tarball_size;
+    on_progress(InstallProgress {
+        message: format!("Downloading {CHECKSUMS_ASSET}..."),
+        fraction: 0.04,
+        downloaded_bytes: 0,
+        total_bytes: known_total,
+    });
     let checksums_bytes = agent
         .get(checksums_url)
         .header("User-Agent", &user_agent())
@@ -821,7 +993,12 @@ fn run_linux_self_update(update: &AvailableUpdate, mut on_progress: impl FnMut(S
         .read_to_vec()
         .map_err(|e| format!("Failed to read checksums: {e}"))?;
 
-    on_progress(format!("Downloading {SIGNATURE_ASSET}..."));
+    on_progress(InstallProgress {
+        message: format!("Downloading {SIGNATURE_ASSET}..."),
+        fraction: 0.07,
+        downloaded_bytes: 0,
+        total_bytes: known_total,
+    });
     let signature_text = agent
         .get(signature_url)
         .header("User-Agent", &user_agent())
@@ -834,7 +1011,12 @@ fn run_linux_self_update(update: &AvailableUpdate, mut on_progress: impl FnMut(S
         .map_err(|e| format!("Failed to read {SIGNATURE_ASSET}: {e}"))?;
 
     // Verify the signature over the exact downloaded bytes before trusting any hash in them.
-    on_progress(format!("Verifying the signature on {CHECKSUMS_ASSET}..."));
+    on_progress(InstallProgress {
+        message: format!("Verifying signature on {CHECKSUMS_ASSET}..."),
+        fraction: 0.10,
+        downloaded_bytes: 0,
+        total_bytes: known_total,
+    });
     verify_checksums_signature(&public_key, &checksums_bytes, &signature_text)?;
     let checksums_text =
         String::from_utf8(checksums_bytes).map_err(|_| format!("{CHECKSUMS_ASSET} is not valid UTF-8"))?;
@@ -846,26 +1028,55 @@ fn run_linux_self_update(update: &AvailableUpdate, mut on_progress: impl FnMut(S
     let staging = create_private_dir(&staging_base_dir())?;
     let archive_path = staging.path().join(LINUX_TARBALL_ASSET);
 
-    on_progress(format!("Downloading {LINUX_TARBALL_ASSET}..."));
+    on_progress(InstallProgress {
+        message: format!("Downloading {LINUX_TARBALL_ASSET}..."),
+        fraction: 0.12,
+        downloaded_bytes: 0,
+        total_bytes: known_total,
+    });
     let resp = agent
         .get(tarball_url)
         .header("User-Agent", &user_agent())
         .call()
         .map_err(|e| format!("Failed to download release tarball: {e}"))?;
+    let content_len = resp
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .or(known_total);
     let mut reader = resp.into_body().into_with_config().limit(MAX_TARBALL_BYTES).reader();
     let mut file = create_new_private_file(&archive_path).map_err(|e| format!("Failed to stage tarball: {e}"))?;
-    let actual_hash =
-        copy_and_hash(&mut reader, &mut file).map_err(|e| format!("Failed while downloading tarball: {e}"))?;
+    let actual_hash = copy_and_hash_with_progress(&mut reader, &mut file, |downloaded| {
+        let dl_frac = content_len.map_or(0.5, |tot| (downloaded as f32 / tot.max(1) as f32).clamp(0.0, 1.0));
+        on_progress(InstallProgress {
+            message: format!("Downloading {LINUX_TARBALL_ASSET}..."),
+            fraction: 0.12 + dl_frac * 0.76,
+            downloaded_bytes: downloaded,
+            total_bytes: content_len,
+        });
+    })
+    .map_err(|e| format!("Failed while downloading tarball: {e}"))?;
     drop(file);
 
-    on_progress("Verifying SHA-256 checksum...".to_owned());
+    on_progress(InstallProgress {
+        message: "Verifying SHA-256 checksum...".to_owned(),
+        fraction: 0.90,
+        downloaded_bytes: content_len.unwrap_or(0),
+        total_bytes: content_len,
+    });
     if !actual_hash.eq_ignore_ascii_case(&expected_hash) {
         return Err(format!(
             "Checksum mismatch for {LINUX_TARBALL_ASSET}: expected {expected_hash}, got {actual_hash}"
         ));
     }
 
-    on_progress("Extracting and installing update...".to_owned());
+    on_progress(InstallProgress {
+        message: "Extracting and installing update...".to_owned(),
+        fraction: 0.95,
+        downloaded_bytes: content_len.unwrap_or(0),
+        total_bytes: content_len,
+    });
     let extract_dir = staging.path().join("extract");
     fs::create_dir(&extract_dir).map_err(|e| format!("Failed to create extract dir: {e}"))?;
     let status = std::process::Command::new("tar")
@@ -1428,5 +1639,18 @@ mod tests {
             resolve_relaunch_path(None, home, Some(Path::new("/tmp/quickbrick (deleted)")), |_| false,),
             Some(PathBuf::from("/tmp/quickbrick"))
         );
+    }
+
+    #[test]
+    fn copy_and_hash_with_progress_reports_bytes() {
+        let data = vec![b'b'; 300_000];
+        let mut out = Vec::new();
+        let mut updates = Vec::new();
+        let hash = copy_and_hash_with_progress(&mut data.as_slice(), &mut out, |n| updates.push(n)).unwrap();
+        assert_eq!(out.len(), data.len());
+        assert_eq!(hash, sha256_hex(&data));
+        assert!(updates.len() >= 2);
+        assert_eq!(updates.last().copied(), Some(300_000));
+        assert_eq!(format_bytes_mb(5 * 1024 * 1024), "5.0 MB");
     }
 }
