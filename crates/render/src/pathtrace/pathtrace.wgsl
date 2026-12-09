@@ -115,10 +115,6 @@ fn random_in_unit_sphere(rng: ptr<function, u32>) -> vec3<f32> {
     return vec3<f32>(r * cos(a), r * sin(a), z);
 }
 
-fn sample_cosine_hemisphere(n: vec3<f32>, rng: ptr<function, u32>) -> vec3<f32> {
-    return sample_cosine_hemisphere_uv(n, rand_f32(rng), rand_f32(rng));
-}
-
 fn build_onb(n: vec3<f32>) -> array<vec3<f32>, 2> {
     let up = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(n.y) > 0.9);
     let t = normalize(cross(up, n));
@@ -630,7 +626,10 @@ fn eval_studio_env(rd: vec3<f32>, primary_ray: bool) -> vec3<f32> {
         let zenith = u.bg_color_mode.xyz * 0.94;
         return mix(horizon, zenith, t);
     }
-    return eval_studio_dome(rd);
+    let dome = eval_studio_dome(rd);
+    // Clamp extreme indirect HDRI spikes (pinpoint stars/sun) on bounce rays to prevent fireflies
+    // while keeping primary background sky rays unclamped and crisp.
+    return min(dome, vec3<f32>(4.0));
 }
 
 fn studio_key_light(uv: vec2<f32>) -> array<vec3<f32>, 2> {
@@ -821,9 +820,16 @@ fn trace_path(
             let lobe_u = select(rand_f32(rng), lobe_u0, bounce == 0u);
             if lobes.p_spec > 0.0 && lobe_u < lobes.p_spec {
                 let refl = reflect(rd, n);
-                var next_d = normalize(refl + random_in_unit_sphere(rng) * mat.roughness);
-                if dot(next_d, n) <= 0.0 {
-                    next_d = sample_cosine_hemisphere(n, rng);
+                var pert = random_in_unit_sphere(rng) * mat.roughness;
+                // Keep grazing-angle perturbed reflections in the upper hemisphere near `refl`
+                // instead of falling back to the zenith (which caused bright speckled horizons on
+                // glossy dark floors).
+                if dot(refl + pert, n) <= 0.01 {
+                    pert -= n * (2.0 * dot(pert, n));
+                }
+                var next_d = normalize(refl + pert);
+                if dot(next_d, n) <= 0.001 {
+                    next_d = normalize(refl + n * 0.02);
                 }
                 rd = next_d;
                 ro = p + n * RAY_EPS;

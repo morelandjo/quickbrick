@@ -681,11 +681,22 @@ impl RenderDialog {
         }
     }
 
+    /// True if this model has Render Studio state (camera pose, point lights, HDRI, or floor
+    /// texture) that would be lost when saving to plain LDraw `.mpd`/`.ldr` instead of `.qbk`.
+    #[must_use]
+    pub fn has_lossy_render_state(&self) -> bool {
+        self.camera_initialised
+            || !self.point_lights.is_empty()
+            || self.hdri_path.is_some()
+            || self.floor_texture_path.is_some()
+    }
+
     /// Snapshot the current Render Camera pose and Render Studio settings for embedding in a
-    /// saved `.mpd` file. Returns `None` if Render mode has never been initialised for this model.
+    /// saved `.qbk` project (or legacy `.mpd` autosave). Returns `None` if Render mode has never
+    /// been initialised for this model.
     #[must_use]
     pub fn export_model_render_state(&self) -> Option<ModelRenderState> {
-        if !self.camera_initialised && self.point_lights.is_empty() {
+        if !self.has_lossy_render_state() {
             return None;
         }
         Some(ModelRenderState {
@@ -852,6 +863,36 @@ impl RenderDialog {
     pub fn delete_selected_point_light(&mut self) -> bool {
         if let RenderSelection::PointLight(idx) = self.selected {
             self.delete_point_light(idx)
+        } else {
+            false
+        }
+    }
+
+    /// Duplicate the point light at `idx` **in place** (same position, color, intensity, radius)
+    /// and select the new copy so it can immediately be moved along an axis.
+    pub fn duplicate_point_light(&mut self, idx: usize) -> bool {
+        if self.point_lights.len() >= MAX_PT_POINT_LIGHTS || idx >= self.point_lights.len() {
+            return false;
+        }
+        let mut copy = self.point_lights[idx].clone();
+        let new_num = self.point_lights.len() + 1;
+        let base = copy.name.trim_end_matches(|c: char| c.is_ascii_digit()).trim_end();
+        copy.name = if base.is_empty() {
+            format!("Point Light {new_num}")
+        } else {
+            format!("{base} {new_num}")
+        };
+        let new_idx = self.point_lights.len();
+        self.point_lights.push(copy);
+        self.selected = RenderSelection::PointLight(new_idx);
+        self.show_viewport_overlay_image = false;
+        true
+    }
+
+    /// Duplicate the currently selected point light in place, if one is selected.
+    pub fn duplicate_selected_point_light(&mut self) -> bool {
+        if let RenderSelection::PointLight(idx) = self.selected {
+            self.duplicate_point_light(idx)
         } else {
             false
         }
@@ -1837,7 +1878,12 @@ impl RenderDialog {
                                 if ui.small_button("Delete").clicked() {
                                     del_light = true;
                                 }
-                                if self.point_lights.len() < MAX_PT_POINT_LIGHTS && ui.small_button("Dup").clicked() {
+                                if self.point_lights.len() < MAX_PT_POINT_LIGHTS
+                                    && ui
+                                        .small_button("Dup")
+                                        .on_hover_text("Duplicate in place (Ctrl+D)")
+                                        .clicked()
+                                {
                                     dup_light = true;
                                 }
                             });
@@ -1909,14 +1955,9 @@ impl RenderDialog {
                         action.lights_changed = true;
                     }
                 } else if dup_light {
-                    let mut copy = self.point_lights[idx].clone();
-                    copy.name = format!("{} Copy", copy.name);
-                    copy.position[0] += 20.0;
-                    let new_idx = self.point_lights.len();
-                    self.point_lights.push(copy);
-                    self.selected = RenderSelection::PointLight(new_idx);
-                    self.show_viewport_overlay_image = false;
-                    action.lights_changed = true;
+                    if self.duplicate_point_light(idx) {
+                        action.lights_changed = true;
+                    }
                 } else if self.point_lights[idx] != before_light {
                     self.show_viewport_overlay_image = false;
                     action.lights_changed = true;

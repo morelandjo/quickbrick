@@ -2648,6 +2648,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "ureq",
+ "zip",
 ]
 
 [[package]]

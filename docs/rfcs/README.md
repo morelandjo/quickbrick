@@ -17,5 +17,6 @@ RFC. Small features and bug fixes do not need one.
 |---|---|---|
 | [0001](0001-mvp-document-model.md) | MVP document model (D1–D4) | accepted |
 | [0002](0002-offline-photoreal-renderer.md) | M11 offline & photoreal path-tracing renderer | draft |
+| [0003](0003-qbk-project-format.md) | QuickBrick native project format (`.qbk`) | draft |
 
-Likely next topics: the native `.qbk` format, the part-ID mapping source, the offline renderer.
+Likely next topics: the part-ID mapping source, embedded `.qbk` asset bundling.

@@ -19,6 +19,7 @@ rfd.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 ureq.workspace = true
+zip.workspace = true
 # Verifies the minisign (Ed25519) signature on SHA256SUMS.txt before the updater trusts it.
 minisign-verify = "0.3"
 
