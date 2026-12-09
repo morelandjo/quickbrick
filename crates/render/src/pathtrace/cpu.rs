@@ -334,8 +334,9 @@ fn trace_path(
             // Opaque surfaces (plastic, pearl, metal): pick the specular or diffuse lobe with
             // probability from `bounce_lobes`, which divides the same `brdf_weights` that NEE
             // uses by that probability. This is NOT unbiased: the perturbed-mirror direction is
-            // not the Blinn-Phong lobe NEE evaluates, a perturbed direction below the horizon
-            // falls back to cosine sampling without reweighting, rough materials
+            // not the Blinn-Phong lobe NEE evaluates, a perturbed direction at or below the
+            // horizon is mirrored back above it (and nudged off the surface if still grazing)
+            // without reweighting, rough materials
             // (roughness >= 0.38) skip the specular bounce, and `step_samples` clamps each
             // sample's radiance at 16.
             let lobes = bounce_lobes(

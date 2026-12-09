@@ -726,8 +726,9 @@ impl RenderDialog {
         })
     }
 
-    /// Restore a saved Render Camera pose and Render Studio settings embedded in a loaded `.mpd`.
-    pub fn apply_model_render_state(&mut self, state: &ModelRenderState) {
+    /// Restore a saved Render Camera pose and Render Studio settings embedded in a loaded model.
+    /// Returns a warning if the saved state had to be adjusted (too many point lights).
+    pub fn apply_model_render_state(&mut self, state: &ModelRenderState) -> Option<String> {
         self.cancel_active_render();
         self.render_camera = Camera::from(state.camera);
         self.camera_initialised = true;
@@ -740,7 +741,13 @@ impl RenderDialog {
         self.latest_rgba = None;
         self.preview_tex = None;
         self.cached_scene = None;
-        self.point_lights = state.point_lights.clone();
+        let warning = (state.point_lights.len() > MAX_PT_POINT_LIGHTS).then(|| {
+            format!(
+                "Saved model has {} point lights; only the first {MAX_PT_POINT_LIGHTS} were loaded",
+                state.point_lights.len()
+            )
+        });
+        self.point_lights = state.point_lights.iter().take(MAX_PT_POINT_LIGHTS).cloned().collect();
 
         // Clear any previous model's HDRI and floor texture before applying the loaded model's settings.
         self.hdri_path = None;
@@ -756,6 +763,7 @@ impl RenderDialog {
         self.floor_tex_generation = self.floor_tex_generation.wrapping_add(1);
         self.status = "Loaded saved Render Camera & lighting from model.".to_owned();
         self.error = None;
+        warning
     }
 
     /// Reset per-model render camera and cached preview when opening a model that has no saved
@@ -855,8 +863,9 @@ impl RenderDialog {
             return false;
         }
         let idx = self.point_lights.len();
+        let name = self.unused_light_name("Point Light", 1);
         self.point_lights.push(ScenePointLight {
-            name: format!("Point Light {}", idx + 1),
+            name,
             position: pos.to_array(),
             color: [255, 198, 122],
             intensity: 8.0,
@@ -865,6 +874,14 @@ impl RenderDialog {
         self.selected = RenderSelection::PointLight(idx);
         self.show_viewport_overlay_image = false;
         true
+    }
+
+    /// First `"{base} N"` (N counting up from `start`) that no existing point light uses.
+    fn unused_light_name(&self, base: &str, start: usize) -> String {
+        (start..=start + self.point_lights.len())
+            .map(|n| format!("{base} {n}"))
+            .find(|name| self.point_lights.iter().all(|l| &l.name != name))
+            .unwrap_or_else(|| format!("{base} {start}"))
     }
 
     /// Delete the point light at `idx` and keep `self.selected` valid.
@@ -898,13 +915,9 @@ impl RenderDialog {
             return false;
         }
         let mut copy = self.point_lights[idx].clone();
-        let new_num = self.point_lights.len() + 1;
         let base = copy.name.trim_end_matches(|c: char| c.is_ascii_digit()).trim_end();
-        copy.name = if base.is_empty() {
-            format!("Point Light {new_num}")
-        } else {
-            format!("{base} {new_num}")
-        };
+        let base = if base.is_empty() { "Point Light" } else { base }.to_owned();
+        copy.name = self.unused_light_name(&base, 2);
         let new_idx = self.point_lights.len();
         self.point_lights.push(copy);
         self.selected = RenderSelection::PointLight(new_idx);
@@ -2554,6 +2567,44 @@ mod tests {
         );
         dialog.reset_for_new_model();
         assert!(!dialog.has_lossy_render_state());
+    }
+
+    #[test]
+    fn duplicate_light_names_skip_names_in_use() {
+        let mut dialog = RenderDialog::default();
+        for _ in 0..3 {
+            assert!(dialog.add_point_light(Vec3::ZERO));
+        }
+        // Lights 1, 2, 3; delete "Point Light 2", then duplicate light 1 twice.
+        assert!(dialog.delete_point_light(1));
+        assert!(dialog.duplicate_point_light(0));
+        assert!(dialog.duplicate_point_light(0));
+        let names: Vec<&str> = dialog.point_lights.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["Point Light 1", "Point Light 3", "Point Light 2", "Point Light 4"]
+        );
+    }
+
+    #[test]
+    fn loading_too_many_point_lights_truncates_with_a_warning() {
+        let light = ScenePointLight {
+            name: "L".to_owned(),
+            position: [0.0; 3],
+            color: [255, 255, 255],
+            intensity: 1.0,
+            radius: 1.0,
+        };
+        let state = ModelRenderState {
+            version: default_render_state_version(),
+            camera: SavedCamera::from(Camera::default()),
+            settings: RenderPreferences::default(),
+            point_lights: vec![light; MAX_PT_POINT_LIGHTS + 3],
+        };
+        let mut dialog = RenderDialog::default();
+        let warning = dialog.apply_model_render_state(&state);
+        assert_eq!(dialog.point_lights.len(), MAX_PT_POINT_LIGHTS);
+        assert!(warning.is_some());
     }
 
     #[test]

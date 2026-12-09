@@ -814,7 +814,7 @@ fn trace_path(
         } else {
             // Opaque surfaces: lobe choice divides the same brdf_weights NEE uses by the
             // selection probability. Not unbiased; see the matching comment in cpu.rs (perturbed
-            // mirror vs Blinn-Phong lobe, unweighted cosine fallback below the horizon, no
+            // mirror vs Blinn-Phong lobe, unweighted fold-back of below-horizon directions, no
             // specular bounce for roughness >= 0.38, radiance clamp at 16).
             let lobes = bounce_lobes(brdf_weights(albedo, mat.metallic, cos_theta), mat.roughness, mat.metallic);
             let lobe_u = select(rand_f32(rng), lobe_u0, bounce == 0u);

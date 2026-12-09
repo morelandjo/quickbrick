@@ -39,6 +39,9 @@ pub struct QbkManifest {
 pub struct QbkProject {
     pub mpd_bytes: Vec<u8>,
     pub render_state: Option<ModelRenderState>,
+    /// Set when `render.json` is listed in the manifest but missing or unreadable. The model
+    /// still opens with default render state (RFC 0003); callers show this as a warning.
+    pub render_warning: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -160,19 +163,26 @@ pub fn read_qbk_bytes(bytes: &[u8]) -> Result<QbkProject, QbkError> {
     validate_entry_name(&manifest.model)?;
     let mpd_bytes = read_entry_bounded(&mut archive, &manifest.model, MAX_MODEL_BYTES)?;
 
-    let render_state = if let Some(render_entry) = manifest.render.as_deref() {
+    // Render state is optional: a missing or corrupt `render.json` loses only lighting and
+    // camera, so the model still opens and the problem is reported as a warning.
+    let render_result = manifest.render.as_deref().map(|render_entry| {
         validate_entry_name(render_entry)?;
         let render_bytes = read_entry_bounded(&mut archive, render_entry, MAX_RENDER_BYTES)?;
-        let state: ModelRenderState =
-            serde_json::from_slice(&render_bytes).map_err(|e| QbkError::Json(e.to_string()))?;
-        Some(state)
-    } else {
-        None
+        serde_json::from_slice::<ModelRenderState>(&render_bytes).map_err(|e| QbkError::Json(e.to_string()))
+    });
+    let (render_state, render_warning) = match render_result {
+        None => (None, None),
+        Some(Ok(state)) => (Some(state), None),
+        Some(Err(err)) => (
+            None,
+            Some(format!("render settings could not be read ({err}); using defaults")),
+        ),
     };
 
     Ok(QbkProject {
         mpd_bytes,
         render_state,
+        render_warning,
     })
 }
 
@@ -259,6 +269,35 @@ mod tests {
         let loaded = read_qbk_bytes(&archive_bytes).unwrap();
         assert_eq!(loaded.render_state.as_ref(), Some(&state));
         let (_model, _fmt) = open_any_model_bytes(&loaded.mpd_bytes, Some("model.mpd")).unwrap();
+    }
+
+    #[test]
+    fn qbk_with_corrupt_or_missing_render_json_still_opens_the_model() {
+        let mpd = save_model_mpd_with_custom_parts(&Model::new(), "model.mpd", &CustomParts::default());
+        let build = |render: Option<&[u8]>| {
+            let mut cursor = Cursor::new(Vec::new());
+            {
+                let mut zip = ZipWriter::new(&mut cursor);
+                let opts = SimpleFileOptions::default();
+                zip.start_file(MANIFEST_ENTRY, opts).unwrap();
+                zip.write_all(br#"{"format":"quickbrick-qbk","version":1,"model":"model.mpd","render":"render.json"}"#)
+                    .unwrap();
+                zip.start_file(MODEL_ENTRY, opts).unwrap();
+                zip.write_all(mpd.as_bytes()).unwrap();
+                if let Some(bytes) = render {
+                    zip.start_file(RENDER_ENTRY, opts).unwrap();
+                    zip.write_all(bytes).unwrap();
+                }
+                zip.finish().unwrap();
+            }
+            cursor.into_inner()
+        };
+        for archive in [build(Some(b"{ not json")), build(None)] {
+            let project = read_qbk_bytes(&archive).unwrap();
+            assert!(project.render_state.is_none());
+            assert!(project.render_warning.is_some());
+            assert_eq!(project.mpd_bytes, mpd.as_bytes());
+        }
     }
 
     #[test]

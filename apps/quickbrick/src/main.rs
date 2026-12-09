@@ -1144,9 +1144,13 @@ impl QuickBrickApp {
     }
 
     fn load_model_bytes(&mut self, bytes: &[u8], path: &Path, fit: CameraFit) {
+        let mut render_warnings: Vec<String> = Vec::new();
         let (model_bytes_owned, qbk_render_state, is_qbk) = if is_qbk_bytes(bytes, path) {
             match read_qbk_bytes(bytes) {
-                Ok(project) => (Some(project.mpd_bytes), project.render_state, true),
+                Ok(project) => {
+                    render_warnings.extend(project.render_warning);
+                    (Some(project.mpd_bytes), project.render_state, true)
+                }
                 Err(err) => {
                     self.status_message = format!("Failed to open {}: {err}", path.display());
                     return;
@@ -1224,7 +1228,7 @@ impl QuickBrickApp {
                 }
                 let loaded_render = qbk_render_state.or_else(|| extract_render_meta(parse_bytes));
                 if let Some(render_state) = loaded_render {
-                    self.render_dialog.apply_model_render_state(&render_state);
+                    render_warnings.extend(self.render_dialog.apply_model_render_state(&render_state));
                 } else {
                     self.render_dialog.reset_for_new_model();
                     if self.workspace_mode == WorkspaceMode::Render {
@@ -1250,6 +1254,10 @@ impl QuickBrickApp {
                 } else {
                     format!("Loaded {} ({} placement(s))", path.display(), self.model.len())
                 };
+                for warning in &render_warnings {
+                    self.status_message.push_str(" — Warning: ");
+                    self.status_message.push_str(warning);
+                }
             }
             Err(err) => {
                 self.status_message = format!("Parse error in {}: {err}", path.display());
@@ -2866,7 +2874,7 @@ impl eframe::App for QuickBrickApp {
                 self.redo();
             } else if in_render_mode && !dragging && cmd_held && ui.input(|i| i.key_pressed(egui::Key::D)) {
                 if self.render_dialog.duplicate_selected_point_light() {
-                    self.dirty = true;
+                    self.mark_render_changed();
                     if self.viewport_tool != ViewportTool::Move {
                         self.set_tool(ViewportTool::Move);
                     }
