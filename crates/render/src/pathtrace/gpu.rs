@@ -63,7 +63,7 @@ struct PtUniforms {
     tile_h: u32,
     /// `[env_width, env_height, hdri_rotation_rad, brick_seams]`.
     env_hdri_params: [f32; 4],
-    /// `[shadow_contrast, point_light_count, 0, 0]`.
+    /// `[shadow_contrast, point_light_count, floor_tile_ldu (0 = no floor texture), 0]`.
     shadow_params: [f32; 4],
     point_lights: [GpuPointLight; MAX_PT_POINT_LIGHTS],
 }

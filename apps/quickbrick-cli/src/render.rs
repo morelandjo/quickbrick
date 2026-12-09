@@ -33,10 +33,10 @@ OPTIONS:
     --key-strength <F>      Key light multiplier (default: 1.0)
     --light-angle <DEG>     Key light horizontal azimuth in degrees (default: 38)
     --light-height <DEG>    Key light elevation in degrees (default: 50)
-    --shadow-softness <F>   Key light angular softness 0.0..0.5 (default: 0.18)
+    --shadow-softness <F>   Key light angular softness 0.0..0.5 (default: 0.08)
     --ambient <F>           Studio environment / fill multiplier (default: 0.85)
     --brick-seams <F>       Brick micro-bevel & seam darkening 0.0..1.0 (default: 0.45)
-    --hdri <PATH>           Path to a Radiance .hdr equirectangular environment map
+    --hdri <PATH>           Equirectangular environment map (.hdr, .exr, .png, .jpg; max 512 MiB)
     --hdri-rotation <DEG>   Horizontal rotation of the loaded HDRI in degrees (default: 0)
     --no-floor              Disable the studio floor plane
     --library <PATH>        Path to an LDraw library directory or complete.zip
@@ -432,7 +432,9 @@ fn parse_args(args: &[String]) -> Result<Option<RenderCliArgs>, String> {
             }
             "--hdri" => {
                 i += 1;
-                let val = args.get(i).ok_or("--hdri requires a path to a .hdr file")?;
+                let val = args
+                    .get(i)
+                    .ok_or("--hdri requires a path to an environment map (.hdr, .exr, .png, .jpg)")?;
                 hdri = Some(PathBuf::from(val));
             }
             "--hdri-rotation" => {

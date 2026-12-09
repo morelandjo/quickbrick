@@ -73,6 +73,8 @@ enum CameraFit {
 
 /// How often unsaved changes are written to this session's recovery slot.
 const AUTOSAVE_INTERVAL: Duration = Duration::from_secs(15);
+/// Idle time after the last Render Studio settings change before preferences.json is written.
+const PREFS_SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 
 /// A document action that replaces or discards the current model and so must first offer to
 /// save unsaved changes.
@@ -299,8 +301,15 @@ struct QuickBrickApp {
     /// Bumped on every model change; compared with `autosaved_generation` to skip rewriting an
     /// unchanged model.
     edit_generation: u64,
-    /// `edit_generation` last written to this session's slot, or `None` if the slot is empty.
+    /// Bumped on every model change and every render-only edit (Render Camera, lights, Render
+    /// Studio settings saved in the `.mpd`); autosave compares it with `autosaved_generation`.
+    /// Kept separate from `edit_generation`, which also keys geometry/BVH caches that render-only
+    /// edits must not invalidate.
+    doc_generation: u64,
+    /// `doc_generation` last written to this session's slot, or `None` if the slot is empty.
     autosaved_generation: Option<u64>,
+    /// When set, preferences.json is written once this instant passes (debounces slider drags).
+    prefs_save_due: Option<Instant>,
     /// Unsaved sessions of crashed/killed instances found at startup, offered one at a time via a
     /// recovery banner until each is recovered or discarded.
     pending_recovery: Vec<RecoverySnapshot>,
@@ -481,7 +490,9 @@ impl QuickBrickApp {
             autosave: None,
             last_autosave: Instant::now(),
             edit_generation: 0,
+            doc_generation: 0,
             autosaved_generation: None,
+            prefs_save_due: None,
             pending_recovery: Vec::new(),
             prompt: None,
             recovered_from: None,
@@ -610,6 +621,25 @@ impl QuickBrickApp {
                     self.color_catalog_error = Some(err);
                 }
             }
+        }
+    }
+
+    /// Schedule a preferences write after `PREFS_SAVE_DEBOUNCE` without further changes.
+    fn schedule_preferences_save(&mut self) {
+        self.prefs_save_due = Some(Instant::now() + PREFS_SAVE_DEBOUNCE);
+    }
+
+    /// Write a scheduled preferences save if it is due (or `force`). Returns the time left until
+    /// a pending save is due, so the caller can schedule a repaint.
+    fn flush_preferences_save(&mut self, force: bool) -> Option<Duration> {
+        let due = self.prefs_save_due?;
+        let now = Instant::now();
+        if force || now >= due {
+            self.prefs_save_due = None;
+            self.save_preferences();
+            None
+        } else {
+            Some(due - now)
         }
     }
 
@@ -754,6 +784,10 @@ impl QuickBrickApp {
     /// Handle a window close request (title-bar X, Alt+F4, File -> Quit): cancel it and ask
     /// "Save changes?" while there are unsaved edits.
     fn handle_close_request(&mut self, ctx: &egui::Context) {
+        if self.close_now || ctx.input(|i| i.viewport().close_requested()) {
+            // Write any debounced preferences change before the window goes away.
+            self.flush_preferences_save(true);
+        }
         if self.close_now {
             self.close_now = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -924,7 +958,7 @@ impl QuickBrickApp {
             None => true,
         };
         if moved {
-            self.autosaved_generation = Some(self.edit_generation);
+            self.autosaved_generation = Some(self.doc_generation);
             self.last_autosave = Instant::now();
             snap.remove();
         }
@@ -1519,6 +1553,14 @@ impl QuickBrickApp {
         self.placement_world = None;
         self.dirty = true;
         self.edit_generation = self.edit_generation.wrapping_add(1);
+        self.doc_generation = self.doc_generation.wrapping_add(1);
+    }
+
+    /// Mark a render-only edit (Render Camera, lights, Render Studio settings) that is saved in
+    /// the `.mpd` but does not change geometry: dirty for save/autosave, caches kept.
+    fn mark_render_changed(&mut self) {
+        self.dirty = true;
+        self.doc_generation = self.doc_generation.wrapping_add(1);
     }
 
     /// Connectivity and collision body bounds of `part`, inferred once per part per session.
@@ -1912,7 +1954,7 @@ impl QuickBrickApp {
         let decision = decide_autosave(AutosaveInputs {
             dirty: self.dirty,
             model_empty: self.model.is_empty(),
-            generation: self.edit_generation,
+            generation: self.doc_generation,
             written_generation: self.autosaved_generation,
             since_last_write: self.last_autosave.elapsed(),
             interval: AUTOSAVE_INTERVAL,
@@ -1934,7 +1976,7 @@ impl QuickBrickApp {
                     )
                     .is_ok()
                 {
-                    self.autosaved_generation = Some(self.edit_generation);
+                    self.autosaved_generation = Some(self.doc_generation);
                     None
                 } else {
                     Some(AUTOSAVE_INTERVAL)
@@ -2157,6 +2199,9 @@ impl eframe::App for QuickBrickApp {
         self.handle_close_request(ctx);
         // Autosave of unsaved changes into this session's slot; wake up for the next one.
         if let Some(wait) = self.maybe_autosave() {
+            ctx.request_repaint_after(wait);
+        }
+        if let Some(wait) = self.flush_preferences_save(false) {
             ctx.request_repaint_after(wait);
         }
     }
@@ -2407,11 +2452,11 @@ impl eframe::App for QuickBrickApp {
                     }
                     if left_act.move_camera_to_view {
                         self.render_dialog.move_camera_to_view(self.camera);
-                        self.dirty = true;
+                        self.mark_render_changed();
                         self.rebuild_scene();
                     }
                     if left_act.lights_changed {
-                        self.dirty = true;
+                        self.mark_render_changed();
                         if matches!(self.render_dialog.selected, RenderSelection::PointLight(_))
                             && self.viewport_tool != ViewportTool::Move
                         {
@@ -2457,12 +2502,13 @@ impl eframe::App for QuickBrickApp {
                         .render_dialog
                         .ui_right_panel(&egui_ctx, ui, &save_stem, save_dir.as_deref());
                     if render_act.prefs_changed {
-                        self.save_preferences();
-                        self.dirty = true;
+                        // A slider drag changes prefs every frame: debounce the disk write.
+                        self.schedule_preferences_save();
+                        self.mark_render_changed();
                         self.rebuild_scene();
                     }
                     if render_act.lights_changed {
-                        self.dirty = true;
+                        self.mark_render_changed();
                         self.rebuild_scene();
                     }
                     if render_act.start_preview || render_act.start_final_render {
@@ -2677,7 +2723,7 @@ impl eframe::App for QuickBrickApp {
                 && ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
             {
                 if self.render_dialog.delete_selected_point_light() {
-                    self.dirty = true;
+                    self.mark_render_changed();
                     self.rebuild_scene();
                 }
             } else if !in_render_mode
@@ -2816,7 +2862,7 @@ impl eframe::App for QuickBrickApp {
                     let target_eye = ray.origin + ray.direction * (dist * 0.65);
                     let delta = target_eye - self.render_dialog.render_camera.eye();
                     self.render_dialog.translate_camera(delta);
-                    self.dirty = true;
+                    self.mark_render_changed();
                     self.rebuild_scene();
                 }
                 if !ui.input(|i| i.pointer.primary_down()) {
@@ -2972,7 +3018,7 @@ impl eframe::App for QuickBrickApp {
             if let Some(cam_drag) = self.render_cam_drag.as_ref() {
                 if response.drag_stopped() {
                     self.render_cam_drag = None;
-                    self.dirty = true;
+                    self.mark_render_changed();
                     if self.render_dialog.selected == RenderSelection::KeyLight {
                         self.save_preferences();
                     }
@@ -3468,6 +3514,49 @@ mod tests {
     /// Make the next `maybe_autosave` due now.
     fn autosave_due(app: &mut QuickBrickApp) {
         app.last_autosave = Instant::now().checked_sub(AUTOSAVE_INTERVAL * 2).unwrap();
+    }
+
+    #[test]
+    fn render_only_edit_is_autosaved_without_invalidating_scene_caches() {
+        let dir = std::env::temp_dir().join(format!("quickbrick-app-render-edit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut app = app_with_store(&dir, "render-edit");
+        add_brick(&mut app);
+        autosave_due(&mut app);
+        assert_eq!(app.maybe_autosave(), None);
+        let written = app.autosaved_generation;
+
+        let edit_generation = app.edit_generation;
+        app.mark_render_changed();
+        assert_eq!(app.edit_generation, edit_generation, "geometry/BVH caches stay valid");
+        assert!(app.dirty);
+        assert_ne!(Some(app.doc_generation), written, "autosave sees the render-only edit");
+        autosave_due(&mut app);
+        assert_eq!(app.maybe_autosave(), None);
+        assert_eq!(app.autosaved_generation, Some(app.doc_generation));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preferences_save_is_debounced() {
+        let dir = std::env::temp_dir().join(format!("quickbrick-app-prefs-debounce-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let prefs_path = dir.join("preferences.json");
+        let mut app = app_with_store(&dir, "prefs");
+        app.preferences_path = Some(prefs_path.clone());
+
+        app.schedule_preferences_save();
+        let wait = app.flush_preferences_save(false);
+        assert!(wait.is_some_and(|w| w <= PREFS_SAVE_DEBOUNCE));
+        assert!(!prefs_path.exists(), "no write while the drag is still active");
+
+        app.prefs_save_due = Some(Instant::now().checked_sub(Duration::from_millis(1)).unwrap());
+        assert_eq!(app.flush_preferences_save(false), None);
+        assert!(prefs_path.exists());
+        assert!(app.prefs_save_due.is_none());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

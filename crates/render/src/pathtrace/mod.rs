@@ -284,7 +284,7 @@ pub struct PtPointLight {
     pub color: [u8; 3],
     /// Luminous power multiplier (`1.0` brightly illuminates roughly a 100 LDU / 5-stud radius).
     pub intensity: f32,
-    /// Emitting bulb radius in LDU (`1.0..=40.0`); larger values cast softer local shadows.
+    /// Emitting bulb radius in LDU (clamped to `0.5..=100.0`); larger values cast softer local shadows.
     pub radius: f32,
 }
 
@@ -986,5 +986,77 @@ mod tests {
             lit_sum > dark_sum + 5000,
             "point light should brighten a dark scene (dark_sum={dark_sum}, lit_sum={lit_sum})"
         );
+    }
+
+    #[test]
+    fn point_light_below_floor_does_not_light_through_it() {
+        let scene = PtScene::build(
+            &[unit_cube_mesh()],
+            vec![PtMaterial::from_rgba_and_finish(
+                [0.85, 0.85, 0.85, 1.0],
+                Some(&ColorFinish::Solid),
+                0,
+            )],
+            &[PtPlacementInput {
+                mesh_index: 0,
+                material_index: 0,
+                transform: Affine3A::IDENTITY,
+            }],
+        );
+        let mut camera = Camera::default();
+        camera.set_preset(CameraPreset::Isometric);
+        camera.fit_to_bounds(Vec3::new(-10.0, 0.0, -10.0), Vec3::new(10.0, 24.0, 10.0), 1.0);
+        let sum = |rgba: &[u8]| -> u64 {
+            rgba.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|p| u64::from(p[0]) + u64::from(p[1]) + u64::from(p[2]))
+                .sum()
+        };
+
+        for backend in [RenderBackend::Cpu, RenderBackend::Gpu] {
+            let dark_cfg = PtConfig {
+                width: 32,
+                height: 32,
+                samples: 4,
+                max_bounces: 2,
+                show_floor: true,
+                floor_y: 24.0,
+                backend,
+                lighting: PtLighting {
+                    key_intensity: 0.0,
+                    env_intensity: 0.0,
+                    ..PtLighting::default()
+                },
+                point_lights: Vec::new(),
+                ..PtConfig::default()
+            };
+            let Ok((dark_rgba, stats)) = render_to_rgba8(&scene, &camera, dark_cfg.clone()) else {
+                assert_eq!(backend, RenderBackend::Gpu, "CPU render must succeed");
+                eprintln!("no GPU adapter: GPU half of the below-floor point-light test skipped");
+                continue;
+            };
+            if backend == RenderBackend::Gpu && stats.backend_used == "cpu" {
+                eprintln!("GPU fell back to CPU: GPU half of the below-floor point-light test skipped");
+                continue;
+            }
+            // Entire bulb below the floor plane (LDraw +Y is down), beside the brick so its side
+            // faces would see it if the floor did not block it.
+            let below_cfg = PtConfig {
+                point_lights: vec![PtPointLight {
+                    position: [40.0, 50.0, 40.0],
+                    color: [255, 255, 255],
+                    intensity: 40.0,
+                    radius: 4.0,
+                }],
+                ..dark_cfg
+            };
+            let (below_rgba, _) = render_to_rgba8(&scene, &camera, below_cfg).unwrap();
+            let (dark_sum, below_sum) = (sum(&dark_rgba), sum(&below_rgba));
+            assert!(
+                below_sum <= dark_sum + 500,
+                "{backend:?}: light below the floor must not light the scene (dark={dark_sum}, below={below_sum})"
+            );
+        }
     }
 }

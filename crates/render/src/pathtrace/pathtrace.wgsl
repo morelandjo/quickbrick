@@ -376,6 +376,8 @@ fn intersect_scene(ro: vec3<f32>, rd: vec3<f32>) -> Hit {
             if u.shadow_params.z > 0.0 {
                 let fp = ro + rd * t_floor;
                 let uv = vec2<f32>(fp.x, fp.z) / u.shadow_params.z;
+                // Hardware sRGB decode + bilinear filtering (Rgba8UnormSrgb). cpu.rs decodes then
+                // filters in software, so results are close but not bit-identical.
                 fmat.albedo = textureSampleLevel(floor_tex, floor_sampler, uv, 0.0).rgb;
             }
             res.material = fmat;
@@ -566,7 +568,8 @@ fn sample_hdri(rd: vec3<f32>) -> vec3<f32> {
 }
 
 fn eval_studio_dome(rd: vec3<f32>) -> vec3<f32> {
-    if u.env_hdri_params.x > 1.0 && u.env_hdri_params.y > 0.0 {
+    // Same "map present" rule as cpu.rs: width >= 1 and height >= 1 (dims are 0 when absent).
+    if u.env_hdri_params.x >= 1.0 && u.env_hdri_params.y >= 1.0 {
         return sample_hdri(rd) * u.env_intensity;
     }
     let elev = clamp(-rd.y, -1.0, 1.0);
@@ -752,6 +755,12 @@ fn trace_path(
                 }
                 let pl_radius = max(pl.pos_radius.w, 0.5);
                 let sample_pos = pl.pos_radius.xyz + random_in_unit_sphere(rng) * pl_radius;
+                // The studio floor is an opaque infinite plane and `occluded` does not test it, so a
+                // light sample below it (LDraw +Y is down) would shine through onto the model.
+                // Treat such samples as occluded. Mirrors cpu.rs.
+                if u.show_floor != 0u && sample_pos.y > u.floor_y {
+                    continue;
+                }
                 let to_light = sample_pos - p;
                 let dist2 = dot(to_light, to_light);
                 if dist2 <= 1e-4 {
@@ -854,7 +863,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     // Global pixel coordinates: camera rays, `hash_seed`, `ld_sample` and `dither_lsb` all use
-    // them so a tiled image is bit-identical to an untiled one (and to cpu.rs).
+    // them so a tiled image is bit-identical to an untiled one. Output tracks cpu.rs closely but
+    // is not bit-identical to it (GPU float math, and hardware sRGB + bilinear floor-texture
+    // sampling versus the software sampler in cpu.rs).
     let px = u.tile_x + gid.x;
     let py = u.tile_y + gid.y;
     if px >= u.width || py >= u.height {

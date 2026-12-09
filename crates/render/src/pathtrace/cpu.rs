@@ -274,6 +274,12 @@ fn trace_path(
             // Local point lights (torches, windows, lanterns) with spherical soft shadows.
             for &(pl_pos, pl_radius, pl_rgb, pl_intensity) in point_lights {
                 let sample_pos = pl_pos + random_in_unit_sphere(rng) * pl_radius;
+                // The studio floor is an opaque infinite plane and shadow rays do not test it, so a
+                // light sample below it (LDraw +Y is down) would shine through onto the model.
+                // Treat such samples as occluded. Mirrors pathtrace.wgsl.
+                if show_floor && sample_pos.y > floor_y {
+                    continue;
+                }
                 let to_light = sample_pos - p;
                 let dist2 = to_light.length_squared();
                 if dist2 <= 1e-4 {
@@ -883,6 +889,7 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
 }
 
 fn eval_studio_dome(scene: &PtScene, rd: Vec3, studio: StudioPreset, lighting: PtLighting) -> Vec3 {
+    // Same "map present" rule as pathtrace.wgsl: width >= 1 and height >= 1.
     if let Some(env_map) = &scene.env_map
         && env_map.width > 0
         && env_map.height > 0
