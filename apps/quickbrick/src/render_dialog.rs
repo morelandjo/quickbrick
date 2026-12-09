@@ -383,6 +383,28 @@ enum RenderMsg {
     Error(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AssetKind {
+    Hdri,
+    FloorTexture,
+}
+
+enum LoadedAsset {
+    Hdri(PtEnvMap),
+    FloorTexture(PtFloorTexture),
+}
+
+/// Result of an HDRI / floor-texture decode running on a worker thread.
+struct AssetLoadMsg {
+    kind: AssetKind,
+    token: u64,
+    path: PathBuf,
+    /// True when the user picked the file in a dialog (applies background tweaks on success and
+    /// reports failure as an error); false for paths restored from preferences or a model.
+    user_picked: bool,
+    result: Result<LoadedAsset, String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 struct RenderSignature {
     scene_key: u64,
@@ -416,6 +438,19 @@ pub struct RenderDialog {
     floor_texture_path: Option<PathBuf>,
     floor_texture: Option<Arc<PtFloorTexture>>,
     floor_tex_generation: u64,
+    /// Background HDRI / floor-texture decoding. Each load gets a token; a result whose token no
+    /// longer matches the pending one (superseded, cleared, or model switched) is dropped.
+    asset_tx: mpsc::Sender<AssetLoadMsg>,
+    asset_rx: mpsc::Receiver<AssetLoadMsg>,
+    asset_token: u64,
+    hdri_pending: Option<u64>,
+    floor_pending: Option<u64>,
+    /// Non-fatal warning when a saved HDRI / floor-texture path could not be loaded. The path is
+    /// kept so the next save does not erase it.
+    hdri_warning: Option<String>,
+    floor_warning: Option<String>,
+    /// Set when an asset arrives during a render, so the render restarts with it.
+    restart_after_asset: bool,
 
     /// Cached `(scene_key, Arc<PtScene>, floor_y)` so Preview/Render reuses the BVH when only
     /// camera or lighting changed.
@@ -447,6 +482,7 @@ pub struct RenderDialog {
 
 impl Default for RenderDialog {
     fn default() -> Self {
+        let (asset_tx, asset_rx) = mpsc::channel();
         Self {
             render_camera: Camera::default(),
             camera_initialised: false,
@@ -469,6 +505,14 @@ impl Default for RenderDialog {
             floor_texture_path: None,
             floor_texture: None,
             floor_tex_generation: 0,
+            asset_tx,
+            asset_rx,
+            asset_token: 0,
+            hdri_pending: None,
+            floor_pending: None,
+            hdri_warning: None,
+            floor_warning: None,
+            restart_after_asset: false,
             cached_scene: None,
             pending_signature: None,
             completed_signature: None,
@@ -529,17 +573,111 @@ impl RenderDialog {
             hdri_rotation_deg: prefs.hdri_rotation_deg.rem_euclid(360.0),
             floor_tile_ldu: prefs.floor_tile_ldu.clamp(20.0, 2000.0),
         };
-        if let Some(path) = &prefs.hdri_path
-            && let Ok(env) = PtEnvMap::load_hdr_file(path)
-        {
+        // Decode on worker threads; the path is kept even if the file turns out to be missing so
+        // the next save does not silently erase it.
+        if let Some(path) = &prefs.hdri_path {
             self.hdri_path = Some(path.clone());
-            self.hdri_map = Some(Arc::new(env));
+            self.spawn_asset_load(AssetKind::Hdri, path.clone(), false);
         }
-        if let Some(path) = &prefs.floor_texture_path
-            && let Ok(tex) = PtFloorTexture::load_file(path)
-        {
+        if let Some(path) = &prefs.floor_texture_path {
             self.floor_texture_path = Some(path.clone());
-            self.floor_texture = Some(Arc::new(tex));
+            self.spawn_asset_load(AssetKind::FloorTexture, path.clone(), false);
+        }
+    }
+
+    /// Start decoding an HDRI or floor texture on a worker thread. Any earlier pending load of
+    /// the same kind is superseded.
+    fn spawn_asset_load(&mut self, kind: AssetKind, path: PathBuf, user_picked: bool) {
+        self.asset_token = self.asset_token.wrapping_add(1);
+        let token = self.asset_token;
+        match kind {
+            AssetKind::Hdri => {
+                self.hdri_pending = Some(token);
+                self.hdri_warning = None;
+            }
+            AssetKind::FloorTexture => {
+                self.floor_pending = Some(token);
+                self.floor_warning = None;
+            }
+        }
+        let tx = self.asset_tx.clone();
+        thread::spawn(move || {
+            let result = match kind {
+                AssetKind::Hdri => PtEnvMap::load_hdr_file(&path).map(LoadedAsset::Hdri),
+                AssetKind::FloorTexture => PtFloorTexture::load_file(&path).map(LoadedAsset::FloorTexture),
+            }
+            .map_err(|err| err.to_string());
+            let _ = tx.send(AssetLoadMsg {
+                kind,
+                token,
+                path,
+                user_picked,
+                result,
+            });
+        });
+    }
+
+    /// True while an HDRI or floor texture is still decoding.
+    #[must_use]
+    pub const fn assets_loading(&self) -> bool {
+        self.hdri_pending.is_some() || self.floor_pending.is_some()
+    }
+
+    /// Apply finished background asset loads. Sets `restart_after_asset` if one arrived while a
+    /// render was running, so the render restarts (samples reset) with the new map/texture.
+    fn poll_assets(&mut self) {
+        while let Ok(msg) = self.asset_rx.try_recv() {
+            let pending = match msg.kind {
+                AssetKind::Hdri => &mut self.hdri_pending,
+                AssetKind::FloorTexture => &mut self.floor_pending,
+            };
+            if *pending != Some(msg.token) {
+                continue;
+            }
+            *pending = None;
+            let name = msg.path.display().to_string();
+            match msg.result {
+                Ok(LoadedAsset::Hdri(env)) => {
+                    self.status = format!("Loaded HDRI ({}×{})", env.width, env.height);
+                    self.hdri_path = Some(msg.path);
+                    self.hdri_map = Some(Arc::new(env));
+                    self.hdri_generation = self.hdri_generation.wrapping_add(1);
+                    self.hdri_warning = None;
+                    if msg.user_picked {
+                        self.background = BackgroundMode::Environment;
+                        if self.lighting.env_intensity < 0.4 {
+                            self.lighting.env_intensity = 0.85;
+                        }
+                        self.error = None;
+                    }
+                    self.restart_after_asset |= self.in_progress;
+                }
+                Ok(LoadedAsset::FloorTexture(tex)) => {
+                    self.status = format!("Loaded floor texture ({}×{})", tex.width, tex.height);
+                    self.floor_texture_path = Some(msg.path);
+                    self.floor_texture = Some(Arc::new(tex));
+                    self.floor_tex_generation = self.floor_tex_generation.wrapping_add(1);
+                    self.floor_warning = None;
+                    if msg.user_picked {
+                        self.show_floor = true;
+                        if self.background == BackgroundMode::SolidColor {
+                            self.background = BackgroundMode::Cyclorama;
+                        }
+                        self.error = None;
+                    }
+                    self.restart_after_asset |= self.in_progress;
+                }
+                Err(err) if msg.user_picked => {
+                    self.error = Some(format!("Could not load {name}: {err}"));
+                }
+                Err(err) => {
+                    let warning = format!("Could not load {name}: {err}. The path is kept.");
+                    match msg.kind {
+                        AssetKind::Hdri => self.hdri_warning = Some(warning),
+                        AssetKind::FloorTexture => self.floor_warning = Some(warning),
+                    }
+                }
+            }
         }
     }
 
@@ -576,8 +714,12 @@ impl RenderDialog {
         // Clear any previous model's HDRI and floor texture before applying the loaded model's settings.
         self.hdri_path = None;
         self.hdri_map = None;
+        self.hdri_pending = None;
+        self.hdri_warning = None;
         self.floor_texture_path = None;
         self.floor_texture = None;
+        self.floor_pending = None;
+        self.floor_warning = None;
         self.apply_preferences(&state.settings, "");
         self.hdri_generation = self.hdri_generation.wrapping_add(1);
         self.floor_tex_generation = self.floor_tex_generation.wrapping_add(1);
@@ -1260,6 +1402,11 @@ impl RenderDialog {
     }
 
     pub fn poll_worker(&mut self, ctx: &egui::Context) {
+        self.poll_assets();
+        if self.assets_loading() {
+            // Workers have no egui context; keep polling while a decode is pending.
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
         if let Some(save_rx) = &self.save_rx
             && let Ok(result) = save_rx.try_recv()
         {
@@ -1593,9 +1740,18 @@ impl RenderDialog {
         default_save_stem: &str,
         default_dir: Option<&Path>,
     ) -> RenderPanelAction {
+        // Snapshot before polling so a user-picked HDRI/texture arriving this frame counts as a
+        // preferences change (path, background) and is saved.
+        let snapshot = self.to_preferences();
         self.poll_worker(ctx);
         let mut action = RenderPanelAction::default();
-        let snapshot = self.to_preferences();
+        if std::mem::take(&mut self.restart_after_asset) {
+            if self.is_preview_run {
+                action.start_preview = true;
+            } else {
+                action.start_final_render = true;
+            }
+        }
 
         ui.heading("Render Studio");
         ui.separator();
@@ -1865,12 +2021,21 @@ impl RenderDialog {
                 if ui.small_button("Load HDRI (.hdr/.exr)...").clicked() {
                     self.load_hdri_dialog();
                 }
-                if self.hdri_map.is_some() && ui.small_button("Clear").clicked() {
+                if (self.hdri_map.is_some() || self.hdri_path.is_some()) && ui.small_button("Clear").clicked() {
                     self.hdri_path = None;
                     self.hdri_map = None;
+                    self.hdri_pending = None;
+                    self.hdri_warning = None;
                     self.hdri_generation = self.hdri_generation.wrapping_add(1);
                 }
+                if self.hdri_pending.is_some() {
+                    ui.spinner();
+                    ui.small("Loading HDRI...");
+                }
             });
+            if let Some(warning) = &self.hdri_warning {
+                ui.colored_label(ui.visuals().warn_fg_color, warning);
+            }
             if let Some(path) = &self.hdri_path {
                 let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("HDRI");
                 ui.small(format!("HDRI: {name}"));
@@ -1890,12 +2055,23 @@ impl RenderDialog {
                 if ui.small_button("Load Floor Texture...").clicked() {
                     self.load_floor_texture_dialog();
                 }
-                if self.floor_texture.is_some() && ui.small_button("Clear").clicked() {
+                if (self.floor_texture.is_some() || self.floor_texture_path.is_some())
+                    && ui.small_button("Clear").clicked()
+                {
                     self.floor_texture_path = None;
                     self.floor_texture = None;
+                    self.floor_pending = None;
+                    self.floor_warning = None;
                     self.floor_tex_generation = self.floor_tex_generation.wrapping_add(1);
                 }
+                if self.floor_pending.is_some() {
+                    ui.spinner();
+                    ui.small("Loading texture...");
+                }
             });
+            if let Some(warning) = &self.floor_warning {
+                ui.colored_label(ui.visuals().warn_fg_color, warning);
+            }
             if let Some(path) = &self.floor_texture_path {
                 let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("Texture");
                 ui.small(format!("Floor: {name}"));
@@ -2187,22 +2363,8 @@ impl RenderDialog {
         else {
             return;
         };
-        match PtEnvMap::load_hdr_file(&path) {
-            Ok(env) => {
-                self.status = format!("Loaded HDRI ({}×{})", env.width, env.height);
-                self.hdri_path = Some(path);
-                self.hdri_map = Some(Arc::new(env));
-                self.hdri_generation = self.hdri_generation.wrapping_add(1);
-                self.background = BackgroundMode::Environment;
-                if self.lighting.env_intensity < 0.4 {
-                    self.lighting.env_intensity = 0.85;
-                }
-                self.error = None;
-            }
-            Err(err) => {
-                self.error = Some(err.to_string());
-            }
-        }
+        self.status = format!("Loading HDRI {}...", path.display());
+        self.spawn_asset_load(AssetKind::Hdri, path, true);
     }
 
     fn load_floor_texture_dialog(&mut self) {
@@ -2216,22 +2378,8 @@ impl RenderDialog {
         else {
             return;
         };
-        match PtFloorTexture::load_file(&path) {
-            Ok(tex) => {
-                self.status = format!("Loaded floor texture ({}×{})", tex.width, tex.height);
-                self.floor_texture_path = Some(path);
-                self.floor_texture = Some(Arc::new(tex));
-                self.floor_tex_generation = self.floor_tex_generation.wrapping_add(1);
-                self.show_floor = true;
-                if self.background == BackgroundMode::SolidColor {
-                    self.background = BackgroundMode::Cyclorama;
-                }
-                self.error = None;
-            }
-            Err(err) => {
-                self.error = Some(err.to_string());
-            }
-        }
+        self.status = format!("Loading floor texture {}...", path.display());
+        self.spawn_asset_load(AssetKind::FloorTexture, path, true);
     }
 
     fn save_png_dialog(&mut self, ctx: &egui::Context, default_save_stem: &str, default_dir: Option<&Path>) {
@@ -2457,6 +2605,72 @@ mod tests {
         let legacy = format!("0 FILE m.mpd\n{QUICKBRICK_RENDER_META_PREFIX}{json}\n0 m.mpd\n0 Name: m.mpd\n");
         assert_eq!(extract_render_meta(legacy.as_bytes()), Some(state));
         assert!(extract_render_meta(b"0 FILE m.mpd\n0 m.mpd\n0 Name: m.mpd\n").is_none());
+    }
+
+    fn wait_for_assets(dialog: &mut RenderDialog) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while dialog.assets_loading() && Instant::now() < deadline {
+            dialog.poll_assets();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!dialog.assets_loading(), "asset load did not finish");
+    }
+
+    #[test]
+    fn missing_saved_asset_paths_are_kept_with_warning() {
+        let missing_hdri = PathBuf::from("/nonexistent/qb-test/missing.hdr");
+        let missing_floor = PathBuf::from("/nonexistent/qb-test/missing.png");
+        let prefs = RenderPreferences {
+            hdri_path: Some(missing_hdri.clone()),
+            floor_texture_path: Some(missing_floor.clone()),
+            ..RenderPreferences::default()
+        };
+        let mut dialog = RenderDialog::default();
+        dialog.apply_preferences(&prefs, "");
+        // Path is kept immediately (load runs off the UI thread) and after the failure.
+        assert_eq!(dialog.to_preferences().hdri_path, Some(missing_hdri.clone()));
+        wait_for_assets(&mut dialog);
+        assert!(dialog.hdri_map.is_none() && dialog.floor_texture.is_none());
+        assert!(dialog.hdri_warning.is_some() && dialog.floor_warning.is_some());
+        assert!(dialog.error.is_none(), "missing saved asset is a warning, not an error");
+        let saved = dialog.to_preferences();
+        assert_eq!(saved.hdri_path, Some(missing_hdri));
+        assert_eq!(saved.floor_texture_path, Some(missing_floor));
+    }
+
+    #[test]
+    fn saved_asset_loads_on_worker_and_restarts_running_render() {
+        let dir = std::env::temp_dir().join(format!("qb-render-dialog-asset-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let png_path = dir.join("env.png");
+        let png = encode_png(2, 2, &[200u8; 16]).expect("encode png");
+        fs::write(&png_path, png).expect("write png");
+
+        let prefs = RenderPreferences {
+            hdri_path: Some(png_path.clone()),
+            ..RenderPreferences::default()
+        };
+        let mut dialog = RenderDialog::default();
+        let generation = dialog.hdri_generation;
+        dialog.in_progress = true; // pretend a render is running when the map arrives
+        dialog.apply_preferences(&prefs, "");
+        wait_for_assets(&mut dialog);
+        assert!(dialog.hdri_map.is_some());
+        assert_ne!(
+            dialog.hdri_generation, generation,
+            "scene key changes so the BVH/env rebuilds"
+        );
+        assert!(dialog.restart_after_asset, "running render restarts with the new map");
+        assert!(dialog.hdri_warning.is_none());
+
+        // A load superseded by Clear is dropped.
+        dialog.spawn_asset_load(AssetKind::Hdri, png_path, false);
+        dialog.hdri_pending = None;
+        dialog.hdri_map = None;
+        thread::sleep(Duration::from_millis(200));
+        dialog.poll_assets();
+        assert!(dialog.hdri_map.is_none());
+        fs::remove_dir_all(&dir).expect("cleanup");
     }
 
     #[test]

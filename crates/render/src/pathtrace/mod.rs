@@ -12,7 +12,7 @@ pub use bvh::PtMaterial;
 use bvh::{BvhNode, PtInstance, PtTriangle, build_blas, build_tlas, transform_aabb};
 use cpu::CpuPathTracer;
 use gpu::GpuPathTracer;
-pub use hdri::{HdriError, PtEnvMap, PtFloorTexture};
+pub use hdri::{HdriError, MAX_FLOOR_TEXTURE_FILE_BYTES, MAX_HDRI_FILE_BYTES, PtEnvMap, PtFloorTexture};
 use quickbrick_core::{Affine3A, Vec3};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;

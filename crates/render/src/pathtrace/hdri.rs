@@ -8,7 +8,40 @@ use super::bvh::{linear_to_srgb, srgb_to_linear};
 use quickbrick_core::Vec3;
 use std::fmt;
 use std::fs;
+use std::io::Read;
 use std::path::Path;
+
+/// Largest environment-map file [`PtEnvMap::load_hdr_file`] will read (512 MiB). Paths can come
+/// from untrusted `.mpd` metadata, so reads are capped and only regular files are accepted.
+pub const MAX_HDRI_FILE_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Largest floor-texture file [`PtFloorTexture::load_file`] will read (128 MiB).
+pub const MAX_FLOOR_TEXTURE_FILE_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Largest side kept after decoding; larger maps are halved until both sides fit, so a kept
+/// environment map is at most 2048 x 2048 linear `[f32; 4]` pixels (64 MiB).
+const MAX_KEPT_SIDE: u32 = 2048;
+
+/// Read at most `limit` bytes from a regular file. Rejects directories, FIFOs, devices
+/// (`/dev/zero`) and files larger than `limit` without blocking or allocating past the cap.
+fn read_capped_regular_file(path: &Path, limit: u64) -> Result<Vec<u8>, HdriError> {
+    let meta = fs::metadata(path).map_err(|err| HdriError::Io(err.to_string()))?;
+    if !meta.is_file() {
+        return Err(HdriError::NotRegularFile);
+    }
+    if meta.len() > limit {
+        return Err(HdriError::FileTooLarge { limit });
+    }
+    let file = fs::File::open(path).map_err(|err| HdriError::Io(err.to_string()))?;
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|err| HdriError::Io(err.to_string()))?;
+    if bytes.len() as u64 > limit {
+        return Err(HdriError::FileTooLarge { limit });
+    }
+    Ok(bytes)
+}
 
 /// Decoded equirectangular HDR environment map stored as linear `[r, g, b, 1.0]` pixels.
 #[derive(Debug, Clone)]
@@ -27,6 +60,12 @@ pub enum HdriError {
     UnsupportedFormat(String),
     InvalidDimensions,
     UnexpectedEof,
+    /// The path is not a regular file (directory, FIFO, device, ...).
+    NotRegularFile,
+    /// The file exceeds the read cap (`limit` bytes).
+    FileTooLarge {
+        limit: u64,
+    },
 }
 
 impl fmt::Display for HdriError {
@@ -37,6 +76,10 @@ impl fmt::Display for HdriError {
             Self::UnsupportedFormat(fmt_str) => write!(f, "unsupported .hdr format '{fmt_str}'"),
             Self::InvalidDimensions => write!(f, "invalid or unsupported .hdr dimensions"),
             Self::UnexpectedEof => write!(f, "unexpected end of .hdr pixel data"),
+            Self::NotRegularFile => write!(f, "not a regular file"),
+            Self::FileTooLarge { limit } => {
+                write!(f, "file is larger than the {} MiB limit", limit / (1024 * 1024))
+            }
         }
     }
 }
@@ -45,9 +88,13 @@ impl std::error::Error for HdriError {}
 
 impl PtEnvMap {
     /// Load and decode an equirectangular environment map (`.hdr`, `.exr`, `.png`, `.jpg`, `.jpeg`)
-    /// from disk, automatically downsampling images wider than 2048 px so GPU uploads stay compact.
+    /// from disk, halving images until both sides are at most 2048 px so GPU uploads stay compact.
+    ///
+    /// Only regular files up to [`MAX_HDRI_FILE_BYTES`] are read. Radiance `.hdr` files above
+    /// 33,554,432 pixels (for example 16K x 8K) are rejected; other formats are bounded by the
+    /// `image` crate's default decode allocation limit.
     pub fn load_hdr_file(path: &Path) -> Result<Self, HdriError> {
-        let bytes = fs::read(path).map_err(|err| HdriError::Io(err.to_string()))?;
+        let bytes = read_capped_regular_file(path, MAX_HDRI_FILE_BYTES)?;
         Self::from_any_bytes(&bytes)
     }
 
@@ -105,11 +152,7 @@ impl PtEnvMap {
                 .collect()
         };
 
-        let mut env = Self { width, height, pixels };
-        while env.width > 2048 && env.height >= 2 {
-            env = env.downsample_half();
-        }
-        Ok(env)
+        Ok(Self { width, height, pixels }.fit_max_side())
     }
 
     /// Decode a Radiance `.hdr` (RGBE) image from raw bytes.
@@ -160,13 +203,19 @@ impl PtEnvMap {
             }
         }
 
-        let mut env = Self { width, height, pixels };
-        // Keep GPU storage buffers compact (<= 32 MiB) so 4K/8K/16K Poly Haven HDRIs never hit
-        // the 128 MiB WebGPU storage-buffer binding limit and upload quickly.
-        while env.width > 2048 && env.height >= 2 {
-            env = env.downsample_half();
+        // Keep GPU storage buffers compact (<= 64 MiB) so they stay under the 128 MiB WebGPU
+        // storage-buffer binding limit. The 33,554,432-pixel cap above means the largest
+        // accepted .hdr is about 8K x 4K; 16K x 8K files are rejected, not downsampled.
+        Ok(Self { width, height, pixels }.fit_max_side())
+    }
+
+    /// Halve until both sides are at most [`MAX_KEPT_SIDE`] (caps width and height, so tall
+    /// images are reduced too).
+    fn fit_max_side(mut self) -> Self {
+        while self.width > MAX_KEPT_SIDE || self.height > MAX_KEPT_SIDE {
+            self = self.downsample_half();
         }
-        Ok(env)
+        self
     }
 
     fn downsample_half(&self) -> Self {
@@ -367,9 +416,10 @@ pub struct PtFloorTexture {
 
 impl PtFloorTexture {
     /// Load a floor albedo texture from disk (`.png`, `.jpg`, `.jpeg`, `.exr`, `.hdr`),
-    /// automatically downsampling images larger than 2048 px on either side.
+    /// automatically downsampling images larger than 2048 px on either side. Only regular files
+    /// up to [`MAX_FLOOR_TEXTURE_FILE_BYTES`] are read.
     pub fn load_file(path: &Path) -> Result<Self, HdriError> {
-        let bytes = fs::read(path).map_err(|err| HdriError::Io(err.to_string()))?;
+        let bytes = read_capped_regular_file(path, MAX_FLOOR_TEXTURE_FILE_BYTES)?;
         Self::from_bytes(&bytes)
     }
 
@@ -405,7 +455,7 @@ impl PtFloorTexture {
             }
         };
 
-        while (tex.width > 2048 || tex.height > 2048) && tex.width >= 2 && tex.height >= 2 {
+        while tex.width > MAX_KEPT_SIDE || tex.height > MAX_KEPT_SIDE {
             tex = tex.downsample_half();
         }
         Ok(tex)
@@ -509,6 +559,42 @@ mod tests {
         for px in &env_rle.pixels {
             assert!((px[0] - 1.0).abs() < 0.02);
         }
+    }
+
+    #[test]
+    fn load_rejects_non_regular_and_oversized_files() {
+        let dir = std::env::temp_dir().join(format!("qb-hdri-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        // Directory: not a regular file.
+        assert_eq!(PtEnvMap::load_hdr_file(&dir).unwrap_err(), HdriError::NotRegularFile);
+        assert_eq!(PtFloorTexture::load_file(&dir).unwrap_err(), HdriError::NotRegularFile);
+        // Character device: rejected before any read, so /dev/zero cannot exhaust memory.
+        #[cfg(unix)]
+        assert_eq!(
+            PtEnvMap::load_hdr_file(Path::new("/dev/zero")).unwrap_err(),
+            HdriError::NotRegularFile
+        );
+        // Over the cap: a small file read with a tiny limit is refused.
+        let file = dir.join("big.hdr");
+        fs::write(&file, vec![0u8; 64]).unwrap();
+        assert_eq!(
+            read_capped_regular_file(&file, 16).unwrap_err(),
+            HdriError::FileTooLarge { limit: 16 }
+        );
+        assert_eq!(read_capped_regular_file(&file, 64).unwrap().len(), 64);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn tall_env_map_is_capped_in_both_dimensions() {
+        let env = PtEnvMap {
+            width: 16,
+            height: 8192,
+            pixels: vec![[0.5, 0.5, 0.5, 1.0]; 16 * 8192],
+        }
+        .fit_max_side();
+        assert!(env.width <= MAX_KEPT_SIDE && env.height <= MAX_KEPT_SIDE);
+        assert_eq!(env.pixels.len(), (env.width * env.height) as usize);
     }
 
     #[test]
