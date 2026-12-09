@@ -9,7 +9,7 @@ milestone lands.
 
 | Question | Answer |
 |---|---|
-| Where are we? | Early alpha, latest release v0.5.0. M0 and M5 done; M1 to M4 nearly done; M10 and M11 partly shipped. Build order and issues: [mvp-plan.md](mvp-plan.md). |
+| Where are we? | Early alpha, latest release v0.6.0. M0 and M5 done; M1 to M4 nearly done; M10 and M11 partly shipped. Build order and issues: [mvp-plan.md](mvp-plan.md). |
 | Features | Open, edit and save `.ldr` / `.mpd` / `.qbk` models; Stud.io `.io` and LDD import; GPU/CPU path-traced rendering with Render Studio; CLI and stdio MCP; signed releases and an in-app update check. |
 | Tests | Unit and integration tests across the workspace; see CI. The 50-model LDraw round-trip corpus target is not claimed as met. |
 | Gates | `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test --workspace`, `cargo xtask layers`, `cargo deny`. |
