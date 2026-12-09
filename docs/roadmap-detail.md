@@ -1,6 +1,6 @@
 # Roadmap detail (developer view)
 
-Status as of 2026-12-05. The user-facing version is [../ROADMAP.md](../ROADMAP.md). Feature names
+Status as of 2026-12-08. The user-facing version is [../ROADMAP.md](../ROADMAP.md). Feature names
 below refer to rows in [research/studio-feature-inventory.md](research/studio-feature-inventory.md).
 All performance figures are **targets, unmeasured**. Replace them with measurements as each
 milestone lands.
@@ -9,9 +9,9 @@ milestone lands.
 
 | Question | Answer |
 |---|---|
-| Where are we? | M0 done. M1 is next. Pre-alpha, nothing user-facing. Build order and issues: [mvp-plan.md](mvp-plan.md). |
-| Features | None shipped. The workspace, CI, docs and policies exist. |
-| Tests | Scaffold only. No corpus yet; the LDraw test corpus is the first thing needed (M1). |
+| Where are we? | Early alpha, latest release v0.5.0. M0 and M5 done; M1 to M4 nearly done; M10 and M11 partly shipped. Build order and issues: [mvp-plan.md](mvp-plan.md). |
+| Features | Open, edit and save `.ldr` / `.mpd` / `.qbk` models; Stud.io `.io` and LDD import; GPU/CPU path-traced rendering with Render Studio; CLI and stdio MCP; signed releases and an in-app update check. |
+| Tests | Unit and integration tests across the workspace; see CI. The 50-model LDraw round-trip corpus target is not claimed as met. |
 | Gates | `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test --workspace`, `cargo xtask layers`, `cargo deny`. |
 | Next decision | Settled for the MVP in [mvp-plan.md](mvp-plan.md): LDraw `.mpd` is the native format (D1) and part IDs use LDraw numbering only. The part-ID mapping source is open until after the MVP. |
 
@@ -30,7 +30,7 @@ M0 -> M1 -> M2 -> M3 -> M4 -> M5      (MVP = M0..M5)
 M4 can start in parallel with late M3 work once M1 is done (it needs the library index, not the
 gizmos). M5 only needs core commands, so the CLI half can start after M1.
 
-## M0 Project foundation
+## M0 Project foundation (done)
 
 - **Goal:** a repo contributors can build, test and extend without asking questions.
 - **Scope:** Cargo workspace and crate layout, CI, `cargo xtask layers`, licence gate, contributor docs, clean-room policy, research notes, RFC process.
@@ -105,7 +105,7 @@ gizmos). M5 only needs core commands, so the CLI half can start after M1.
 - **Exit criteria:** search over the full library (`ldraw/complete.zip`, 25,235 parts / 135 categories, measured on Linux `--release` 2026-12-06) builds in **11.3 ms** and returns results in **0.33–2.92 ms** (under the 50 ms target); thumbnails for the whole library generate in the background without blocking the UI.
 - **Depends on:** M1 for data; M3 for placing from the palette.
 
-## M5 MCP and CLI
+## M5 MCP and CLI (done, stdio server; live in-app server not built)
 
 - **Goal:** agents and scripts can build models without the GUI. Completes the MVP.
 - **Scope:**
@@ -145,18 +145,25 @@ gizmos). M5 only needs core commands, so the CLI half can start after M1.
 - **Exit criteria:** checks run headless through the CLI and MCP as well as in the app; each check has fixture models with known results. Weight estimates are labelled as estimates.
 - **Depends on:** M3 (connectivity), M1 (colour data).
 
-## M10 Interop
+## M10 Interop (partly shipped in v0.2.x)
 
 - **Goal:** move models in and out of other tools.
 - **Scope:** LDD `.lxf` / `.lxfml` read and write from public specs; Collada and OBJ export; wanted-list XML. Stud.io `.io` only if a publicly documented spec exists; none is known today.
 - **Exit criteria:** each format has a spec page in [formats/](formats/README.md) before code, a round-trip test, and a clean-room statement in its PR.
+- **Shipped (v0.2.x):** read-only import of Stud.io `.io` ([formats/studio-io.md](formats/studio-io.md)) and LDD `.lxf` / `.lxfml` ([formats/lxf.md](formats/lxf.md), experimental).
+- **Not done:** LDD write, Collada and OBJ export, wanted-list XML.
 - **Depends on:** M1.
 
-## M11 Rendering extras
+## M11 Rendering (partly shipped in v0.3.0, v0.4.0 and v0.5.0)
 
 - **Goal:** pictures and animations of models.
 - **Scope:** "Photoreal (Eyesight)" equivalent (offline renderer, design open), "POV-Ray" export, "Animation" (turntable, build sequence), "Render queue".
 - **Exit criteria:** a model renders offline to PNG from the CLI with no window. Renderer choice recorded in an RFC.
+- **Shipped:**
+  - v0.3.0: wgpu/WGSL path tracer with CPU fallback ([crates/render/src/pathtrace](../crates/render/src/pathtrace)), decorrelated low-discrepancy sampling, tiled GPU output above 4K, render dialog off the UI thread, shared stud predicates ([crates/core/src/stud.rs](../crates/core/src/stud.rs)), `quickbrick-cli render`. Renderer choice: [RFC 0002](rfcs/0002-offline-photoreal-renderer.md).
+  - v0.4.0: Render Studio workspace, HDRI/EXR environments (512 MiB file cap, maps kept at 2048 px or less per side), point lights, floor textures, render settings in `.mpd` (`0 !QUICKBRICK RENDER`).
+  - v0.5.0: render settings in the native `.qbk` format ([formats/qbk.md](formats/qbk.md)).
+- **Not done:** POV-Ray export, turntable and build animation, render queue.
 - **Depends on:** M2.
 
 ## M12 Creative tools

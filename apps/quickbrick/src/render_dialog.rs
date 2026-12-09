@@ -415,6 +415,10 @@ struct RenderSignature {
 pub struct RenderDialog {
     pub render_camera: Camera,
     pub camera_initialised: bool,
+    /// The pose `ensure_camera_initialised` copied from the viewport, kept so an untouched
+    /// auto-initialised camera is not counted as per-document state. `None` once the camera
+    /// came from a saved model or was positioned explicitly.
+    camera_auto_pose: Option<Camera>,
     pub selected: RenderSelection,
     /// True after "Move View to Camera" or "Preview" until the user orbits away.
     pub view_locked_to_camera: bool,
@@ -486,6 +490,7 @@ impl Default for RenderDialog {
         Self {
             render_camera: Camera::default(),
             camera_initialised: false,
+            camera_auto_pose: None,
             selected: RenderSelection::None,
             view_locked_to_camera: false,
             dragging_camera_from_panel: false,
@@ -681,11 +686,36 @@ impl RenderDialog {
         }
     }
 
+    /// True if this document has per-document Render Studio state that saving to plain LDraw
+    /// `.mpd`/`.ldr` instead of `.qbk` would lose: point lights, or a Render Camera that was
+    /// positioned (or loaded from the file) rather than auto-initialised from the viewport.
+    ///
+    /// Lighting, HDRI and floor-texture settings are not counted: they are global preferences
+    /// that persist across sessions whatever format the model is saved in.
+    #[must_use]
+    pub fn has_lossy_render_state(&self) -> bool {
+        !self.point_lights.is_empty() || self.camera_positioned()
+    }
+
+    /// True once the Render Camera holds a pose that belongs to this document.
+    fn camera_positioned(&self) -> bool {
+        self.camera_initialised && self.camera_auto_pose != Some(self.render_camera)
+    }
+
+    /// True if there is any Render Studio state worth embedding in a `.qbk` or autosave.
+    fn has_render_state(&self) -> bool {
+        self.camera_initialised
+            || !self.point_lights.is_empty()
+            || self.hdri_path.is_some()
+            || self.floor_texture_path.is_some()
+    }
+
     /// Snapshot the current Render Camera pose and Render Studio settings for embedding in a
-    /// saved `.mpd` file. Returns `None` if Render mode has never been initialised for this model.
+    /// saved `.qbk` project (or legacy `.mpd` autosave). Returns `None` if Render mode has never
+    /// been initialised for this model.
     #[must_use]
     pub fn export_model_render_state(&self) -> Option<ModelRenderState> {
-        if !self.camera_initialised && self.point_lights.is_empty() {
+        if !self.has_render_state() {
             return None;
         }
         Some(ModelRenderState {
@@ -696,11 +726,13 @@ impl RenderDialog {
         })
     }
 
-    /// Restore a saved Render Camera pose and Render Studio settings embedded in a loaded `.mpd`.
-    pub fn apply_model_render_state(&mut self, state: &ModelRenderState) {
+    /// Restore a saved Render Camera pose and Render Studio settings embedded in a loaded model.
+    /// Returns a warning if the saved state had to be adjusted (too many point lights).
+    pub fn apply_model_render_state(&mut self, state: &ModelRenderState) -> Option<String> {
         self.cancel_active_render();
         self.render_camera = Camera::from(state.camera);
         self.camera_initialised = true;
+        self.camera_auto_pose = None;
         self.selected = RenderSelection::None;
         self.view_locked_to_camera = false;
         self.show_viewport_overlay_image = false;
@@ -709,7 +741,13 @@ impl RenderDialog {
         self.latest_rgba = None;
         self.preview_tex = None;
         self.cached_scene = None;
-        self.point_lights = state.point_lights.clone();
+        let warning = (state.point_lights.len() > MAX_PT_POINT_LIGHTS).then(|| {
+            format!(
+                "Saved model has {} point lights; only the first {MAX_PT_POINT_LIGHTS} were loaded",
+                state.point_lights.len()
+            )
+        });
+        self.point_lights = state.point_lights.iter().take(MAX_PT_POINT_LIGHTS).cloned().collect();
 
         // Clear any previous model's HDRI and floor texture before applying the loaded model's settings.
         self.hdri_path = None;
@@ -725,6 +763,7 @@ impl RenderDialog {
         self.floor_tex_generation = self.floor_tex_generation.wrapping_add(1);
         self.status = "Loaded saved Render Camera & lighting from model.".to_owned();
         self.error = None;
+        warning
     }
 
     /// Reset per-model render camera and cached preview when opening a model that has no saved
@@ -732,6 +771,7 @@ impl RenderDialog {
     pub fn reset_for_new_model(&mut self) {
         self.cancel_active_render();
         self.camera_initialised = false;
+        self.camera_auto_pose = None;
         self.selected = RenderSelection::None;
         self.view_locked_to_camera = false;
         self.show_viewport_overlay_image = false;
@@ -795,12 +835,14 @@ impl RenderDialog {
         if !self.camera_initialised {
             self.render_camera = viewport_camera;
             self.camera_initialised = true;
+            self.camera_auto_pose = Some(viewport_camera);
         }
     }
 
     pub fn move_camera_to_view(&mut self, viewport_camera: Camera) {
         self.render_camera = viewport_camera;
         self.camera_initialised = true;
+        self.camera_auto_pose = None;
         self.view_locked_to_camera = true;
         self.show_viewport_overlay_image = false;
     }
@@ -821,8 +863,9 @@ impl RenderDialog {
             return false;
         }
         let idx = self.point_lights.len();
+        let name = self.unused_light_name("Point Light", 1);
         self.point_lights.push(ScenePointLight {
-            name: format!("Point Light {}", idx + 1),
+            name,
             position: pos.to_array(),
             color: [255, 198, 122],
             intensity: 8.0,
@@ -831,6 +874,14 @@ impl RenderDialog {
         self.selected = RenderSelection::PointLight(idx);
         self.show_viewport_overlay_image = false;
         true
+    }
+
+    /// First `"{base} N"` (N counting up from `start`) that no existing point light uses.
+    fn unused_light_name(&self, base: &str, start: usize) -> String {
+        (start..=start + self.point_lights.len())
+            .map(|n| format!("{base} {n}"))
+            .find(|name| self.point_lights.iter().all(|l| &l.name != name))
+            .unwrap_or_else(|| format!("{base} {start}"))
     }
 
     /// Delete the point light at `idx` and keep `self.selected` valid.
@@ -852,6 +903,32 @@ impl RenderDialog {
     pub fn delete_selected_point_light(&mut self) -> bool {
         if let RenderSelection::PointLight(idx) = self.selected {
             self.delete_point_light(idx)
+        } else {
+            false
+        }
+    }
+
+    /// Duplicate the point light at `idx` **in place** (same position, color, intensity, radius)
+    /// and select the new copy so it can immediately be moved along an axis.
+    pub fn duplicate_point_light(&mut self, idx: usize) -> bool {
+        if self.point_lights.len() >= MAX_PT_POINT_LIGHTS || idx >= self.point_lights.len() {
+            return false;
+        }
+        let mut copy = self.point_lights[idx].clone();
+        let base = copy.name.trim_end_matches(|c: char| c.is_ascii_digit()).trim_end();
+        let base = if base.is_empty() { "Point Light" } else { base }.to_owned();
+        copy.name = self.unused_light_name(&base, 2);
+        let new_idx = self.point_lights.len();
+        self.point_lights.push(copy);
+        self.selected = RenderSelection::PointLight(new_idx);
+        self.show_viewport_overlay_image = false;
+        true
+    }
+
+    /// Duplicate the currently selected point light in place, if one is selected.
+    pub fn duplicate_selected_point_light(&mut self) -> bool {
+        if let RenderSelection::PointLight(idx) = self.selected {
+            self.duplicate_point_light(idx)
         } else {
             false
         }
@@ -1837,7 +1914,12 @@ impl RenderDialog {
                                 if ui.small_button("Delete").clicked() {
                                     del_light = true;
                                 }
-                                if self.point_lights.len() < MAX_PT_POINT_LIGHTS && ui.small_button("Dup").clicked() {
+                                if self.point_lights.len() < MAX_PT_POINT_LIGHTS
+                                    && ui
+                                        .small_button("Dup")
+                                        .on_hover_text("Duplicate in place (Ctrl+D)")
+                                        .clicked()
+                                {
                                     dup_light = true;
                                 }
                             });
@@ -1909,14 +1991,9 @@ impl RenderDialog {
                         action.lights_changed = true;
                     }
                 } else if dup_light {
-                    let mut copy = self.point_lights[idx].clone();
-                    copy.name = format!("{} Copy", copy.name);
-                    copy.position[0] += 20.0;
-                    let new_idx = self.point_lights.len();
-                    self.point_lights.push(copy);
-                    self.selected = RenderSelection::PointLight(new_idx);
-                    self.show_viewport_overlay_image = false;
-                    action.lights_changed = true;
+                    if self.duplicate_point_light(idx) {
+                        action.lights_changed = true;
+                    }
                 } else if self.point_lights[idx] != before_light {
                     self.show_viewport_overlay_image = false;
                     action.lights_changed = true;
@@ -2462,6 +2539,73 @@ mod tests {
     use super::*;
     use quickbrick_core::Model;
     use quickbrick_ldraw::{CustomParts, open_any_model_bytes, save_model_mpd_with_custom_parts};
+
+    #[test]
+    fn global_hdri_and_auto_camera_are_not_lossy_but_point_lights_and_moved_camera_are() {
+        let mut dialog = RenderDialog::default();
+        let prefs = RenderPreferences {
+            hdri_path: Some(PathBuf::from("/nonexistent/qb-test-studio.hdr")),
+            floor_texture_path: Some(PathBuf::from("/nonexistent/qb-test-floor.jpg")),
+            ..RenderPreferences::default()
+        };
+        dialog.apply_preferences(&prefs, "");
+        // Entering Render mode auto-initialises the camera from the viewport.
+        dialog.ensure_camera_initialised(Camera::default());
+        assert!(
+            !dialog.has_lossy_render_state(),
+            "fresh doc with global HDRI is not lossy"
+        );
+
+        let mut with_light = RenderDialog::default();
+        assert!(with_light.add_point_light(Vec3::new(0.0, -40.0, 0.0)));
+        assert!(with_light.has_lossy_render_state());
+
+        dialog.translate_camera(Vec3::new(10.0, 0.0, 0.0));
+        assert!(
+            dialog.has_lossy_render_state(),
+            "a moved Render Camera is per-document state"
+        );
+        dialog.reset_for_new_model();
+        assert!(!dialog.has_lossy_render_state());
+    }
+
+    #[test]
+    fn duplicate_light_names_skip_names_in_use() {
+        let mut dialog = RenderDialog::default();
+        for _ in 0..3 {
+            assert!(dialog.add_point_light(Vec3::ZERO));
+        }
+        // Lights 1, 2, 3; delete "Point Light 2", then duplicate light 1 twice.
+        assert!(dialog.delete_point_light(1));
+        assert!(dialog.duplicate_point_light(0));
+        assert!(dialog.duplicate_point_light(0));
+        let names: Vec<&str> = dialog.point_lights.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["Point Light 1", "Point Light 3", "Point Light 2", "Point Light 4"]
+        );
+    }
+
+    #[test]
+    fn loading_too_many_point_lights_truncates_with_a_warning() {
+        let light = ScenePointLight {
+            name: "L".to_owned(),
+            position: [0.0; 3],
+            color: [255, 255, 255],
+            intensity: 1.0,
+            radius: 1.0,
+        };
+        let state = ModelRenderState {
+            version: default_render_state_version(),
+            camera: SavedCamera::from(Camera::default()),
+            settings: RenderPreferences::default(),
+            point_lights: vec![light; MAX_PT_POINT_LIGHTS + 3],
+        };
+        let mut dialog = RenderDialog::default();
+        let warning = dialog.apply_model_render_state(&state);
+        assert_eq!(dialog.point_lights.len(), MAX_PT_POINT_LIGHTS);
+        assert!(warning.is_some());
+    }
 
     #[test]
     fn model_render_meta_round_trips_in_mpd() {

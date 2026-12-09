@@ -334,8 +334,9 @@ fn trace_path(
             // Opaque surfaces (plastic, pearl, metal): pick the specular or diffuse lobe with
             // probability from `bounce_lobes`, which divides the same `brdf_weights` that NEE
             // uses by that probability. This is NOT unbiased: the perturbed-mirror direction is
-            // not the Blinn-Phong lobe NEE evaluates, a perturbed direction below the horizon
-            // falls back to cosine sampling without reweighting, rough materials
+            // not the Blinn-Phong lobe NEE evaluates, a perturbed direction at or below the
+            // horizon is mirrored back above it (and nudged off the surface if still grazing)
+            // without reweighting, rough materials
             // (roughness >= 0.38) skip the specular bounce, and `step_samples` clamps each
             // sample's radiance at 16.
             let lobes = bounce_lobes(
@@ -346,10 +347,18 @@ fn trace_path(
             let lobe_u = if bounce == 0 { lobe_u0 } else { rand_f32(rng) };
             if lobes.p_spec > 0.0 && lobe_u < lobes.p_spec {
                 let refl = reflect(rd, n);
-                rd = (refl + random_in_unit_sphere(rng) * mat.roughness).normalize_or_zero();
-                if rd.dot(n) <= 0.0 {
-                    rd = sample_cosine_hemisphere(n, rng);
+                let mut pert = random_in_unit_sphere(rng) * mat.roughness;
+                // Keep grazing-angle perturbed reflections in the upper hemisphere near `refl`
+                // instead of falling back to the zenith (which caused bright speckled horizons on
+                // glossy dark floors).
+                if (refl + pert).dot(n) <= 0.01 {
+                    pert -= n * (2.0 * pert.dot(n));
                 }
+                let mut next_d = (refl + pert).normalize_or_zero();
+                if next_d.dot(n) <= 0.001 {
+                    next_d = (refl + n * 0.02).normalize_or_zero();
+                }
+                rd = next_d;
                 ro = p + n * RAY_EPS;
                 throughput *= lobes.spec_throughput;
             } else {
@@ -940,7 +949,7 @@ fn eval_studio_env(
             }
         };
     }
-    eval_studio_dome(scene, rd, studio, lighting)
+    eval_studio_dome(scene, rd, studio, lighting).min(Vec3::splat(4.0))
 }
 
 #[inline]
@@ -1013,10 +1022,6 @@ fn build_onb(n: Vec3) -> (Vec3, Vec3) {
     let t = up.cross(n).normalize_or_zero();
     let b = n.cross(t);
     (t, b)
-}
-
-fn sample_cosine_hemisphere(n: Vec3, rng: &mut u32) -> Vec3 {
-    sample_cosine_hemisphere_uv(n, rand_f32(rng), rand_f32(rng))
 }
 
 fn sample_cosine_hemisphere_uv(n: Vec3, u1: f32, u2: f32) -> Vec3 {

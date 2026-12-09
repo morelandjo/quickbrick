@@ -41,8 +41,14 @@ SUBCOMMANDS:
     mcp [--library PATH] [--model PATH] [--root DIR]
                 Run the stdio MCP server over core model commands; --root confines
                 the model paths its tools may read and write to DIR
-    render <INPUT> <OUTPUT.png> [--width W] [--height H] [--samples N] [--backend auto|gpu|cpu] [--studio light|dark|warm]
-                Render a model to a path-traced PNG image (GPU compute or CPU fallback)
+    render <INPUT> <OUTPUT.png> [--width PX] [--height PX] [--samples N] [--bounces N]
+           [--backend auto|gpu|igpu|cpu] [--studio light|dark|warm|three_point|daylight]
+           [--background cyclorama|solid|environment] [--bg-color HEX] [--exposure EV]
+           [--key-strength F] [--light-angle DEG] [--light-height DEG] [--shadow-softness F]
+           [--ambient F] [--brick-seams F] [--hdri PATH] [--hdri-rotation DEG] [--no-floor]
+           [--library PATH]
+                Render a model to a path-traced PNG image (GPU compute or CPU fallback);
+                `quickbrick-cli render --help` describes each option and its default
     help        Print this message
 ";
 

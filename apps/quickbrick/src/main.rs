@@ -13,6 +13,7 @@ mod library_setup;
 mod palette;
 mod placement;
 mod preferences;
+mod qbk;
 mod render_dialog;
 mod selection;
 mod thumbnails;
@@ -34,6 +35,7 @@ use library_setup::{LibrarySetup, LoadedLibrary};
 use palette::PaletteState;
 use placement::{GhostPlacement, PlacementCommitError};
 use preferences::UserPreferences;
+use qbk::{is_qbk_bytes, is_qbk_path, read_qbk_bytes, write_qbk_bytes};
 use quickbrick_connect::{
     CollisionWorld, DEFAULT_INWARD_TOLERANCE, GridMode, Obb, PartConnectivity, PickHit, PickTarget, Ray,
     WorldConnector, body_bounds, infer_connectivity, pick_ray, ray_intersect_obb, world_connectors,
@@ -49,7 +51,7 @@ use quickbrick_render::{
     Camera, CameraPreset, ConditionalLineVertex, EdgeVertex, GroundConfig, GroundMode, MeshVertex, PtMaterial,
     PtMeshInput, PtPlacementInput, PtScene, RenderInstance,
 };
-use render_dialog::{RenderDialog, RenderSelection, extract_render_meta, inject_render_meta};
+use render_dialog::{RenderDialog, RenderSelection, extract_render_meta};
 use selection::{SelectionMode, SelectionState, build_obb_highlight_edges};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -106,6 +108,14 @@ enum OverwriteChoice {
     Cancel,
 }
 
+/// The user's answer to "saving as .mpd/.ldr will not save your lighting configuration".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LossyFormatChoice {
+    SaveAsQbk,
+    ContinueLossy,
+    Cancel,
+}
+
 /// A modal question waiting for the user.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DocPrompt {
@@ -114,6 +124,12 @@ enum DocPrompt {
     /// The document was recovered from an autosave of `path`, which may have changed on disk since:
     /// confirm before overwriting it, then run `then` if the save succeeded.
     ConfirmOverwrite { path: PathBuf, then: Option<DocAction> },
+    /// Saving to a non-`.qbk` LDraw format while Render Studio state (lights, camera, textures)
+    /// is present: offer to save as `.qbk` instead or continue with the chosen LDraw format.
+    ConfirmLossyFormat { path: PathBuf, then: Option<DocAction> },
+    /// "Save as .qbk" from the lossy-format question would replace an existing file at `path`:
+    /// confirm first, then run `then` if the save succeeded.
+    ConfirmReplace { path: PathBuf, then: Option<DocAction> },
 }
 
 /// Flattened part meshes by `(lower-case part name, StudDetail)`, kept across scene rebuilds so
@@ -318,6 +334,9 @@ struct QuickBrickApp {
     /// Set when `loaded_path` came from a recovered autosave: the file on disk may have changed
     /// since, so the first save to it asks before overwriting.
     recovered_from: Option<PathBuf>,
+    /// The user chose "Continue saving as .mpd/.ldr" for this document: do not ask again until
+    /// another document is opened or a new one started.
+    lossy_save_acknowledged: bool,
     /// The user already answered the save question for quitting; let the next close through.
     close_confirmed: bool,
     /// Send `ViewportCommand::Close` on the next frame (a confirmed Quit).
@@ -496,6 +515,7 @@ impl QuickBrickApp {
             pending_recovery: Vec::new(),
             prompt: None,
             recovered_from: None,
+            lossy_save_acknowledged: false,
             close_confirmed: false,
             close_now: false,
             status_message: "Ready (pick a part from the palette or open an .mpd/.ldr file)".to_owned(),
@@ -739,11 +759,11 @@ impl QuickBrickApp {
     fn answer_overwrite(&mut self, path: &Path, then: Option<DocAction>, choice: OverwriteChoice) {
         self.prompt = None;
         match choice {
-            OverwriteChoice::Cancel => return,
-            OverwriteChoice::Overwrite => self.save_to_path(path),
-            OverwriteChoice::SaveAs => self.action_save_as(),
+            OverwriteChoice::Cancel => {}
+            // Both go through the lossy-format check, which keeps `then` pending across its modal.
+            OverwriteChoice::Overwrite => self.request_save_to_path(path, then),
+            OverwriteChoice::SaveAs => self.action_save_as_then(then),
         }
-        self.continue_if_saved(then);
     }
 
     /// The user chose not to save: forget the unsaved edits and this session's recovery copy.
@@ -771,13 +791,55 @@ impl QuickBrickApp {
                 self.prompt = Some(DocPrompt::ConfirmOverwrite { path, then });
             }
             Some(path) => {
-                self.save_to_path(&path);
-                self.continue_if_saved(then);
+                self.request_save_to_path(&path, then);
             }
             None => {
-                self.action_save_as();
+                self.action_save_as_then(then);
+            }
+        }
+    }
+
+    /// Save to `path`, showing a confirmation modal first if `path` is a non-`.qbk` format and
+    /// the document has Render Studio lighting/camera/texture state that won't be preserved.
+    fn request_save_to_path(&mut self, path: &Path, then: Option<DocAction>) {
+        if !is_qbk_path(path) && !self.lossy_save_acknowledged && self.render_dialog.has_lossy_render_state() {
+            self.prompt = Some(DocPrompt::ConfirmLossyFormat {
+                path: path.to_path_buf(),
+                then,
+            });
+            return;
+        }
+        self.save_to_path(path);
+        self.continue_if_saved(then);
+    }
+
+    fn answer_lossy_format(&mut self, path: &Path, then: Option<DocAction>, choice: LossyFormatChoice) {
+        self.prompt = None;
+        match choice {
+            LossyFormatChoice::SaveAsQbk => {
+                let qbk_path = path.with_extension("qbk");
+                if qbk_path.exists() && self.loaded_path.as_deref() != Some(qbk_path.as_path()) {
+                    self.prompt = Some(DocPrompt::ConfirmReplace { path: qbk_path, then });
+                } else {
+                    self.save_to_path(&qbk_path);
+                    self.continue_if_saved(then);
+                }
+            }
+            LossyFormatChoice::ContinueLossy => {
+                self.lossy_save_acknowledged = true;
+                self.save_to_path(path);
                 self.continue_if_saved(then);
             }
+            LossyFormatChoice::Cancel => {}
+        }
+    }
+
+    /// Apply the user's answer to "replace the existing .qbk?" (`true` = replace).
+    fn answer_replace(&mut self, path: &Path, then: Option<DocAction>, replace: bool) {
+        self.prompt = None;
+        if replace {
+            self.save_to_path(path);
+            self.continue_if_saved(then);
         }
     }
 
@@ -867,6 +929,67 @@ impl QuickBrickApp {
                     self.answer_overwrite(&path, then, choice);
                 }
             }
+            DocPrompt::ConfirmLossyFormat { path, then } => {
+                let ext = path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .map_or_else(|| ".mpd".to_owned(), |e| format!(".{}", e.to_ascii_lowercase()));
+                let mut choice = None;
+                let response = egui::Modal::new(egui::Id::unique("lossy_format_prompt")).show(ctx, |ui| {
+                    ui.heading("Lighting & camera will not be saved");
+                    ui.label(format!(
+                        "This format ({ext}) will not save your lighting, camera, point lights, or texture configuration.\nAre you sure?"
+                    ));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Save as .qbk").clicked() {
+                            choice = Some(LossyFormatChoice::SaveAsQbk);
+                        }
+                        if ui.button(format!("Continue saving as {ext}")).clicked() {
+                            choice = Some(LossyFormatChoice::ContinueLossy);
+                        }
+                        if ui.button("Cancel").clicked() {
+                            choice = Some(LossyFormatChoice::Cancel);
+                        }
+                    });
+                });
+                if choice.is_none() && response.should_close() {
+                    choice = Some(LossyFormatChoice::Cancel);
+                }
+                if let Some(choice) = choice {
+                    self.answer_lossy_format(&path, then, choice);
+                }
+            }
+            DocPrompt::ConfirmReplace { path, then } => {
+                let name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("The .qbk file")
+                    .to_owned();
+                let mut choice = None;
+                let response = egui::Modal::new(egui::Id::unique("replace_qbk_prompt")).show(ctx, |ui| {
+                    ui.heading("Replace existing file?");
+                    ui.label(format!(
+                        "{name} already exists in {}.\nReplacing it overwrites its contents.",
+                        path.parent().map_or_else(String::new, |p| p.display().to_string())
+                    ));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Replace").clicked() {
+                            choice = Some(true);
+                        }
+                        if ui.button("Cancel").clicked() {
+                            choice = Some(false);
+                        }
+                    });
+                });
+                if choice.is_none() && response.should_close() {
+                    choice = Some(false);
+                }
+                if let Some(replace) = choice {
+                    self.answer_replace(&path, then, replace);
+                }
+            }
         }
     }
 
@@ -883,6 +1006,7 @@ impl QuickBrickApp {
         self.imported_source = None;
         self.clear_custom_parts();
         self.recovered_from = None;
+        self.lossy_save_acknowledged = false;
         self.watcher = None;
         self.dirty = false;
         // Only this session's own slot; unresolved recoveries of other sessions stay offered.
@@ -904,9 +1028,10 @@ impl QuickBrickApp {
         let mut dialog = rfd::FileDialog::new()
             .set_title("Open Model")
             .add_filter(
-                "All Brick Models (*.mpd, *.ldr, *.io, *.lxf, *.lxfml)",
-                &["mpd", "ldr", "io", "lxf", "lxfml"],
+                "All Brick Models (*.qbk, *.mpd, *.ldr, *.io, *.lxf, *.lxfml)",
+                &["qbk", "mpd", "ldr", "io", "lxf", "lxfml"],
             )
+            .add_filter("QuickBrick Project (*.qbk)", &["qbk"])
             .add_filter("LDraw Model (*.mpd, *.ldr)", &["mpd", "ldr"])
             .add_filter("Stud.io Model (*.io)", &["io"])
             .add_filter("LDD Model (*.lxf, *.lxfml)", &["lxf", "lxfml"]);
@@ -946,6 +1071,7 @@ impl QuickBrickApp {
         }
         // No live-reload watcher for a recovered document: the original file is not ours yet.
         self.watcher = None;
+        self.lossy_save_acknowledged = false;
         self.loaded_path = snap.meta.source_path.clone();
         self.recovered_from = snap.meta.source_path.clone();
         self.dirty = true;
@@ -982,6 +1108,7 @@ impl QuickBrickApp {
                 self.load_model_bytes(&bytes, path, CameraFit::FitToModel);
                 self.dirty = false;
                 self.recovered_from = None;
+                self.lossy_save_acknowledged = false;
                 self.watcher = self
                     .loaded_path
                     .as_ref()
@@ -1017,8 +1144,31 @@ impl QuickBrickApp {
     }
 
     fn load_model_bytes(&mut self, bytes: &[u8], path: &Path, fit: CameraFit) {
-        let name = path.file_name().and_then(|s| s.to_str());
-        let ldd_colors = if matches!(detect_model_format(bytes, name), ModelFormat::Lxf | ModelFormat::Lxfml) {
+        let mut render_warnings: Vec<String> = Vec::new();
+        let (model_bytes_owned, qbk_render_state, is_qbk) = if is_qbk_bytes(bytes, path) {
+            match read_qbk_bytes(bytes) {
+                Ok(project) => {
+                    render_warnings.extend(project.render_warning);
+                    (Some(project.mpd_bytes), project.render_state, true)
+                }
+                Err(err) => {
+                    self.status_message = format!("Failed to open {}: {err}", path.display());
+                    return;
+                }
+            }
+        } else {
+            (None, None, false)
+        };
+        let parse_bytes: &[u8] = model_bytes_owned.as_deref().unwrap_or(bytes);
+        let name = if is_qbk {
+            Some("model.mpd")
+        } else {
+            path.file_name().and_then(|s| s.to_str())
+        };
+        let ldd_colors = if matches!(
+            detect_model_format(parse_bytes, name),
+            ModelFormat::Lxf | ModelFormat::Lxfml
+        ) {
             self.library
                 .as_ref()
                 .and_then(|lib| lib.read_ldconfig_bytes().ok())
@@ -1035,7 +1185,7 @@ impl QuickBrickApp {
             ldd_colors: ldd_colors.as_ref(),
             part_exists: self.library.is_some().then_some(&part_exists as &dyn Fn(&str) -> bool),
         };
-        match open_any_model_bytes_with(bytes, name, &options) {
+        match open_any_model_bytes_with(parse_bytes, name, &options) {
             Ok((model, format, mut report)) => {
                 self.model = model;
                 // Placement IDs restart at 1 in a loaded model, so old undo entries, the
@@ -1049,7 +1199,7 @@ impl QuickBrickApp {
                 self.clear_custom_parts();
                 let library = self.library.as_ref();
                 let (custom_parts, custom_warnings) =
-                    collect_custom_parts_with_report(bytes, format, &self.model, |key| {
+                    collect_custom_parts_with_report(parse_bytes, format, &self.model, |key| {
                         library.is_some_and(|lib| lib.get(key).is_some())
                     });
                 self.custom_parts = custom_parts;
@@ -1061,7 +1211,7 @@ impl QuickBrickApp {
                     }
                     self.scene_mesh_keys.clear();
                 }
-                if format.is_imported_read_only() {
+                if !is_qbk && format.is_imported_read_only() {
                     self.loaded_path = None;
                     self.imported_source = Some(path.to_path_buf());
                 } else {
@@ -1076,8 +1226,9 @@ impl QuickBrickApp {
                 {
                     self.camera.fit_to_bounds(min, max, 16.0 / 10.0);
                 }
-                if let Some(render_state) = extract_render_meta(bytes) {
-                    self.render_dialog.apply_model_render_state(&render_state);
+                let loaded_render = qbk_render_state.or_else(|| extract_render_meta(parse_bytes));
+                if let Some(render_state) = loaded_render {
+                    render_warnings.extend(self.render_dialog.apply_model_render_state(&render_state));
                 } else {
                     self.render_dialog.reset_for_new_model();
                     if self.workspace_mode == WorkspaceMode::Render {
@@ -1094,15 +1245,19 @@ impl QuickBrickApp {
                 } else {
                     format!(" — {}", report.summary())
                 };
-                self.status_message = if format.is_imported_read_only() {
+                self.status_message = if !is_qbk && format.is_imported_read_only() {
                     format!(
-                        "Imported {} ({} placement(s){custom_note}) — Save will write a new .mpd file{report_note}",
+                        "Imported {} ({} placement(s){custom_note}) — Save will write a new .qbk file{report_note}",
                         path.display(),
                         self.model.len()
                     )
                 } else {
                     format!("Loaded {} ({} placement(s))", path.display(), self.model.len())
                 };
+                for warning in &render_warnings {
+                    self.status_message.push_str(" — Warning: ");
+                    self.status_message.push_str(warning);
+                }
             }
             Err(err) => {
                 self.status_message = format!("Parse error in {}: {err}", path.display());
@@ -1834,24 +1989,35 @@ impl QuickBrickApp {
 
     /// Prompt for a destination path via the native OS Save dialog and write the model there.
     fn action_save_as(&mut self) {
+        self.action_save_as_then(None);
+    }
+
+    fn action_save_as_then(&mut self, then: Option<DocAction>) {
         let default_name: String = if let Some(path) = self.loaded_path.as_deref() {
-            path.file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("untitled.mpd")
-                .to_owned()
+            if self.render_dialog.has_lossy_render_state() && !is_qbk_path(path) {
+                path.file_stem()
+                    .and_then(|s| s.to_str())
+                    .map_or_else(|| "untitled.qbk".to_owned(), |stem| format!("{stem}.qbk"))
+            } else {
+                path.file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("untitled.qbk")
+                    .to_owned()
+            }
         } else if let Some(stem) = self
             .imported_source
             .as_deref()
             .and_then(Path::file_stem)
             .and_then(|s| s.to_str())
         {
-            format!("{stem}.mpd")
+            format!("{stem}.qbk")
         } else {
-            "untitled.mpd".to_owned()
+            "untitled.qbk".to_owned()
         };
         let mut dialog = rfd::FileDialog::new()
-            .set_title("Save LDraw Model")
+            .set_title("Save QuickBrick Project")
             .set_file_name(&default_name)
+            .add_filter("QuickBrick Project (*.qbk)", &["qbk"])
             .add_filter("LDraw MPD (*.mpd)", &["mpd"])
             .add_filter("LDraw LDR (*.ldr)", &["ldr"]);
         if let Some(parent) = self
@@ -1864,9 +2030,9 @@ impl QuickBrickApp {
         }
         if let Some(mut path) = dialog.save_file() {
             if path.extension().is_none() {
-                path.set_extension("mpd");
+                path.set_extension("qbk");
             }
-            self.save_to_path(&path);
+            self.request_save_to_path(&path, then);
         } else {
             self.status_message = NO_DIALOG_RESULT.to_owned();
         }
@@ -1898,9 +2064,9 @@ impl QuickBrickApp {
                 let mut path = PathBuf::from(text);
                 if save {
                     if path.extension().is_none() {
-                        path.set_extension("mpd");
+                        path.set_extension("qbk");
                     }
-                    self.save_to_path(&path);
+                    self.request_save_to_path(&path, None);
                 } else {
                     self.open_file(&path);
                 }
@@ -1911,13 +2077,29 @@ impl QuickBrickApp {
     }
 
     /// Write the model to `path`, update `loaded_path` + watcher, and clear the dirty/autosave state.
+    ///
+    /// Writes a `.qbk` ZIP archive (with `model.mpd` + `render.json`) when `path` ends with
+    /// `.qbk`, or standard LDraw MPD text otherwise.
     fn save_to_path(&mut self, path: &Path) {
-        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("model.mpd");
-        let mut text = save_model_mpd_with_custom_parts(&self.model, name, &self.custom_parts);
-        if let Some(render_state) = self.render_dialog.export_model_render_state() {
-            text = inject_render_meta(&text, &render_state);
-        }
-        match fs::write(path, &text) {
+        let mpd_name = if is_qbk_path(path) {
+            "model.mpd"
+        } else {
+            path.file_name().and_then(|s| s.to_str()).unwrap_or("model.mpd")
+        };
+        let mpd_text = save_model_mpd_with_custom_parts(&self.model, mpd_name, &self.custom_parts);
+        let bytes = if is_qbk_path(path) {
+            let render_state = self.render_dialog.export_model_render_state();
+            match write_qbk_bytes(&mpd_text, render_state.as_ref()) {
+                Ok(archive) => archive,
+                Err(err) => {
+                    self.status_message = format!("Failed to encode {}: {err}", path.display());
+                    return;
+                }
+            }
+        } else {
+            mpd_text.into_bytes()
+        };
+        match autosave::write_atomic(path, &bytes) {
             Ok(()) => {
                 self.loaded_path = Some(path.to_path_buf());
                 self.imported_source = None;
@@ -1932,10 +2114,10 @@ impl QuickBrickApp {
                 if let Some(watcher) = &mut self.watcher
                     && watcher.path() == path
                 {
-                    watcher.acknowledge_write(text.as_bytes());
+                    watcher.acknowledge_write(&bytes);
                 } else {
                     let mut watcher = FileWatcher::new(path.to_path_buf(), Duration::from_millis(200));
-                    watcher.acknowledge_write(text.as_bytes());
+                    watcher.acknowledge_write(&bytes);
                     self.watcher = Some(watcher);
                 }
                 self.status_message = format!("Saved {} ({} placement(s))", path.display(), self.model.len());
@@ -2690,6 +2872,19 @@ impl eframe::App for QuickBrickApp {
                 }
             } else if !in_render_mode && cmd_held && ui.input(|i| i.key_pressed(egui::Key::Y)) {
                 self.redo();
+            } else if in_render_mode && !dragging && cmd_held && ui.input(|i| i.key_pressed(egui::Key::D)) {
+                if self.render_dialog.duplicate_selected_point_light() {
+                    self.mark_render_changed();
+                    if self.viewport_tool != ViewportTool::Move {
+                        self.set_tool(ViewportTool::Move);
+                    }
+                    if let RenderSelection::PointLight(idx) = self.render_dialog.selected
+                        && let Some(light) = self.render_dialog.point_lights.get(idx)
+                    {
+                        self.status_message = format!("Duplicated {} in place — drag arrows to position", light.name);
+                    }
+                    self.rebuild_scene();
+                }
             } else if !in_render_mode && !dragging && cmd_held && ui.input(|i| i.key_pressed(egui::Key::D)) {
                 self.action_clone();
             } else if !in_render_mode && cmd_held && ui.input(|i| i.key_pressed(egui::Key::A)) {
@@ -2891,7 +3086,7 @@ impl eframe::App for QuickBrickApp {
                                     .point_lights
                                     .get(idx)
                                     .map_or("Point Light", |l| l.name.as_str());
-                                format!("Selected {name} (G: move, Del: delete)")
+                                format!("Selected {name} (G: move, Ctrl+D: duplicate, Del: delete)")
                             }
                             RenderSelection::None => "Render Mode".to_owned(),
                         };
@@ -3977,5 +4172,119 @@ mod tests {
         );
         app.load_model_bytes(ONE_BRICK.as_bytes(), Path::new("one.ldr"), CameraFit::KeepView);
         assert!(app.gizmo.drag.is_none());
+    }
+
+    #[test]
+    fn lossy_format_prompt_warns_on_mpd_and_saves_qbk_with_lights() {
+        let dir = std::env::temp_dir().join(format!("qb_qbk_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mpd_path = dir.join("castle.mpd");
+        let qbk_path = dir.join("castle.qbk");
+
+        let mut app = QuickBrickApp::with_library(None, ColorTable::default(), egui::Context::default());
+        app.load_model_bytes(TWO_BRICKS.as_bytes(), Path::new("castle.ldr"), CameraFit::KeepView);
+        assert_eq!(app.model.len(), 2);
+        assert!(app.render_dialog.add_point_light(Vec3::new(10.0, -60.0, 20.0)));
+        app.dirty = true;
+
+        // Choosing .mpd while lights are present must open the lossy-format confirmation modal.
+        app.request_save_to_path(&mpd_path, None);
+        assert!(matches!(
+            app.prompt,
+            Some(DocPrompt::ConfirmLossyFormat { ref path, then: None }) if path == &mpd_path
+        ));
+        assert!(!mpd_path.exists());
+
+        // Choosing "Save as .qbk" writes castle.qbk with the model and point lights intact.
+        app.answer_lossy_format(&mpd_path, None, LossyFormatChoice::SaveAsQbk);
+        assert!(app.prompt.is_none());
+        assert!(!app.dirty);
+        assert_eq!(app.loaded_path.as_deref(), Some(qbk_path.as_path()));
+        assert!(qbk_path.exists());
+
+        // Reopening castle.qbk restores both placements and point lights.
+        let mut reloaded = QuickBrickApp::with_library(None, ColorTable::default(), egui::Context::default());
+        reloaded.open_file(&qbk_path);
+        assert_eq!(reloaded.model.len(), 2);
+        assert_eq!(reloaded.render_dialog.point_lights.len(), 1);
+        assert_eq!(reloaded.render_dialog.point_lights[0].position, [10.0, -60.0, 20.0]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn lossy_save_asks_once_per_document_and_confirms_replacing_an_existing_qbk() {
+        let dir = std::env::temp_dir().join(format!("qb_lossy_once_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mpd_path = dir.join("tower.mpd");
+        let qbk_path = dir.join("tower.qbk");
+        fs::write(&qbk_path, b"existing").unwrap();
+
+        let mut app = QuickBrickApp::with_library(None, ColorTable::default(), egui::Context::default());
+        app.load_model_bytes(TWO_BRICKS.as_bytes(), Path::new("tower.ldr"), CameraFit::KeepView);
+        assert!(app.render_dialog.add_point_light(Vec3::new(0.0, -40.0, 0.0)));
+        app.dirty = true;
+
+        // "Save as .qbk" onto an existing file asks first; Cancel leaves it untouched.
+        app.request_save_to_path(&mpd_path, Some(DocAction::New));
+        app.answer_lossy_format(&mpd_path, Some(DocAction::New), LossyFormatChoice::SaveAsQbk);
+        assert_eq!(
+            app.prompt,
+            Some(DocPrompt::ConfirmReplace {
+                path: qbk_path.clone(),
+                then: Some(DocAction::New)
+            })
+        );
+        app.answer_replace(&qbk_path, Some(DocAction::New), false);
+        assert_eq!(fs::read(&qbk_path).unwrap(), b"existing");
+        assert!(app.dirty);
+
+        // "Continue saving as .mpd" is remembered for this document.
+        app.request_save_to_path(&mpd_path, None);
+        app.answer_lossy_format(&mpd_path, None, LossyFormatChoice::ContinueLossy);
+        assert!(mpd_path.exists());
+        app.dirty = true;
+        app.request_save_to_path(&mpd_path, None);
+        assert!(
+            app.prompt.is_none(),
+            "second save of the same document does not ask again"
+        );
+        assert!(!app.dirty);
+
+        // A new document asks again.
+        app.action_new();
+        assert!(app.render_dialog.add_point_light(Vec3::new(0.0, -40.0, 0.0)));
+        app.request_save_to_path(&mpd_path, None);
+        assert!(matches!(app.prompt, Some(DocPrompt::ConfirmLossyFormat { .. })));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovered_overwrite_goes_through_lossy_check_and_keeps_pending_action() {
+        let dir = std::env::temp_dir().join(format!("qb_recovered_lossy_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let original = dir.join("house.ldr");
+        fs::write(&original, ONE_BRICK).unwrap();
+
+        let mut app = QuickBrickApp::with_library(None, ColorTable::default(), egui::Context::default());
+        app.open_file(&original);
+        app.recovered_from = Some(original.clone());
+        assert!(app.render_dialog.add_point_light(Vec3::new(0.0, -40.0, 0.0)));
+        app.dirty = true;
+
+        app.answer_overwrite(&original, Some(DocAction::Quit), OverwriteChoice::Overwrite);
+        assert_eq!(
+            app.prompt,
+            Some(DocPrompt::ConfirmLossyFormat {
+                path: original.clone(),
+                then: Some(DocAction::Quit)
+            })
+        );
+        assert_eq!(fs::read_to_string(&original).unwrap(), ONE_BRICK);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

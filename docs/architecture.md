@@ -48,18 +48,20 @@ must stay out of core and render.
 - The renderer groups instances by (mesh, colour) and issues one instanced draw per group.
 - **Commands are the only way to change the model.** The UI and the MCP layer both issue them, so undo and redo cover agent edits and human edits identically. The command stack is hand-rolled because it must share its type with MCP.
 
-## Threading (planned)
+## Threading
 
-- UI thread: egui and input. Rendering submits from the UI thread through the eframe wgpu device.
-- Worker threads: library download, part baking, thumbnail generation, file I/O. They send results back over channels; they never touch the model directly.
-- The model is edited on one thread. Headless MCP runs commands on its own single model thread.
-
-None of this is implemented yet.
+- UI thread: egui and input. Rendering submits from the UI thread through the eframe wgpu device. Model edits, opening and saving models, and autosave writes run here.
+- Worker threads (`std::thread`, results sent back over channels; they never touch the model):
+  - LDraw library download and validation, the update check and self-update, and the Rebrickable colour-catalog download.
+  - Part thumbnails: one long-lived worker thread.
+  - Render Studio: scene/BVH preparation and the path-trace run (GPU or CPU) on a worker per render, PNG encoding and writing of saved renders, and HDRI / floor-texture decoding.
+- Data-parallel loops with `std::thread::scope`: the CPU path tracer splits rows across cores, and the part-mesh baker splits parts across cores.
+- Headless MCP runs commands on its own single model thread.
 
 ## File formats
 
 - **Interchange:** LDraw `.ldr` and `.mpd`, read and written by `quickbrick-ldraw`.
-- **Native (planned):** `.qbk`, versioned JSON, for data LDraw cannot hold (layout, step styling, preferences per model). Not yet specified; it needs an RFC and a page in [formats/](formats/README.md).
+- **Native:** `.qbk`, a ZIP holding `manifest.json`, `model.mpd` and an optional versioned `render.json` (Render Camera, lighting, point lights). Specified in [RFC 0003](rfcs/0003-qbk-project-format.md).
 - Config uses RON; see the tech stack notes.
 
 Specs for any format live in [formats/README.md](formats/README.md) before implementation, per the
