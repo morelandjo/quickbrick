@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 bytemuck.workspace = true
+image.workspace = true
 png.workspace = true
 pollster.workspace = true
 quickbrick-core.workspace = true

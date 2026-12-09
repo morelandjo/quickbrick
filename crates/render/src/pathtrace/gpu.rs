@@ -7,7 +7,7 @@
 //! reported when there is more than one tile.
 
 use super::bvh::{BvhNode, PtInstance, PtMaterial, PtTriangle, srgb_to_linear};
-use super::{BackgroundMode, PtLighting, PtScene, StudioPreset, inv_aces_linear};
+use super::{BackgroundMode, MAX_PT_POINT_LIGHTS, PtLighting, PtPointLight, PtScene, StudioPreset, inv_aces_linear};
 use crate::harness::{HeadlessContext, RenderError};
 use bytemuck::{Pod, Zeroable};
 use quickbrick_core::Mat4;
@@ -28,6 +28,15 @@ const ACCUM_BYTES_PER_PIXEL: u64 = 16;
 /// Internal knob: `QUICKBRICK_PT_MAX_TILE=WxH` (or `N` for NxN) caps the tile size, to check that
 /// a tiled render is byte-identical to an untiled one.
 const MAX_TILE_ENV: &str = "QUICKBRICK_PT_MAX_TILE";
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GpuPointLight {
+    /// `[x, y, z, radius_ldu]`.
+    pos_radius: [f32; 4],
+    /// `[linear_r, linear_g, linear_b, intensity]`.
+    color_intensity: [f32; 4],
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -52,10 +61,15 @@ struct PtUniforms {
     tile_y: u32,
     tile_w: u32,
     tile_h: u32,
+    /// `[env_width, env_height, hdri_rotation_rad, brick_seams]`.
+    env_hdri_params: [f32; 4],
+    /// `[shadow_contrast, point_light_count, 0, 0]`.
+    shadow_params: [f32; 4],
+    point_lights: [GpuPointLight; MAX_PT_POINT_LIGHTS],
 }
 
-// Must match `PtUniforms` in pathtrace.wgsl: 160 bytes, a multiple of 16.
-const _: () = assert!(std::mem::size_of::<PtUniforms>() == 160);
+// Must match `PtUniforms` in pathtrace.wgsl: 192 + 32*32 = 1216 bytes, a multiple of 16.
+const _: () = assert!(std::mem::size_of::<PtUniforms>() == 1216);
 
 /// One rectangular region of the image, in full-image pixel coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,6 +195,8 @@ pub struct GpuPathTracer {
     width: u32,
     height: u32,
     instance_count: u32,
+    env_dims: (u32, u32),
+    has_floor_texture: bool,
     tiles: Vec<Tile>,
     /// Samples per pixel each tile is rendered to before moving on (multi-tile only).
     target_samples: u32,
@@ -239,6 +255,14 @@ impl GpuPathTracer {
         let dummy_tri = [PtTriangle::zeroed()];
         let dummy_inst = [PtInstance::zeroed()];
         let dummy_mat = [PtMaterial::zeroed()];
+        let dummy_env = [[0.0f32; 4]];
+
+        let (env_slice, env_dims): (&[[f32; 4]], (u32, u32)) = match &scene.env_map {
+            Some(env) if env.width > 0 && env.height > 0 && !env.pixels.is_empty() => {
+                (&env.pixels[..], (env.width, env.height))
+            }
+            _ => (&dummy_env[..], (0, 0)),
+        };
 
         let tlas_slice = if scene.tlas_nodes.is_empty() {
             &dummy_node[..]
@@ -273,6 +297,7 @@ impl GpuPathTracer {
         check_storage_fits("triangle", std::mem::size_of_val(tri_slice) as u64, limits)?;
         check_storage_fits("instance", std::mem::size_of_val(inst_slice) as u64, limits)?;
         check_storage_fits("material", std::mem::size_of_val(mat_slice) as u64, limits)?;
+        check_storage_fits("environment", std::mem::size_of_val(env_slice) as u64, limits)?;
 
         let tiles = plan_tiles(width, height, limits, max_tile);
         let tile_pixels = tiles.iter().map(|t| t.pixels()).max().unwrap_or(1).max(1);
@@ -324,6 +349,11 @@ impl GpuPathTracer {
             contents: bytemuck::cast_slice(mat_slice),
             usage: wgpu::BufferUsages::STORAGE,
         });
+        let env_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("pt-env-map"),
+            contents: bytemuck::cast_slice(env_slice),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
         let accum_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("pt-accum"),
             size: accum_bytes,
@@ -343,6 +373,48 @@ impl GpuPathTracer {
             mapped_at_creation: false,
         });
 
+        let (has_floor_texture, floor_w, floor_h, floor_pixels): (bool, u32, u32, &[u8]) = match scene
+            .floor_texture
+            .as_deref()
+        {
+            Some(ft)
+                if ft.width > 0 && ft.height > 0 && ft.rgba.len() >= (ft.width as usize * ft.height as usize * 4) =>
+            {
+                (true, ft.width, ft.height, &ft.rgba)
+            }
+            _ => (false, 1, 1, &[255u8, 255, 255, 255]),
+        };
+        let floor_tex = device.create_texture_with_data(
+            &ctx.queue,
+            &wgpu::TextureDescriptor {
+                label: Some("pt-floor-tex"),
+                size: wgpu::Extent3d {
+                    width: floor_w,
+                    height: floor_h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            floor_pixels,
+        );
+        let floor_tex_view = floor_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let floor_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("pt-floor-sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            address_mode_w: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
+
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("pt-compute-shader"),
             source: wgpu::ShaderSource::Wgsl(SHADER_WGSL.into()),
@@ -359,6 +431,23 @@ impl GpuPathTracer {
                 bgl_entry(5, wgpu::BufferBindingType::Storage { read_only: true }),
                 bgl_entry(6, wgpu::BufferBindingType::Storage { read_only: false }),
                 bgl_entry(7, wgpu::BufferBindingType::Storage { read_only: false }),
+                bgl_entry(8, wgpu::BufferBindingType::Storage { read_only: true }),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 9,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 10,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
         });
 
@@ -398,6 +487,18 @@ impl GpuPathTracer {
                     binding: 7,
                     resource: rgba_buf.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: env_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: wgpu::BindingResource::TextureView(&floor_tex_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 10,
+                    resource: wgpu::BindingResource::Sampler(&floor_sampler),
+                },
             ],
         });
 
@@ -435,6 +536,8 @@ impl GpuPathTracer {
             width,
             height,
             instance_count: scene.instances.len() as u32,
+            env_dims,
+            has_floor_texture,
             tiles,
             target_samples: target_samples.max(1),
             tile_index: 0,
@@ -455,6 +558,16 @@ impl GpuPathTracer {
     #[must_use]
     pub const fn samples_done(&self) -> u32 {
         self.samples_done
+    }
+
+    /// Reset sample accumulation counters so the already-uploaded GPU buffers can immediately
+    /// trace a new camera pose or lighting setup.
+    pub fn reset_samples(&mut self, target_samples: u32) {
+        self.target_samples = target_samples.max(1);
+        self.tile_index = 0;
+        self.tile_samples = 0;
+        self.tile_samples_total = 0;
+        self.samples_done = 0;
     }
 
     /// Number of tiles the image is rendered in (1 for images that fit the device limits).
@@ -492,6 +605,7 @@ impl GpuPathTracer {
         floor_y: f32,
         show_floor: bool,
         lighting: PtLighting,
+        point_lights: &[PtPointLight],
         batch_samples: u32,
     ) -> Result<u32, RenderError> {
         if let Some(fault) = &self.fault {
@@ -508,14 +622,30 @@ impl GpuPathTracer {
             srgb_to_linear(f32::from(background_color[2]) / 255.0),
         ];
         let bg_rgb = match background {
-            BackgroundMode::Cyclorama => bg_linear,
+            BackgroundMode::Cyclorama | BackgroundMode::Environment => bg_linear,
             BackgroundMode::SolidColor => {
                 let inv = inv_aces_linear(bg_linear);
                 let inv_exp = 1.0 / exposure_scale.max(1e-4);
                 [inv[0] * inv_exp, inv[1] * inv_exp, inv[2] * inv_exp]
             }
         };
-        let effective_floor = show_floor && background == BackgroundMode::Cyclorama;
+        let effective_floor = show_floor && background != BackgroundMode::SolidColor;
+        let mut gpu_lights = [GpuPointLight::zeroed(); MAX_PT_POINT_LIGHTS];
+        let light_count = point_lights.len().min(MAX_PT_POINT_LIGHTS);
+        for (dst, src) in gpu_lights.iter_mut().zip(point_lights.iter().take(light_count)) {
+            dst.pos_radius = [
+                src.position[0],
+                src.position[1],
+                src.position[2],
+                src.radius.clamp(0.5, 100.0),
+            ];
+            dst.color_intensity = [
+                srgb_to_linear(f32::from(src.color[0]) / 255.0),
+                srgb_to_linear(f32::from(src.color[1]) / 255.0),
+                srgb_to_linear(f32::from(src.color[2]) / 255.0),
+                src.intensity.max(0.0),
+            ];
+        }
         let base = PtUniforms {
             inv_view_proj: inv_view_proj.to_cols_array_2d(),
             width: self.width,
@@ -541,6 +671,23 @@ impl GpuPathTracer {
             tile_y: 0,
             tile_w: 0,
             tile_h: 0,
+            env_hdri_params: [
+                self.env_dims.0 as f32,
+                self.env_dims.1 as f32,
+                lighting.hdri_rotation_deg.to_radians(),
+                lighting.brick_seams.clamp(0.0, 1.0),
+            ],
+            shadow_params: [
+                lighting.shadow_contrast.clamp(0.0, 1.0),
+                light_count as f32,
+                if self.has_floor_texture {
+                    lighting.floor_tile_ldu.clamp(20.0, 2000.0)
+                } else {
+                    0.0
+                },
+                0.0,
+            ],
+            point_lights: gpu_lights,
         };
         let result = self.step_tiles(base, batch_samples);
         if let Err(err) = &result {
@@ -861,6 +1008,7 @@ mod tests {
                     24.0,
                     true,
                     lighting,
+                    &[],
                     step,
                 )
                 .ok()?;

@@ -37,6 +37,13 @@ struct PtMaterial {
     emission: f32,
 }
 
+struct PtPointLight {
+    pos_radius: vec4<f32>,
+    color_intensity: vec4<f32>,
+}
+
+const MAX_POINT_LIGHTS: u32 = 32u;
+
 struct PtUniforms {
     inv_view_proj: mat4x4<f32>,
     width: u32,
@@ -55,11 +62,14 @@ struct PtUniforms {
     bg_color_mode: vec4<f32>,
     // Tile being rendered, in full-image pixels. `width`/`height` above are the FULL image size;
     // `accum` and `rgba_out` hold only this tile (row-major, `tile_w` wide). Must match the
-    // Rust `PtUniforms` layout (160 bytes, 16-byte aligned).
+    // Rust `PtUniforms` layout (1216 bytes, 16-byte aligned).
     tile_x: u32,
     tile_y: u32,
     tile_w: u32,
     tile_h: u32,
+    env_hdri_params: vec4<f32>,
+    shadow_params: vec4<f32>,
+    point_lights: array<PtPointLight, 32>,
 }
 
 @group(0) @binding(0) var<uniform> u: PtUniforms;
@@ -70,6 +80,9 @@ struct PtUniforms {
 @group(0) @binding(5) var<storage, read> materials: array<PtMaterial>;
 @group(0) @binding(6) var<storage, read_write> accum: array<vec4<f32>>;
 @group(0) @binding(7) var<storage, read_write> rgba_out: array<u32>;
+@group(0) @binding(8) var<storage, read> env_pixels: array<vec4<f32>>;
+@group(0) @binding(9) var floor_tex: texture_2d<f32>;
+@group(0) @binding(10) var floor_sampler: sampler;
 
 const RAY_EPS: f32 = 0.02;
 // Traversal stack slots per BVH level. Must equal `bvh::BVH_STACK_SIZE` (BVH_MAX_DEPTH + 1); a
@@ -308,12 +321,12 @@ fn intersect_blas(inst: PtInstance, ro: vec3<f32>, rd: vec3<f32>, max_t: f32) ->
     return vec4<f32>(0.0, 0.0, 0.0, -1.0);
 }
 
-fn intersect_blas_any(inst: PtInstance, ro: vec3<f32>, rd: vec3<f32>) -> bool {
+fn intersect_blas_any(inst: PtInstance, ro: vec3<f32>, rd: vec3<f32>, max_t: f32) -> bool {
     let lro = transform_point_inv(inst, ro);
     let lrd = transform_dir_inv(inst, rd);
     let inv_lrd = safe_inv(lrd);
 
-    if ray_aabb(lro, inv_lrd, blas_nodes[inst.blas_root].bounds_min, blas_nodes[inst.blas_root].bounds_max, 1e30) < 0.0 {
+    if ray_aabb(lro, inv_lrd, blas_nodes[inst.blas_root].bounds_min, blas_nodes[inst.blas_root].bounds_max, max_t) < 0.0 {
         return false;
     }
     // Every pushed node's box was already hit, so popped nodes need no re-test.
@@ -328,14 +341,14 @@ fn intersect_blas_any(inst: PtInstance, ro: vec3<f32>, rd: vec3<f32>) -> bool {
             let first = node.left_or_first;
             let end = first + node.count;
             for (var i = first; i < end; i++) {
-                if ray_triangle(lro, lrd, triangles[i], 1e30) > 0.0 {
+                if ray_triangle(lro, lrd, triangles[i], max_t) > 0.0 {
                     return true;
                 }
             }
         } else {
             for (var c = 0u; c < 2u; c++) {
                 let child = node.left_or_first + c;
-                if ray_aabb(lro, inv_lrd, blas_nodes[child].bounds_min, blas_nodes[child].bounds_max, 1e30) >= 0.0
+                if ray_aabb(lro, inv_lrd, blas_nodes[child].bounds_min, blas_nodes[child].bounds_max, max_t) >= 0.0
                     && sp < BVH_STACK_SIZE {
                     stack[sp] = child;
                     sp += 1u;
@@ -359,9 +372,18 @@ fn intersect_scene(ro: vec3<f32>, rd: vec3<f32>) -> Hit {
             res.hit = true;
             res.t = t_floor;
             res.normal = vec3<f32>(0.0, -1.0, 0.0);
-            res.material = studio_floor_material(u.studio_preset);
+            var fmat = studio_floor_material(u.studio_preset);
+            if u.shadow_params.z > 0.0 {
+                let fp = ro + rd * t_floor;
+                let uv = vec2<f32>(fp.x, fp.z) / u.shadow_params.z;
+                fmat.albedo = textureSampleLevel(floor_tex, floor_sampler, uv, 0.0).rgb;
+            }
+            res.material = fmat;
         }
     }
+
+    var hit_inst_idx: i32 = -1;
+    var hit_local_n = vec3<f32>(0.0, -1.0, 0.0);
 
     if u.instance_count > 0u {
         let inv_rd = safe_inv(rd);
@@ -384,6 +406,8 @@ fn intersect_scene(ro: vec3<f32>, rd: vec3<f32>) -> Hit {
                     if bh.w > 0.0 {
                         res.hit = true;
                         res.t = bh.w;
+                        hit_inst_idx = i32(i);
+                        hit_local_n = bh.xyz;
                         res.normal = transform_normal(inst, bh.xyz);
                         res.material = materials[inst.material_id];
                     }
@@ -419,6 +443,50 @@ fn intersect_scene(ro: vec3<f32>, rd: vec3<f32>) -> Hit {
         }
     }
 
+    // Procedural brick micro-bevels & seam darkening at each brick's outer AABB boundary.
+    let seam_strength = u.env_hdri_params.w;
+    if hit_inst_idx >= 0 && seam_strength > 0.001 && res.material.transmission < 0.5 {
+        let inst = instances[u32(hit_inst_idx)];
+        let root_node = blas_nodes[inst.blas_root];
+        let bmin = root_node.bounds_min;
+        let bmax = root_node.bounds_max;
+        let lp = transform_point_inv(inst, ro + rd * res.t);
+        let ln = normalize(hit_local_n);
+        var tilt = vec3<f32>(0.0, 0.0, 0.0);
+        var max_edge = 0.0;
+
+        if abs(ln.x) < 0.72 {
+            let bw = min(0.48, 0.18 * max(bmax.x - bmin.x, 0.01));
+            let d_lo = max(lp.x - bmin.x, 0.0);
+            let d_hi = max(bmax.x - lp.x, 0.0);
+            let et = 1.0 - smoothstep(0.0, bw, min(d_lo, d_hi));
+            tilt.x = select(1.0, -1.0, d_lo < d_hi) * et;
+            max_edge = max(max_edge, et);
+        }
+        if abs(ln.y) < 0.72 {
+            let bw = min(0.48, 0.18 * max(bmax.y - bmin.y, 0.01));
+            let d_lo = max(lp.y - bmin.y, 0.0);
+            let d_hi = max(bmax.y - lp.y, 0.0);
+            let et = 1.0 - smoothstep(0.0, bw, min(d_lo, d_hi));
+            tilt.y = select(1.0, -1.0, d_lo < d_hi) * et;
+            max_edge = max(max_edge, et);
+        }
+        if abs(ln.z) < 0.72 {
+            let bw = min(0.48, 0.18 * max(bmax.z - bmin.z, 0.01));
+            let d_lo = max(lp.z - bmin.z, 0.0);
+            let d_hi = max(bmax.z - lp.z, 0.0);
+            let et = 1.0 - smoothstep(0.0, bw, min(d_lo, d_hi));
+            tilt.z = select(1.0, -1.0, d_lo < d_hi) * et;
+            max_edge = max(max_edge, et);
+        }
+
+        if max_edge > 0.001 {
+            let beveled = normalize(ln + tilt * (0.26 * seam_strength));
+            res.normal = transform_normal(inst, beveled);
+            res.material.albedo *= (1.0 - 0.44 * seam_strength * max_edge * max_edge);
+        }
+    }
+
     if res.hit {
         res.front_face = dot(rd, res.normal) < 0.0;
         if !res.front_face {
@@ -428,12 +496,12 @@ fn intersect_scene(ro: vec3<f32>, rd: vec3<f32>) -> Hit {
     return res;
 }
 
-fn occluded(ro: vec3<f32>, rd: vec3<f32>) -> bool {
+fn occluded(ro: vec3<f32>, rd: vec3<f32>, max_t: f32) -> bool {
     if u.instance_count == 0u {
         return false;
     }
     let inv_rd = safe_inv(rd);
-    if ray_aabb(ro, inv_rd, tlas_nodes[0].bounds_min, tlas_nodes[0].bounds_max, 1e30) < 0.0 {
+    if ray_aabb(ro, inv_rd, tlas_nodes[0].bounds_min, tlas_nodes[0].bounds_max, max_t) < 0.0 {
         return false;
     }
     // Every pushed node's box was already hit, so popped nodes need no re-test.
@@ -448,14 +516,14 @@ fn occluded(ro: vec3<f32>, rd: vec3<f32>) -> bool {
             let first = node.left_or_first;
             let end = first + node.count;
             for (var i = first; i < end; i++) {
-                if intersect_blas_any(instances[i], ro, rd) {
+                if intersect_blas_any(instances[i], ro, rd, max_t) {
                     return true;
                 }
             }
         } else {
             for (var c = 0u; c < 2u; c++) {
                 let child = node.left_or_first + c;
-                if ray_aabb(ro, inv_rd, tlas_nodes[child].bounds_min, tlas_nodes[child].bounds_max, 1e30) >= 0.0
+                if ray_aabb(ro, inv_rd, tlas_nodes[child].bounds_min, tlas_nodes[child].bounds_max, max_t) >= 0.0
                     && sp < BVH_STACK_SIZE {
                     stack[sp] = child;
                     sp += 1u;
@@ -472,19 +540,37 @@ fn schlick_fresnel(cos_theta: f32, f0: f32) -> f32 {
     return f0 + (1.0 - f0) * (x2 * x2 * x);
 }
 
-fn eval_studio_env(rd: vec3<f32>, primary_ray: bool) -> vec3<f32> {
+fn sample_hdri(rd: vec3<f32>) -> vec3<f32> {
+    let wf = u.env_hdri_params.x;
+    let hf = u.env_hdri_params.y;
+    let w = u32(wf);
+    let h = u32(hf);
+    let az = atan2(rd.z, rd.x) + u.env_hdri_params.z;
+    let uu = fract(az / TAU);
+    let vv = acos(clamp(-rd.y, -1.0, 1.0)) / PI;
+    let fx = uu * wf - 0.5;
+    let fy = vv * hf - 0.5;
+    let ix = i32(floor(fx));
+    let iy = i32(floor(fy));
+    let x0 = u32(((ix % i32(w)) + i32(w)) % i32(w));
+    let x1 = (x0 + 1u) % w;
+    let y0 = u32(clamp(iy, 0, i32(h) - 1));
+    let y1 = min(y0 + 1u, h - 1u);
+    let tx = fx - floor(fx);
+    let ty = fy - floor(fy);
+    let c00 = env_pixels[y0 * w + x0].xyz;
+    let c10 = env_pixels[y0 * w + x1].xyz;
+    let c01 = env_pixels[y1 * w + x0].xyz;
+    let c11 = env_pixels[y1 * w + x1].xyz;
+    return mix(mix(c00, c10, tx), mix(c01, c11, tx), ty);
+}
+
+fn eval_studio_dome(rd: vec3<f32>) -> vec3<f32> {
+    if u.env_hdri_params.x > 1.0 && u.env_hdri_params.y > 0.0 {
+        return sample_hdri(rd) * u.env_intensity;
+    }
     let elev = clamp(-rd.y, -1.0, 1.0);
     let t = clamp(elev * 0.5 + 0.5, 0.0, 1.0);
-    if primary_ray {
-        if u.bg_color_mode.w > 0.5 {
-            // Solid static background (pre-inverted for ACES + exposure so output matches #RRGGBB).
-            return u.bg_color_mode.xyz;
-        }
-        // Cyclorama backdrop tinted by the chosen background colour.
-        let horizon = u.bg_color_mode.xyz * 0.72;
-        let zenith = u.bg_color_mode.xyz * 0.94;
-        return mix(horizon, zenith, t);
-    }
     var horizon = vec3<f32>(0.36, 0.38, 0.41);
     var zenith = vec3<f32>(0.50, 0.53, 0.57);
     var softbox = 0.55;
@@ -496,6 +582,16 @@ fn eval_studio_env(rd: vec3<f32>, primary_ray: bool) -> vec3<f32> {
         horizon = vec3<f32>(0.32, 0.28, 0.24);
         zenith = vec3<f32>(0.48, 0.42, 0.36);
         softbox = 0.55;
+    } else if u.studio_preset == 3u {
+        // Three-Point Rig: dark studio dome + cool fill card + warm rim backlight.
+        horizon = vec3<f32>(0.09, 0.10, 0.13);
+        zenith = vec3<f32>(0.18, 0.21, 0.27);
+        softbox = 0.65;
+    } else if u.studio_preset == 4u {
+        // Outdoor Daylight: Rayleigh blue zenith + warm sunlit horizon + subtle ground bounce.
+        horizon = vec3<f32>(0.68, 0.78, 0.90);
+        zenith = vec3<f32>(0.18, 0.42, 0.85);
+        softbox = 0.25;
     }
     var env = mix(horizon, zenith, t);
     // Smooth continuous overhead studio softbox (no hard step cliff -> low floor/diffuse variance).
@@ -504,15 +600,46 @@ fn eval_studio_env(rd: vec3<f32>, primary_ray: bool) -> vec3<f32> {
     let fill_dir = normalize(vec3<f32>(-0.75, -0.35, -0.55));
     let fill = pow(max(dot(rd, fill_dir), 0.0), 4.0);
     env += vec3<f32>(0.32, 0.39, 0.50) * (fill * 0.55);
+    if u.studio_preset == 3u {
+        // Warm rim backlight on opposite side of the studio.
+        let rim_dir = normalize(vec3<f32>(-0.45, -0.35, 0.82));
+        let rim = pow(max(dot(rd, rim_dir), 0.0), 6.0);
+        env += vec3<f32>(1.15, 0.78, 0.45) * (rim * 1.15);
+    }
     return env * u.env_intensity;
 }
 
+fn eval_studio_env(rd: vec3<f32>, primary_ray: bool) -> vec3<f32> {
+    if primary_ray {
+        let bg_mode = u.bg_color_mode.w;
+        if bg_mode > 1.5 {
+            // Visible Environment / HDRI backdrop.
+            return eval_studio_dome(rd);
+        }
+        if bg_mode > 0.5 {
+            // Solid static background (pre-inverted for ACES + exposure so output matches #RRGGBB).
+            return u.bg_color_mode.xyz;
+        }
+        // Cyclorama backdrop tinted by the chosen background colour.
+        let elev = clamp(-rd.y, -1.0, 1.0);
+        let t = clamp(elev * 0.5 + 0.5, 0.0, 1.0);
+        let horizon = u.bg_color_mode.xyz * 0.72;
+        let zenith = u.bg_color_mode.xyz * 0.94;
+        return mix(horizon, zenith, t);
+    }
+    return eval_studio_dome(rd);
+}
+
 fn studio_key_light(uv: vec2<f32>) -> array<vec3<f32>, 2> {
-    var col = vec3<f32>(1.35, 1.32, 1.26);
+    var col = vec3<f32>(2.40, 2.34, 2.24);
     if u.studio_preset == 1u {
-        col = vec3<f32>(1.70, 1.65, 1.55);
+        col = vec3<f32>(2.85, 2.75, 2.60);
     } else if u.studio_preset == 2u {
-        col = vec3<f32>(1.65, 1.32, 0.95);
+        col = vec3<f32>(2.85, 2.28, 1.65);
+    } else if u.studio_preset == 3u {
+        col = vec3<f32>(2.70, 2.62, 2.50);
+    } else if u.studio_preset == 4u {
+        col = vec3<f32>(3.20, 2.98, 2.55);
     }
     let base_dir = u.key_dir_softness.xyz;
     let radius = u.key_dir_softness.w;
@@ -600,15 +727,55 @@ fn trace_path(
         let p = ro + rd * hit.t;
         let n = hit.normal;
 
+        var key_occluded = false;
         if mat.transmission < 0.5 && bounce < u.max_bounces {
             let suv = select(vec2<f32>(rand_f32(rng), rand_f32(rng)), shadow_uv0, bounce == 0u);
             let key = studio_key_light(suv);
             let key_dir = key[0];
             let key_col = key[1];
             let ndotl = dot(n, key_dir);
-            if ndotl > 0.0 && !occluded(p + n * RAY_EPS, key_dir) {
-                radiance += throughput * nee_brdf(mat, n, rd, key_dir) * key_col * ndotl;
+            if ndotl > 0.0 {
+                if occluded(p + n * RAY_EPS, key_dir, 1e30) {
+                    key_occluded = true;
+                } else {
+                    radiance += throughput * nee_brdf(mat, n, rd, key_dir) * key_col * ndotl;
+                }
             }
+
+            // Local point lights (torches, windows, lanterns) with spherical soft shadows.
+            let num_pl = min(u32(u.shadow_params.y + 0.5), MAX_POINT_LIGHTS);
+            for (var li: u32 = 0u; li < num_pl; li++) {
+                let pl = u.point_lights[li];
+                let pl_intensity = pl.color_intensity.w;
+                if pl_intensity <= 0.0 {
+                    continue;
+                }
+                let pl_radius = max(pl.pos_radius.w, 0.5);
+                let sample_pos = pl.pos_radius.xyz + random_in_unit_sphere(rng) * pl_radius;
+                let to_light = sample_pos - p;
+                let dist2 = dot(to_light, to_light);
+                if dist2 <= 1e-4 {
+                    continue;
+                }
+                let dist = sqrt(dist2);
+                let l_dir = to_light / dist;
+                let pl_ndotl = dot(n, l_dir);
+                if pl_ndotl > 0.0 {
+                    let max_t = max(dist - pl_radius * 0.25, RAY_EPS);
+                    if !occluded(p + n * RAY_EPS, l_dir, max_t) {
+                        // Reference distance 100 LDU (5 studs) with bulb-radius softening.
+                        let atten = min(10000.0 / (dist2 + pl_radius * pl_radius), 25.0);
+                        let pl_col = pl.color_intensity.xyz * (pl_intensity * atten);
+                        radiance += throughput * nee_brdf(mat, n, rd, l_dir) * pl_col * pl_ndotl;
+                    }
+                }
+            }
+        }
+
+        // Artistic shadow contrast: suppress ambient/indirect fill inside occluded key-light shadows.
+        let shadow_contrast = clamp(u.shadow_params.x, 0.0, 1.0);
+        if bounce == 0u && key_occluded && shadow_contrast > 0.0 {
+            throughput *= 1.0 - 0.85 * shadow_contrast;
         }
 
         if bounce >= 3u {

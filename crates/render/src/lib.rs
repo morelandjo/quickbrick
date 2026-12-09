@@ -23,8 +23,9 @@ pub use lod::{
     select_stud_lod_with_hysteresis, stud_lod_for_pixels_with_hysteresis,
 };
 pub use pathtrace::{
-    BackgroundMode, PtConfig, PtLighting, PtMaterial, PtMeshInput, PtPlacementInput, PtScene, PtSession, PtStats,
-    RenderBackend, StudioPreset, render_to_png, render_to_rgba8,
+    BackgroundMode, HdriError, MAX_PT_POINT_LIGHTS, PtConfig, PtEnvMap, PtFloorTexture, PtLighting, PtMaterial,
+    PtMeshInput, PtPlacementInput, PtPointLight, PtScene, PtSession, PtStats, RenderBackend, StudioPreset,
+    render_to_png, render_to_rgba8,
 };
 pub use pipeline::{GpuMesh, InstancedRenderer, MeshVertex, RenderInstance};
 pub use thumbnail::{
