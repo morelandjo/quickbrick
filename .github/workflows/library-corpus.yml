@@ -1,0 +1,63 @@
+name: Library corpus
+
+# Runs the #[ignore]d tests in crates/ldraw/tests/library_corpus.rs against the
+# full official LDraw complete.zip (M1 exit criterion: parses it without errors).
+
+on:
+  schedule:
+    - cron: "0 5 * * 1" # Mondays 05:00 UTC
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "crates/ldraw/**"
+      - "crates/core/**"
+      - "xtask/**"
+      - ".github/workflows/library-corpus.yml"
+
+concurrency:
+  group: library-corpus-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  corpus:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.99.1
+      - uses: Swatinem/rust-cache@v2
+
+      # Same URL as LDRAW_COMPLETE_ZIP_URL in crates/ldraw/src/download.rs.
+      # The key rolls weekly so the cached zip never goes stale for long.
+      - name: Compute cache key
+        id: week
+        run: echo "week=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache LDraw complete.zip
+        id: zip-cache
+        uses: actions/cache@v4
+        with:
+          path: ldraw/complete.zip
+          key: ldraw-complete-zip-${{ steps.week.outputs.week }}
+
+      - name: Download LDraw complete.zip
+        if: steps.zip-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ldraw
+          curl --fail --location --retry 5 --retry-delay 10 --retry-all-errors \
+            -o ldraw/complete.zip https://library.ldraw.org/library/updates/complete.zip
+          unzip -tq ldraw/complete.zip
+
+      # benchmark_part_search_under_50ms is skipped: it asserts a wall-clock
+      # threshold that can flake on shared CI runners.
+      - name: Run corpus tests
+        run: >
+          cargo test -p quickbrick-ldraw --release --test library_corpus
+          -- --ignored --nocapture --skip benchmark_part_search_under_50ms
+        env:
+          QUICKBRICK_LDRAW_ZIP: ${{ github.workspace }}/ldraw/complete.zip
