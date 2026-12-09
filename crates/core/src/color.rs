@@ -114,7 +114,9 @@ impl ColorTable {
         }
 
         let def = self.entries.get(&code)?;
-        let edge_rgb = self.resolve_edge_rgb(def.edge, 4).unwrap_or([0x33, 0x33, 0x33]);
+        let edge_rgb = self
+            .resolve_edge_rgb(def.edge, 4)
+            .unwrap_or_else(|| direct_rgb_edge(def.rgb));
         Some(ResolvedColor {
             rgb: def.rgb,
             edge_rgb,
@@ -128,6 +130,9 @@ impl ColorTable {
         match edge {
             EdgeColorSpec::Rgb(rgb) => Some(rgb),
             EdgeColorSpec::Code(code) => {
+                if code == ColorId::MAIN || code == ColorId::EDGE {
+                    return None;
+                }
                 if let Some((r, g, b)) = code.to_direct_rgb() {
                     return Some([r, g, b]);
                 }
@@ -224,5 +229,51 @@ mod tests {
         let resolved_direct = table.resolve(direct, ColorId(4)).unwrap();
         assert_eq!(resolved_direct.rgb, [0xFF, 0x88, 0x00]);
         assert_eq!(resolved_direct.edge_rgb, [0x33, 0x33, 0x33]);
+    }
+
+    #[test]
+    fn edge_code_24_or_unknown_uses_contrasting_edge_for_dark_and_light_colors() {
+        let mut table = ColorTable::new();
+        table.insert(ColorDef {
+            code: ColorId(200),
+            name: "DarkWithEdge24".to_owned(),
+            rgb: [0x10, 0x10, 0x10],
+            edge: EdgeColorSpec::Code(ColorId::EDGE),
+            alpha: 255,
+            luminance: 0,
+            finish: ColorFinish::Solid,
+        });
+        table.insert(ColorDef {
+            code: ColorId(201),
+            name: "DarkWithUnknownEdge".to_owned(),
+            rgb: [0x08, 0x08, 0x08],
+            edge: EdgeColorSpec::Code(ColorId(9999)),
+            alpha: 255,
+            luminance: 0,
+            finish: ColorFinish::Solid,
+        });
+        table.insert(ColorDef {
+            code: ColorId(202),
+            name: "LightWithUnknownEdge".to_owned(),
+            rgb: [0xF0, 0xF0, 0xF0],
+            edge: EdgeColorSpec::Code(ColorId(9999)),
+            alpha: 255,
+            luminance: 0,
+            finish: ColorFinish::Solid,
+        });
+
+        // Dark colours must get a light contrasting edge rather than hardcoded #333333.
+        assert_eq!(
+            table.resolve(ColorId(200), ColorId(200)).unwrap().edge_rgb,
+            [0x80, 0x80, 0x80]
+        );
+        assert_eq!(
+            table.resolve(ColorId(201), ColorId(201)).unwrap().edge_rgb,
+            [0x80, 0x80, 0x80]
+        );
+        assert_eq!(
+            table.resolve(ColorId(202), ColorId(202)).unwrap().edge_rgb,
+            [0x33, 0x33, 0x33]
+        );
     }
 }

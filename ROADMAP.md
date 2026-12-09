@@ -1,6 +1,6 @@
 # Roadmap
 
-Status as of 2026-12-09 (latest release v0.5.0). Progress numbers are rough and are not a promise. For the developer view
+Status as of 2026-12-09 (latest release v0.6.0). Progress numbers are rough and are not a promise. For the developer view
 (scope, exit criteria, dependencies) see [docs/roadmap-detail.md](docs/roadmap-detail.md).
 
 ## What QuickBrick is
@@ -20,10 +20,11 @@ The project is **early alpha**. Signed Linux (tarball, `.deb`) and Windows (zip)
 - **Shipped in v0.3.0** (M11, part): photoreal path tracer on wgpu/WGSL with a CPU fallback, low-discrepancy sampling, tiled GPU rendering above 4K, render off the UI thread, `quickbrick-cli render`, signed releases (minisign, SHA256SUMS) and the in-app update check.
 - **Shipped in v0.4.0** (M11, part): Render Studio workspace (Build/Render toggle), HDRI and EXR environments, point lights, floor textures, and render settings saved in `.mpd`.
 - **Shipped in v0.5.0**: native `.qbk` project format, a warning before a lossy save, in-place light duplication, a glossy-floor speckle fix, atomic user saves and an overwrite prompt for `.qbk`.
+- **Shipped in v0.6.0** (M1): unofficial-folder indexing with a defined duplicate order, symlink-loop-safe library scans, saves that refuse non-finite transforms, placement-ID overflow errors, a weekly CI run over the full LDraw library, and an update popup with release notes and download progress.
 
 ## In progress now
 
-- **[M1 Parts library and LDraw I/O](https://github.com/morelandjo/quickbrick/milestone/2)**: LDraw parser and writer, LDConfig colours, library download and cache, open and save `.ldr` / `.mpd` (and `.qbk`). 11 of 12 pieces done (as of 2026-12-06, rough, not a promise).
+- **[M1 Parts library and LDraw I/O](https://github.com/morelandjo/quickbrick/milestone/2)**: LDraw parser and writer, LDConfig colours, library download and cache, open and save `.ldr` / `.mpd` (and `.qbk`). Still open: a round-trip corpus of 50+ real models, library update detection, pruning old mesh caches, and plain `.ldr` saves without MPD framing. 12 of 16 pieces done (as of 2026-12-09, rough, not a promise).
 - **[M2 Viewport](https://github.com/morelandjo/quickbrick/milestone/3)**: wgpu instanced rendering, camera (orbit, pan, zoom, presets, orthographic), edge lines, ground grid, picking. 8 of 9 pieces done (as of 2026-12-07, rough, not a promise).
 - **[M3 Building basics](https://github.com/morelandjo/quickbrick/milestone/4)**: place a part, grid modes, stud snapping, collision, move and rotate gizmos, selection modes, clone, delete, undo and redo. 9 of 10 pieces done (as of 2026-12-07, rough, not a promise).
 - **[M4 Parts palette and colours](https://github.com/morelandjo/quickbrick/milestone/5)**: search, categories, thumbnails, colour picker, favourites. All 4 pieces done (as of 2026-12-06).
@@ -52,7 +53,7 @@ M10 and M11 are tracked as issues in their milestones; M6–M9 and M12 are not y
 - No dates. We do not promise when a milestone lands.
 - Features are not tied to releases. A feature ships when it is done and its checks pass.
 - Bug fixes are not listed here; see the issue tracker and release notes.
-- The first release was `v0.1.0`; the latest is `v0.5.0`. Releases follow semver; tags `vX.Y.Z` publish signed Linux and Windows builds. macOS builds are paused in the release workflow.
+- The first release was `v0.1.0`; the latest is `v0.6.0`. Releases follow semver; tags `vX.Y.Z` publish signed Linux and Windows builds. macOS builds are paused in the release workflow.
 
 ## How to follow along
 

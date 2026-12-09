@@ -25,7 +25,7 @@
 use crate::ast::{Document, LdrFile, Line, Meta, SubfileRef, normalise_part_key};
 use crate::error::{ParseError, ParseErrorKind};
 use crate::parser::parse_str_checked;
-use crate::writer::write_document;
+use crate::writer::try_write_document;
 use quickbrick_core::{Affine3A, ColorId, Model, PartId, transform_to_ldraw};
 use std::collections::{HashMap, HashSet};
 
@@ -180,7 +180,9 @@ fn flatten_file_into_model(
             continue;
         }
 
-        model.insert(PartId::new(sub.file.clone()), resolved_color, composed);
+        model
+            .insert(PartId::new(sub.file.clone()), resolved_color, composed)
+            .map_err(|_| ctx.error(file, ParseErrorKind::PlacementIdsExhausted))?;
     }
     Ok(())
 }
@@ -370,25 +372,72 @@ pub fn save_model_document_with_custom_parts(
     Document { files, is_mpd: true }
 }
 
+/// Error returned when a model cannot be serialised because it contains a non-finite
+/// (`NaN` / `±inf`) transform. Nothing is written in that case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SaveModelError;
+
+impl std::fmt::Display for SaveModelError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "model contains a non-finite (NaN or infinite) transform and cannot be saved"
+        )
+    }
+}
+
+impl std::error::Error for SaveModelError {}
+
 /// Serialise a [`Model`] directly to a valid `.mpd` string.
-pub fn save_model_mpd(model: &Model, file_name: &str) -> String {
+///
+/// # Errors
+/// Returns [`SaveModelError`] if any placement transform is non-finite (`NaN` / `±inf`).
+pub fn save_model_mpd(model: &Model, file_name: &str) -> Result<String, SaveModelError> {
     let doc = save_model_document(model, file_name);
-    write_document(&doc)
+    try_write_document(&doc).map_err(|_| SaveModelError)
 }
 
 /// Serialise a [`Model`] and any referenced embedded custom parts into a self-contained `.mpd` string.
+///
+/// # Errors
+/// Returns [`SaveModelError`] if any transform is non-finite (`NaN` / `±inf`).
 pub fn save_model_mpd_with_custom_parts(
     model: &Model,
     file_name: &str,
     custom_parts: &HashMap<String, Document>,
-) -> String {
+) -> Result<String, SaveModelError> {
     let doc = save_model_document_with_custom_parts(model, file_name, custom_parts);
-    write_document(&doc)
+    try_write_document(&doc).map_err(|_| SaveModelError)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn save_rejects_non_finite_transform() {
+        let mut model = Model::new();
+        model
+            .insert(PartId::from("3001.dat"), ColorId(4), Affine3A::IDENTITY)
+            .unwrap();
+        model
+            .insert(
+                PartId::from("3001.dat"),
+                ColorId(4),
+                Affine3A::from_translation(quickbrick_core::Vec3::new(f32::NAN, 0.0, 0.0)),
+            )
+            .unwrap();
+        assert_eq!(save_model_mpd(&model, "bad.mpd"), Err(SaveModelError));
+        assert_eq!(
+            save_model_mpd_with_custom_parts(&model, "bad.mpd", &HashMap::new()),
+            Err(SaveModelError)
+        );
+        let mut finite = Model::new();
+        finite
+            .insert(PartId::from("3001.dat"), ColorId(4), Affine3A::IDENTITY)
+            .unwrap();
+        assert!(save_model_mpd(&finite, "ok.mpd").is_ok());
+    }
 
     #[test]
     fn rejects_infinite_transform_value_naming_the_line() {
@@ -453,15 +502,19 @@ mod tests {
     #[test]
     fn mpd_round_trips_embedded_custom_parts() {
         let mut model = Model::new();
-        model.insert(PartId::from("3001.dat"), ColorId(4), Affine3A::IDENTITY);
-        model.insert(PartId::from("bl_5850.dat"), ColorId(72), Affine3A::IDENTITY);
+        model
+            .insert(PartId::from("3001.dat"), ColorId(4), Affine3A::IDENTITY)
+            .unwrap();
+        model
+            .insert(PartId::from("bl_5850.dat"), ColorId(72), Affine3A::IDENTITY)
+            .unwrap();
 
         let custom_doc =
             crate::parser::parse_str("0 Custom Arch\n3 16 0 0 0 10 0 0 0 10 0\n", Some("bl_5850.dat")).unwrap();
         let mut custom_parts = HashMap::new();
         custom_parts.insert("bl_5850.dat".to_owned(), custom_doc);
 
-        let saved = save_model_mpd_with_custom_parts(&model, "test.mpd", &custom_parts);
+        let saved = save_model_mpd_with_custom_parts(&model, "test.mpd", &custom_parts).unwrap();
         let reloaded = open_model_str(&saved, Some("test.mpd")).unwrap();
         assert_eq!(reloaded.len(), 2);
         assert_eq!(reloaded.placements()[1].part.as_str(), "bl_5850.dat");
@@ -480,8 +533,12 @@ mod tests {
     #[test]
     fn mpd_save_and_load_keep_nested_custom_subparts() {
         let mut model = Model::new();
-        model.insert(PartId::from("3001.dat"), ColorId(4), Affine3A::IDENTITY);
-        model.insert(PartId::from("bl_5850.dat"), ColorId(72), Affine3A::IDENTITY);
+        model
+            .insert(PartId::from("3001.dat"), ColorId(4), Affine3A::IDENTITY)
+            .unwrap();
+        model
+            .insert(PartId::from("bl_5850.dat"), ColorId(72), Affine3A::IDENTITY)
+            .unwrap();
 
         let mut custom_parts = HashMap::new();
         custom_parts.insert(
@@ -501,7 +558,7 @@ mod tests {
             crate::parser::parse_str("3 16 0 0 0 1 0 0 0 1 0\n", Some("unused.dat")).unwrap(),
         );
 
-        let saved = save_model_mpd_with_custom_parts(&model, "test.mpd", &custom_parts);
+        let saved = save_model_mpd_with_custom_parts(&model, "test.mpd", &custom_parts).unwrap();
         assert!(saved.contains("0 FILE bl_5850.dat"), "{saved}");
         assert!(saved.contains("0 FILE s/bl_5850s01.dat"), "{saved}");
         assert!(

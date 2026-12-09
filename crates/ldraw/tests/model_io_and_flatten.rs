@@ -44,7 +44,7 @@ fn opens_mpd_with_submodels_flattened_and_saves_valid_mpd() {
     );
 
     // Save back to valid MPD and reopen; placements (part, color, transform) must match.
-    let saved_mpd = save_model_mpd(&model, "saved.mpd");
+    let saved_mpd = save_model_mpd(&model, "saved.mpd").unwrap();
     let doc = parse_str(&saved_mpd, Some("saved.mpd")).unwrap();
     assert!(doc.is_mpd);
     let reopened = open_model_str(&saved_mpd, Some("saved.mpd")).unwrap();

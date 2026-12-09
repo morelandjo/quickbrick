@@ -2086,7 +2086,13 @@ impl QuickBrickApp {
         } else {
             path.file_name().and_then(|s| s.to_str()).unwrap_or("model.mpd")
         };
-        let mpd_text = save_model_mpd_with_custom_parts(&self.model, mpd_name, &self.custom_parts);
+        let mpd_text = match save_model_mpd_with_custom_parts(&self.model, mpd_name, &self.custom_parts) {
+            Ok(text) => text,
+            Err(err) => {
+                self.status_message = format!("Failed to save {}: {err}", path.display());
+                return;
+            }
+        };
         let bytes = if is_qbk_path(path) {
             let render_state = self.render_dialog.export_model_render_state();
             match write_qbk_bytes(&mpd_text, render_state.as_ref()) {
@@ -3659,7 +3665,8 @@ mod tests {
 
         // Untitled document can be saved directly to a chosen path without opening a file first.
         app.model
-            .insert(PartId::new("3001.dat"), ColorId(4), Affine3A::IDENTITY);
+            .insert(PartId::new("3001.dat"), ColorId(4), Affine3A::IDENTITY)
+            .unwrap();
         app.mark_model_changed();
         assert!(app.dirty);
         app.save_to_path(&untitled_dest);
@@ -3702,7 +3709,8 @@ mod tests {
 
     fn add_brick(app: &mut QuickBrickApp) {
         app.model
-            .insert(PartId::new("3001.dat"), ColorId(4), Affine3A::IDENTITY);
+            .insert(PartId::new("3001.dat"), ColorId(4), Affine3A::IDENTITY)
+            .unwrap();
         app.mark_model_changed();
     }
 
@@ -3878,8 +3886,12 @@ mod tests {
         {
             let crashed = AutosaveStore::open(dir.join("autosave"), "crashed").unwrap();
             let mut model = Model::new();
-            model.insert(PartId::new("3001.dat"), ColorId(4), Affine3A::IDENTITY);
-            model.insert(PartId::new("3001.dat"), ColorId(4), Affine3A::IDENTITY);
+            model
+                .insert(PartId::new("3001.dat"), ColorId(4), Affine3A::IDENTITY)
+                .unwrap();
+            model
+                .insert(PartId::new("3001.dat"), ColorId(4), Affine3A::IDENTITY)
+                .unwrap();
             crashed
                 .write(&model, &quickbrick_ldraw::CustomParts::new(), Some(&original))
                 .unwrap();
@@ -4018,11 +4030,13 @@ mod tests {
         let half_studs = app.ground.half_studs;
 
         // Add a brick lower (+Y in LDraw) and far along X, which widens and lowers the bounds.
-        app.model.insert(
-            PartId::new("3001.dat"),
-            ColorId(4),
-            Affine3A::from_translation(Vec3::new(4000.0, 200.0, 0.0)),
-        );
+        app.model
+            .insert(
+                PartId::new("3001.dat"),
+                ColorId(4),
+                Affine3A::from_translation(Vec3::new(4000.0, 200.0, 0.0)),
+            )
+            .unwrap();
         app.mark_model_changed();
         app.rebuild_scene();
         assert_eq!(app.ground.y_level, y_level, "an edit must not move the placement plane");

@@ -209,7 +209,8 @@ impl AutosaveStore {
             .and_then(|p| p.file_name())
             .and_then(|s| s.to_str())
             .unwrap_or("untitled.mpd");
-        let mut mpd_text = save_model_mpd_with_custom_parts(model, model_name, custom_parts);
+        let mut mpd_text =
+            save_model_mpd_with_custom_parts(model, model_name, custom_parts).map_err(io::Error::other)?;
         if let Some(state) = render_state {
             mpd_text = crate::render_dialog::inject_render_meta(&mpd_text, state);
         }
@@ -370,12 +371,31 @@ mod tests {
 
     fn one_brick() -> Model {
         let mut model = Model::new();
-        model.insert(
-            PartId::new("3001.dat"),
-            ColorId(4),
-            Affine3A::from_translation(Vec3::new(20.0, 0.0, 0.0)),
-        );
         model
+            .insert(
+                PartId::new("3001.dat"),
+                ColorId(4),
+                Affine3A::from_translation(Vec3::new(20.0, 0.0, 0.0)),
+            )
+            .unwrap();
+        model
+    }
+
+    #[test]
+    fn autosave_rejects_non_finite_transform_and_writes_nothing() {
+        let dir = test_dir("nan");
+        let store = AutosaveStore::open(dir.clone(), "nan").unwrap();
+        let mut model = one_brick();
+        model
+            .insert(
+                PartId::new("3001.dat"),
+                ColorId(4),
+                Affine3A::from_translation(Vec3::new(f32::NAN, 0.0, 0.0)),
+            )
+            .unwrap();
+        assert!(store.write(&model, &CustomParts::new(), None).is_err());
+        assert!(!dir.join("recovery-nan.mpd").exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -588,7 +608,9 @@ mod tests {
 
         let dir = test_dir("custom");
         let mut model = one_brick();
-        model.insert(PartId::new("bl_5850.dat"), ColorId(1), Affine3A::IDENTITY);
+        model
+            .insert(PartId::new("bl_5850.dat"), ColorId(1), Affine3A::IDENTITY)
+            .unwrap();
         let mut custom = CustomParts::new();
         custom.insert(
             "bl_5850.dat".to_owned(),

@@ -9,7 +9,7 @@ milestone lands.
 
 | Question | Answer |
 |---|---|
-| Where are we? | Early alpha, latest release v0.5.0. M0 and M5 done; M1 to M4 nearly done; M10 and M11 partly shipped. Build order and issues: [mvp-plan.md](mvp-plan.md). |
+| Where are we? | Early alpha, latest release v0.6.0. M0 and M5 done; M1 to M4 nearly done; M10 and M11 partly shipped. Build order and issues: [mvp-plan.md](mvp-plan.md). |
 | Features | Open, edit and save `.ldr` / `.mpd` / `.qbk` models; Stud.io `.io` and LDD import; GPU/CPU path-traced rendering with Render Studio; CLI and stdio MCP; signed releases and an in-app update check. |
 | Tests | Unit and integration tests across the workspace; see CI. The 50-model LDraw round-trip corpus target is not claimed as met. |
 | Gates | `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test --workspace`, `cargo xtask layers`, `cargo deny`. |
@@ -43,10 +43,11 @@ gizmos). M5 only needs core commands, so the CLI half can start after M1.
 - **Scope:**
   - LDraw parser and writer: line types 0 to 5, `0 FILE` blocks for MPD, `!COLOUR`, `BFC`, `!CATEGORY`, `!KEYWORDS`, `!LICENSE`.
   - LDConfig colours, with colour codes 16 and 24 resolved per instance (feeds "Color palette").
-  - Library download on first run, or use of an existing LDraw folder; OS cache directory; per-release cache of baked meshes.
-  - Open and save `.ldr` / `.mpd` (inventory: file format notes, LDraw read and write).
+  - Library download on first run, or use of an existing LDraw folder; OS cache directory; per-release cache of baked meshes, with old releases pruned.
+  - Detect a newer official library release and offer to update.
+  - Open and save `.ldr` / `.mpd` (inventory: file format notes, LDraw read and write); a single-model `.ldr` is saved without MPD framing.
 - **Exit criteria:**
-  - Parses the full current `complete.zip` without errors, and round-trips a corpus of at least 50 real models byte-stable after one normalising write (target).
+  - Parses the full current `complete.zip` without errors (checked weekly in CI by `.github/workflows/library-corpus.yml`), and round-trips a corpus of at least 50 real models byte-stable after one normalising write, using CC BY / CC0 models from the LDraw Official Model Repository (#77).
   - First-run download resumes after interruption and verifies the archive.
   - Measured on Linux (`--release`, `ldraw/complete.zip`, 37,515 entries / 25,235 parts, 2026-12-06):
     in-place ZIP index builds in **595.6 ms**; cold parallel bake of 500 parts takes **1,403.0 ms**

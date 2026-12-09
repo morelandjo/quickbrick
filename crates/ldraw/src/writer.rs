@@ -4,12 +4,12 @@ use crate::ast::{BfcCommand, ColourFinish, ColourMeta, Document, EdgeColour, Ldr
 use quickbrick_core::ColorId;
 use std::fmt::{self, Write};
 
-/// Serialise a [`Document`] to an LDraw-formatted [`String`] using LF line endings.
-pub fn write_document(doc: &Document) -> String {
+/// Serialise a [`Document`] to an LDraw-formatted [`String`] using LF line endings, returning `Err(fmt::Error)` if any
+/// coordinate or transform component is non-finite (`NaN` or `±inf`).
+pub fn try_write_document(doc: &Document) -> Result<String, fmt::Error> {
     let mut out = String::new();
-    // Writing to a String cannot fail.
-    let _ = write_document_to(doc, &mut out);
-    out
+    write_document_to(doc, &mut out)?;
+    Ok(out)
 }
 
 /// Write a [`Document`] to any [`fmt::Write`] sink.
@@ -93,6 +93,9 @@ fn write_color(color: ColorId, out: &mut impl Write) -> fmt::Result {
 }
 
 fn write_f32(v: f32, out: &mut impl Write) -> fmt::Result {
+    if !v.is_finite() {
+        return Err(fmt::Error);
+    }
     // Avoid emitting "-0".
     let clean = if v == 0.0 { 0.0 } else { v };
     write!(out, "{clean}")
@@ -117,7 +120,9 @@ fn write_meta(meta: &Meta, out: &mut impl Write) -> fmt::Result {
         Meta::Bfc(cmd) => write_bfc(*cmd, out),
         Meta::Colour(c) => write_colour_meta(c, out),
         Meta::Step => write!(out, "0 STEP"),
+        Meta::Write(s) if s.is_empty() => write!(out, "0 WRITE"),
         Meta::Write(s) => write!(out, "0 WRITE {s}"),
+        Meta::Print(s) if s.is_empty() => write!(out, "0 PRINT"),
         Meta::Print(s) => write!(out, "0 PRINT {s}"),
         Meta::Clear => write!(out, "0 CLEAR"),
         Meta::Pause => write!(out, "0 PAUSE"),
@@ -176,4 +181,39 @@ fn write_colour_meta(c: &ColourMeta, out: &mut impl Write) -> fmt::Result {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::SubfileRef;
+
+    #[test]
+    fn empty_write_and_print_have_no_trailing_space() {
+        let mut out = String::new();
+        write_line(&Line::Meta(Meta::Write(String::new())), &mut out).unwrap();
+        assert_eq!(out, "0 WRITE");
+
+        out.clear();
+        write_line(&Line::Meta(Meta::Print(String::new())), &mut out).unwrap();
+        assert_eq!(out, "0 PRINT");
+    }
+
+    #[test]
+    fn non_finite_transform_values_are_rejected() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let doc = Document {
+                is_mpd: false,
+                files: vec![LdrFile {
+                    name: None,
+                    lines: vec![Line::SubfileRef(SubfileRef {
+                        color: ColorId(4),
+                        transform: [bad, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+                        file: "3001.dat".to_owned(),
+                    })],
+                }],
+            };
+            assert!(try_write_document(&doc).is_err());
+        }
+    }
 }

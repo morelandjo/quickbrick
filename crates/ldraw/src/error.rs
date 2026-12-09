@@ -31,6 +31,8 @@ pub enum ParseErrorKind {
         crate::model_io::MAX_PLACEMENT_SCALE
     )]
     TransformScaleTooLarge { file: String, scale: u32 },
+    #[error("model has more placements than the placement ID space allows")]
+    PlacementIdsExhausted,
 }
 
 /// An LDraw parse error with optional file name and 1-based line number.

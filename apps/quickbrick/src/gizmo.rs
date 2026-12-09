@@ -670,12 +670,16 @@ mod tests {
     fn move_gizmo_snaps_by_grid_steps_and_undoes_as_one_batch() {
         let mut model = Model::new();
         let mut stack = CommandStack::new();
-        let id1 = model.insert(PartId::from("3001.dat"), ColorId(4), Affine3A::IDENTITY);
-        let id2 = model.insert(
-            PartId::from("3001.dat"),
-            ColorId(14),
-            Affine3A::from_translation(Vec3::new(0.0, -24.0, 0.0)),
-        );
+        let id1 = model
+            .insert(PartId::from("3001.dat"), ColorId(4), Affine3A::IDENTITY)
+            .unwrap();
+        let id2 = model
+            .insert(
+                PartId::from("3001.dat"),
+                ColorId(14),
+                Affine3A::from_translation(Vec3::new(0.0, -24.0, 0.0)),
+            )
+            .unwrap();
         let mut sel = SelectionState::default();
         sel.select_single(id1, false);
         sel.select_single(id2, true);
@@ -781,16 +785,20 @@ mod tests {
     #[test]
     fn rotate_drag_uses_the_angle_swept_on_the_rotation_plane() {
         let mut model = Model::new();
-        let id1 = model.insert(
-            PartId::from("3001.dat"),
-            ColorId(4),
-            Affine3A::from_translation(Vec3::new(20.0, 0.0, 0.0)),
-        );
-        let id2 = model.insert(
-            PartId::from("3001.dat"),
-            ColorId(4),
-            Affine3A::from_translation(Vec3::new(-20.0, 0.0, 0.0)),
-        );
+        let id1 = model
+            .insert(
+                PartId::from("3001.dat"),
+                ColorId(4),
+                Affine3A::from_translation(Vec3::new(20.0, 0.0, 0.0)),
+            )
+            .unwrap();
+        let id2 = model
+            .insert(
+                PartId::from("3001.dat"),
+                ColorId(4),
+                Affine3A::from_translation(Vec3::new(-20.0, 0.0, 0.0)),
+            )
+            .unwrap();
         let start = [model.get(id1).unwrap().transform, model.get(id2).unwrap().transform];
         let mut sel = SelectionState::default();
         sel.select_single(id1, false);

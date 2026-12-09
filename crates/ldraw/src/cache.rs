@@ -105,11 +105,21 @@ impl BakedMeshCache {
     /// Return the flattened mesh for `part_id` at `detail`, loading from memory or disk cache if
     /// available, or flattening lazily and persisting to disk on a cache miss.
     pub fn get_or_bake_lod(&self, part_id: &str, detail: StudDetail) -> Result<Arc<FlattenedMesh>, LibraryError> {
+        self.get_or_bake_lod_with_hit(part_id, detail).map(|(mesh, _)| mesh)
+    }
+
+    /// Same as [`Self::get_or_bake_lod`], also returning `true` when served from memory or a valid
+    /// on-disk `.qbm` file and `false` when flattened/rebuilt (including after a corrupt cache file).
+    fn get_or_bake_lod_with_hit(
+        &self,
+        part_id: &str,
+        detail: StudDetail,
+    ) -> Result<(Arc<FlattenedMesh>, bool), LibraryError> {
         let key = normalise_key(part_id);
         {
             let mem = self.memory.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(mesh) = mem.get(&(key.clone(), detail)) {
-                return Ok(Arc::clone(mesh));
+                return Ok((Arc::clone(mesh), true));
             }
         }
 
@@ -118,7 +128,7 @@ impl BakedMeshCache {
             let arc = Arc::new(mesh);
             let mut mem = self.memory.lock().unwrap_or_else(PoisonError::into_inner);
             mem.insert((key, detail), Arc::clone(&arc));
-            return Ok(arc);
+            return Ok((arc, true));
         }
 
         let mesh = flatten_part_with_lod(&key, ColorId::MAIN, &self.index, detail)?;
@@ -130,7 +140,7 @@ impl BakedMeshCache {
         let arc = Arc::new(mesh);
         let mut mem = self.memory.lock().unwrap_or_else(PoisonError::into_inner);
         mem.insert((key, detail), Arc::clone(&arc));
-        Ok(arc)
+        Ok((arc, false))
     }
 
     /// Clear only the in-memory cache (keeping on-disk `.qbm` files for warm-load testing).
@@ -175,15 +185,12 @@ impl BakedMeshCache {
                     let mut hits = 0usize;
                     let mut failed = 0usize;
                     for (key, detail) in chunk {
-                        let path = self.part_cache_path_lod(key, *detail);
-                        let was_on_disk = path.exists();
-                        match self.get_or_bake_lod(key, *detail) {
-                            Ok(_) => {
-                                if was_on_disk {
-                                    hits += 1;
-                                } else {
-                                    baked += 1;
-                                }
+                        match self.get_or_bake_lod_with_hit(key, *detail) {
+                            Ok((_, true)) => {
+                                hits += 1;
+                            }
+                            Ok((_, false)) => {
+                                baked += 1;
                             }
                             Err(_) => {
                                 failed += 1;
@@ -661,6 +668,35 @@ mod tests {
         fs::write(&file, "0 Custom one, fixed version\n").unwrap();
         let after = build();
         assert_ne!(before, after, "overlay edit with a different length must invalidate");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn corrupt_qbm_rebuild_is_counted_as_miss_not_hit() {
+        let base = std::env::temp_dir().join(format!("qb-corrupt-hit-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let lib = base.join("ldraw");
+        let cache_dir = base.join("cache");
+        fs::create_dir_all(lib.join("parts")).unwrap();
+        fs::write(lib.join("parts/3001.dat"), "0 Brick 2 x 4\n3 16 0 0 0 10 0 0 0 10 0\n").unwrap();
+
+        let index = PartIndex::build(LibrarySource::Folder(lib)).unwrap();
+        let cache = BakedMeshCache::new(index, cache_dir).unwrap();
+        // Write a corrupt .qbm file where 3001.dat's cache entry lives.
+        let qbm_path = cache.part_cache_path_lod("3001.dat", StudDetail::Full);
+        fs::write(&qbm_path, b"corrupt-qbm-bytes").unwrap();
+
+        let stats = cache.bake_parts_parallel(&["3001.dat".to_owned()]);
+        assert_eq!(stats.cache_hits, 0, "corrupt .qbm must not count as a cache hit");
+        assert_eq!(stats.baked, 1);
+        assert_eq!(stats.failed, 0);
+
+        // Second run with the freshly written valid .qbm must be a hit (even after clearing memory).
+        cache.clear_memory();
+        let warm = cache.bake_parts_parallel(&["3001.dat".to_owned()]);
+        assert_eq!(warm.cache_hits, 1);
+        assert_eq!(warm.baked, 0);
+
         let _ = fs::remove_dir_all(&base);
     }
 }

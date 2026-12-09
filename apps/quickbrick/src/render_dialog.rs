@@ -2654,7 +2654,8 @@ mod tests {
         let state = dialog
             .export_model_render_state()
             .expect("initialised camera exports state");
-        let base_mpd = save_model_mpd_with_custom_parts(&Model::new(), "bell_tower.mpd", &CustomParts::default());
+        let base_mpd =
+            save_model_mpd_with_custom_parts(&Model::new(), "bell_tower.mpd", &CustomParts::default()).unwrap();
         let saved_mpd = inject_render_meta(&base_mpd, &state);
 
         // Must remain a valid LDraw MPD readable by quickbrick-ldraw.
@@ -2706,7 +2707,7 @@ mod tests {
 
     #[test]
     fn inject_render_meta_keeps_title_first_after_file_header() {
-        let base_mpd = save_model_mpd_with_custom_parts(&Model::new(), "tower.mpd", &CustomParts::default());
+        let base_mpd = save_model_mpd_with_custom_parts(&Model::new(), "tower.mpd", &CustomParts::default()).unwrap();
         let state = sample_state();
         let saved = inject_render_meta(&base_mpd, &state);
         let lines: Vec<&str> = saved.lines().collect();
