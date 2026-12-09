@@ -4,6 +4,25 @@ use crate::selection::SelectionMode;
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 use quickbrick_render::{Camera, CameraPreset, GroundMode, Projection};
 
+/// High-level workspace mode: Build (model editing) or Render (camera, lighting & photoreal studio).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WorkspaceMode {
+    #[default]
+    Build,
+    Render,
+}
+
+impl WorkspaceMode {
+    pub const ALL: [Self; 2] = [Self::Build, Self::Render];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Build => "Build Mode",
+            Self::Render => "Render Mode",
+        }
+    }
+}
+
 /// Unified viewport tool mode so users can cleanly enter and exit Move / Rotate / Paint / Eyedropper.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ViewportTool {
@@ -22,6 +41,7 @@ pub enum ViewportTool {
 
 impl ViewportTool {
     pub const ALL: [Self; 5] = [Self::Select, Self::Move, Self::Rotate, Self::Paint, Self::Eyedropper];
+    pub const RENDER_TOOLS: [Self; 3] = [Self::Select, Self::Move, Self::Rotate];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -63,6 +83,8 @@ const ICON_ACTIVE: Color32 = Color32::from_rgb(15, 23, 34);
 /// Cached GPU textures for the AI-generated line icons used by the toolbar and selection pullout.
 #[derive(Clone)]
 struct ToolIconTextures {
+    mode_build: Option<egui::TextureHandle>,
+    mode_render: Option<egui::TextureHandle>,
     rotate: Option<egui::TextureHandle>,
     paint: Option<egui::TextureHandle>,
     eyedropper: Option<egui::TextureHandle>,
@@ -79,6 +101,16 @@ impl ToolIconTextures {
             return cached;
         }
         let loaded = Self {
+            mode_build: load_icon_texture(
+                ctx,
+                "hud-icon-mode-build",
+                include_bytes!("../assets/icon_mode_build.png"),
+            ),
+            mode_render: load_icon_texture(
+                ctx,
+                "hud-icon-mode-render",
+                include_bytes!("../assets/icon_mode_render.png"),
+            ),
             rotate: load_icon_texture(ctx, "hud-icon-rotate", include_bytes!("../assets/icon_rotate.png")),
             paint: load_icon_texture(ctx, "hud-icon-paint", include_bytes!("../assets/icon_paint.png")),
             eyedropper: load_icon_texture(
@@ -160,8 +192,8 @@ fn load_icon_texture(ctx: &egui::Context, name: &str, png_bytes: &[u8]) -> Optio
 
 /// Left offset of the selection pullout from the viewport edge (12 + 44 + 6).
 const PULLOUT_LEFT: f32 = 62.0;
-/// Top offset of the pullout from the viewport edge.
-const PULLOUT_TOP: f32 = 12.0;
+/// Top offset of the pullout from the viewport edge (aligned with Select below Build/Render mode buttons).
+const PULLOUT_TOP: f32 = 12.0 + 32.0 * 2.0 + 4.0 * 2.0 + 10.0;
 /// Width of the pullout: 4 buttons (32 px), 3 gaps (4 px), 6 px margins and a 1 px stroke each side.
 const PULLOUT_WIDTH: f32 = 4.0 * 32.0 + 3.0 * 4.0 + 12.0 + 2.0;
 /// Height of the pullout: one 32 px button row plus margins and stroke.
@@ -197,16 +229,19 @@ fn selection_mode_fallback_glyph(mode: SelectionMode) -> &'static str {
     }
 }
 
-/// Render the Blender-style vertical Tool rail anchored at the top-left of `viewport_rect`,
-/// plus a horizontal selection-mode pullout beside **Select** when Select is active.
-/// Returns `(clicked_tool, clicked_selection_mode)`.
+/// Render the Blender-style vertical Tool rail anchored at the top-left of `viewport_rect`:
+/// Build/Render mode switchers at the top, followed by mode-appropriate tools (all 5 in Build
+/// mode, Select/Move/Rotate only in Render mode), plus the selection-mode pullout in Build mode.
+/// Returns `(clicked_mode, clicked_tool, clicked_selection_mode)`.
 pub fn show_tool_rail(
     ctx: &egui::Context,
     viewport_rect: Rect,
+    mode: WorkspaceMode,
     active: ViewportTool,
     selection_mode: SelectionMode,
-) -> (Option<ViewportTool>, Option<SelectionMode>) {
+) -> (Option<WorkspaceMode>, Option<ViewportTool>, Option<SelectionMode>) {
     let icons = ToolIconTextures::get_or_load(ctx);
+    let mut clicked_mode = None;
     let mut clicked_tool = None;
     let mut clicked_sel = None;
     let frame = egui::Frame::NONE
@@ -222,7 +257,47 @@ pub fn show_tool_rail(
         .show(ctx, |ui| {
             frame.show(ui, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                for tool in ViewportTool::ALL {
+                for m in WorkspaceMode::ALL {
+                    let is_active = m == mode;
+                    let tex = match m {
+                        WorkspaceMode::Build => icons.mode_build.as_ref(),
+                        WorkspaceMode::Render => icons.mode_render.as_ref(),
+                    };
+                    if icon_button(ui, Vec2::splat(32.0), is_active, m.label(), |p, r, c| {
+                        if let Some(tex) = tex {
+                            let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+                            p.image(tex.id(), r.expand(1.5), uv, c);
+                        } else {
+                            let glyph = if m == WorkspaceMode::Build { "B" } else { "R" };
+                            p.text(
+                                r.center(),
+                                egui::Align2::CENTER_CENTER,
+                                glyph,
+                                egui::FontId::proportional(15.0),
+                                c,
+                            );
+                        }
+                    }) {
+                        clicked_mode = Some(m);
+                    }
+                }
+
+                // Visual divider between workspace mode switchers and active tools.
+                let (sep_rect, _) = ui.allocate_exact_size(Vec2::new(32.0, 6.0), Sense::hover());
+                let y = sep_rect.center().y;
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(sep_rect.left() + 3.0, y),
+                        Pos2::new(sep_rect.right() - 3.0, y),
+                    ],
+                    Stroke::new(1.0, HUD_BORDER),
+                );
+
+                let tools: &[ViewportTool] = match mode {
+                    WorkspaceMode::Build => &ViewportTool::ALL,
+                    WorkspaceMode::Render => &ViewportTool::RENDER_TOOLS,
+                };
+                for &tool in tools {
                     let is_active = tool == active;
                     let tip = format!("{} ({})", tool.label(), tool.shortcut());
                     if icon_button(ui, Vec2::splat(32.0), is_active, &tip, |p, r, c| {
@@ -239,13 +314,16 @@ pub fn show_tool_rail(
             });
         });
 
-    if active == ViewportTool::Select && pullout_layout(viewport_rect.size()) == PulloutLayout::Shown {
+    if mode == WorkspaceMode::Build
+        && active == ViewportTool::Select
+        && pullout_layout(viewport_rect.size()) == PulloutLayout::Shown
+    {
         let pullout_frame = egui::Frame::NONE
             .fill(HUD_BG)
             .stroke(Stroke::new(1.0, HUD_BORDER))
             .corner_radius(CornerRadius::same(10))
             .inner_margin(egui::Margin::same(6));
-        // Docked horizontally right beside the top Select button (12 + 44 + 6 = 62px from left).
+        // Docked horizontally right beside the Select button (12 + 44 + 6 = 62px from left).
         egui::Area::new(egui::Id::unique("viewport_select_pullout"))
             .fixed_pos(viewport_rect.left_top() + Vec2::new(PULLOUT_LEFT, PULLOUT_TOP))
             .order(egui::Order::Middle)
@@ -254,28 +332,28 @@ pub fn show_tool_rail(
                 pullout_frame.show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(4.0, 0.0);
-                        for (mode, tip) in [
+                        for (sel_mode, tip) in [
                             (SelectionMode::Single, "Select: Click (Single part)"),
                             (SelectionMode::ByColour, "Select: By Colour"),
                             (SelectionMode::ByType, "Select: By Part Type"),
                             (SelectionMode::ByConnected, "Select: Connected Assembly"),
                         ] {
-                            let is_active = mode == selection_mode;
+                            let is_active = sel_mode == selection_mode;
                             if icon_button(ui, Vec2::splat(32.0), is_active, tip, |p, r, c| {
-                                if let Some(tex) = icons.for_selection_mode(mode) {
+                                if let Some(tex) = icons.for_selection_mode(sel_mode) {
                                     let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
                                     p.image(tex.id(), r.expand(1.5), uv, c);
                                 } else {
                                     p.text(
                                         r.center(),
                                         egui::Align2::CENTER_CENTER,
-                                        selection_mode_fallback_glyph(mode),
+                                        selection_mode_fallback_glyph(sel_mode),
                                         egui::FontId::proportional(16.0),
                                         c,
                                     );
                                 }
                             }) {
-                                clicked_sel = Some(mode);
+                                clicked_sel = Some(sel_mode);
                             }
                         }
                     });
@@ -283,7 +361,7 @@ pub fn show_tool_rail(
             });
     }
 
-    (clicked_tool, clicked_sel)
+    (clicked_mode, clicked_tool, clicked_sel)
 }
 
 /// Height of the single-row View bar (28px icons + 10px vertical margin + 12px bottom inset).
@@ -686,7 +764,9 @@ mod tests {
 
     #[test]
     fn embedded_icons_decode_to_64x64_rgba() {
-        let icons: [&[u8]; 7] = [
+        let icons: [&[u8]; 9] = [
+            include_bytes!("../assets/icon_mode_build.png"),
+            include_bytes!("../assets/icon_mode_render.png"),
             include_bytes!("../assets/icon_rotate.png"),
             include_bytes!("../assets/icon_paint.png"),
             include_bytes!("../assets/icon_eyedropper.png"),

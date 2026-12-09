@@ -2,7 +2,7 @@
 //! and ACES tonemapping of the WGSL GPU compute backend.
 
 use super::bvh::{BVH_STACK_SIZE, BvhNode, PtInstance, PtMaterial, PtTriangle, linear_to_srgb, srgb_to_linear};
-use super::{BackgroundMode, PtLighting, PtScene, StudioPreset, inv_aces_linear};
+use super::{BackgroundMode, MAX_PT_POINT_LIGHTS, PtLighting, PtPointLight, PtScene, StudioPreset, inv_aces_linear};
 use quickbrick_core::{Mat4, Vec3};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -44,6 +44,12 @@ impl CpuPathTracer {
         self.samples_done
     }
 
+    /// Clear accumulated linear pixels so the CPU buffer can immediately trace a new view/config.
+    pub fn reset_samples(&mut self) {
+        self.accum.fill([0.0; 3]);
+        self.samples_done = 0;
+    }
+
     /// Accumulate `batch_samples` additional Monte Carlo samples per pixel across all CPU cores.
     /// Stops early between scanlines if `cancel` is set.
     #[allow(clippy::too_many_arguments)]
@@ -58,6 +64,7 @@ impl CpuPathTracer {
         floor_y: f32,
         show_floor: bool,
         lighting: PtLighting,
+        point_lights: &[PtPointLight],
         batch_samples: u32,
         cancel: Option<&AtomicBool>,
     ) -> u32 {
@@ -72,14 +79,32 @@ impl CpuPathTracer {
             srgb_to_linear(f32::from(background_color[2]) / 255.0),
         );
         let bg_rgb = match background {
-            BackgroundMode::Cyclorama => bg_linear,
+            BackgroundMode::Cyclorama | BackgroundMode::Environment => bg_linear,
             BackgroundMode::SolidColor => {
                 let inv = inv_aces_linear(bg_linear.to_array());
                 let inv_exp = 1.0 / lighting.exposure_scale().max(1e-4);
                 Vec3::from_array(inv) * inv_exp
             }
         };
-        let effective_floor = show_floor && background == BackgroundMode::Cyclorama;
+        let effective_floor = show_floor && background != BackgroundMode::SolidColor;
+        let active_lights: Vec<(Vec3, f32, Vec3, f32)> = point_lights
+            .iter()
+            .take(MAX_PT_POINT_LIGHTS)
+            .filter(|l| l.intensity > 0.0)
+            .map(|l| {
+                (
+                    Vec3::from_array(l.position),
+                    l.radius.clamp(0.5, 100.0),
+                    Vec3::new(
+                        srgb_to_linear(f32::from(l.color[0]) / 255.0),
+                        srgb_to_linear(f32::from(l.color[1]) / 255.0),
+                        srgb_to_linear(f32::from(l.color[2]) / 255.0),
+                    ),
+                    l.intensity.max(0.0),
+                )
+            })
+            .collect();
+        let active_lights_ref = active_lights.as_slice();
         let start_sample = self.samples_done;
         let salt = self.seed_salt;
         let threads = std::thread::available_parallelism()
@@ -121,6 +146,7 @@ impl CpuPathTracer {
                                     floor_y,
                                     effective_floor,
                                     lighting,
+                                    active_lights_ref,
                                     shadow_uv0,
                                     hemi_uv0,
                                     lobe_u0,
@@ -192,6 +218,7 @@ fn trace_path(
     floor_y: f32,
     show_floor: bool,
     lighting: PtLighting,
+    point_lights: &[(Vec3, f32, Vec3, f32)],
     shadow_uv0: (f32, f32),
     hemi_uv0: (f32, f32),
     lobe_u0: f32,
@@ -201,9 +228,19 @@ fn trace_path(
     let mut radiance = Vec3::ZERO;
 
     for bounce in 0..=max_bounces {
-        let hit = intersect_scene(scene, ro, rd, floor_y, show_floor, studio, bg_rgb);
+        let hit = intersect_scene(
+            scene,
+            ro,
+            rd,
+            floor_y,
+            show_floor,
+            studio,
+            bg_rgb,
+            lighting.brick_seams.clamp(0.0, 1.0),
+            lighting.floor_tile_ldu.clamp(20.0, 2000.0),
+        );
         let Some(hit) = hit else {
-            radiance += throughput * eval_studio_env(rd, studio, background, bg_rgb, lighting, bounce == 0);
+            radiance += throughput * eval_studio_env(scene, rd, studio, background, bg_rgb, lighting, bounce == 0);
             break;
         };
 
@@ -217,6 +254,7 @@ fn trace_path(
         let n = hit.normal;
 
         // Next-event estimation (direct studio key light with stratified soft shadow disk).
+        let mut key_occluded = false;
         if mat.transmission < 0.5 && bounce < max_bounces {
             let suv = if bounce == 0 {
                 shadow_uv0
@@ -225,9 +263,46 @@ fn trace_path(
             };
             let (key_dir, key_col) = studio_key_light(studio, lighting, suv);
             let ndotl = n.dot(key_dir);
-            if ndotl > 0.0 && !occluded(scene, p + n * RAY_EPS, key_dir, floor_y, false) {
-                radiance += throughput * nee_brdf(&mat, n, rd, key_dir) * key_col * ndotl;
+            if ndotl > 0.0 {
+                if occluded(scene, p + n * RAY_EPS, key_dir, f32::INFINITY, floor_y, false) {
+                    key_occluded = true;
+                } else {
+                    radiance += throughput * nee_brdf(&mat, n, rd, key_dir) * key_col * ndotl;
+                }
             }
+
+            // Local point lights (torches, windows, lanterns) with spherical soft shadows.
+            for &(pl_pos, pl_radius, pl_rgb, pl_intensity) in point_lights {
+                let sample_pos = pl_pos + random_in_unit_sphere(rng) * pl_radius;
+                // The studio floor is an opaque infinite plane and shadow rays do not test it, so a
+                // light sample below it (LDraw +Y is down) would shine through onto the model.
+                // Treat such samples as occluded. Mirrors pathtrace.wgsl.
+                if show_floor && sample_pos.y > floor_y {
+                    continue;
+                }
+                let to_light = sample_pos - p;
+                let dist2 = to_light.length_squared();
+                if dist2 <= 1e-4 {
+                    continue;
+                }
+                let dist = dist2.sqrt();
+                let l_dir = to_light / dist;
+                let pl_ndotl = n.dot(l_dir);
+                if pl_ndotl > 0.0 {
+                    let max_t = (dist - pl_radius * 0.25).max(RAY_EPS);
+                    if !occluded(scene, p + n * RAY_EPS, l_dir, max_t, floor_y, false) {
+                        let atten = (10_000.0 / (dist2 + pl_radius * pl_radius)).min(25.0);
+                        let pl_col = pl_rgb * (pl_intensity * atten);
+                        radiance += throughput * nee_brdf(&mat, n, rd, l_dir) * pl_col * pl_ndotl;
+                    }
+                }
+            }
+        }
+
+        // Artistic shadow contrast: suppress ambient/indirect fill inside occluded key-light shadows.
+        let shadow_contrast = lighting.shadow_contrast.clamp(0.0, 1.0);
+        if bounce == 0 && key_occluded && shadow_contrast > 0.0 {
+            throughput *= 1.0 - 0.85 * shadow_contrast;
         }
 
         // Russian roulette after bounce 3.
@@ -354,6 +429,7 @@ fn bounce_lobes(w: BrdfWeights, roughness: f32, metallic: f32) -> BounceLobes {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn intersect_scene(
     scene: &PtScene,
     ro: Vec3,
@@ -362,10 +438,13 @@ fn intersect_scene(
     show_floor: bool,
     studio: StudioPreset,
     bg_rgb: Vec3,
+    seam_strength: f32,
+    floor_tile_ldu: f32,
 ) -> Option<Hit> {
     let mut best_t = f32::INFINITY;
     let mut best_normal = Vec3::Y;
     let mut best_mat: Option<PtMaterial> = None;
+    let mut hit_inst: Option<(usize, Vec3)> = None;
 
     // Optional studio floor plane at `y = floor_y` (LDraw: -Y is up, so floor normal is (0, -1, 0)).
     if show_floor && rd.y.abs() > 1e-6 {
@@ -373,7 +452,16 @@ fn intersect_scene(
         if t_floor > RAY_EPS && t_floor < best_t {
             best_t = t_floor;
             best_normal = Vec3::NEG_Y;
-            best_mat = Some(studio_floor_material(studio, bg_rgb));
+            let mut fmat = studio_floor_material(studio, bg_rgb);
+            if let Some(ftex) = scene.floor_texture.as_deref()
+                && floor_tile_ldu > 0.0
+            {
+                let fp = ro + rd * t_floor;
+                fmat.albedo = ftex
+                    .sample_linear(fp.x / floor_tile_ldu, fp.z / floor_tile_ldu)
+                    .to_array();
+            }
+            best_mat = Some(fmat);
         }
     }
 
@@ -393,11 +481,12 @@ fn intersect_scene(
             if node.count > 0 {
                 let first = node.left_or_first as usize;
                 let end = first + node.count as usize;
-                for inst in &scene.instances[first..end] {
+                for (offset, inst) in scene.instances[first..end].iter().enumerate() {
                     if let Some((t_hit, local_n)) = intersect_instance(scene, inst, ro, rd, best_t) {
                         best_t = t_hit;
                         best_normal = transform_normal(inst, local_n).normalize_or_zero();
                         best_mat = scene.materials.get(inst.material_id as usize).copied();
+                        hit_inst = Some((first + offset, local_n));
                     }
                 }
             } else {
@@ -422,7 +511,56 @@ fn intersect_scene(
         }
     }
 
-    let mat = best_mat?;
+    let mut mat = best_mat?;
+    // Procedural brick micro-bevels & seam darkening at each brick's outer AABB boundary.
+    if let Some((inst_idx, local_n)) = hit_inst
+        && seam_strength > 0.001
+        && mat.transmission < 0.5
+        && let Some(inst) = scene.instances.get(inst_idx)
+        && let Some(root) = scene.blas_nodes.get(inst.blas_root as usize)
+    {
+        let lp = transform_point_inv(inst, ro + rd * best_t);
+        let ln = local_n.normalize_or_zero();
+        let bmin = Vec3::from_array(root.bounds_min);
+        let bmax = Vec3::from_array(root.bounds_max);
+        let mut tilt = Vec3::ZERO;
+        let mut max_edge = 0.0f32;
+
+        if ln.x.abs() < 0.72 {
+            let bw = (0.18 * (bmax.x - bmin.x).max(0.01)).min(0.48);
+            let d_lo = (lp.x - bmin.x).max(0.0);
+            let d_hi = (bmax.x - lp.x).max(0.0);
+            let et = 1.0 - smoothstep(0.0, bw, d_lo.min(d_hi));
+            tilt.x = if d_lo < d_hi { -et } else { et };
+            max_edge = max_edge.max(et);
+        }
+        if ln.y.abs() < 0.72 {
+            let bw = (0.18 * (bmax.y - bmin.y).max(0.01)).min(0.48);
+            let d_lo = (lp.y - bmin.y).max(0.0);
+            let d_hi = (bmax.y - lp.y).max(0.0);
+            let et = 1.0 - smoothstep(0.0, bw, d_lo.min(d_hi));
+            tilt.y = if d_lo < d_hi { -et } else { et };
+            max_edge = max_edge.max(et);
+        }
+        if ln.z.abs() < 0.72 {
+            let bw = (0.18 * (bmax.z - bmin.z).max(0.01)).min(0.48);
+            let d_lo = (lp.z - bmin.z).max(0.0);
+            let d_hi = (bmax.z - lp.z).max(0.0);
+            let et = 1.0 - smoothstep(0.0, bw, d_lo.min(d_hi));
+            tilt.z = if d_lo < d_hi { -et } else { et };
+            max_edge = max_edge.max(et);
+        }
+
+        if max_edge > 0.001 {
+            let beveled = (ln + tilt * (0.26 * seam_strength)).normalize_or_zero();
+            best_normal = transform_normal(inst, beveled).normalize_or_zero();
+            let shade = 1.0 - 0.44 * seam_strength * max_edge * max_edge;
+            mat.albedo[0] *= shade;
+            mat.albedo[1] *= shade;
+            mat.albedo[2] *= shade;
+        }
+    }
+
     let front_face = rd.dot(best_normal) < 0.0;
     let normal = if front_face { best_normal } else { -best_normal };
     Some(Hit {
@@ -433,16 +571,19 @@ fn intersect_scene(
     })
 }
 
-fn occluded(scene: &PtScene, ro: Vec3, rd: Vec3, floor_y: f32, check_floor: bool) -> bool {
-    if check_floor && rd.y > 1e-6 && (floor_y - ro.y) / rd.y > RAY_EPS {
-        return true;
+fn occluded(scene: &PtScene, ro: Vec3, rd: Vec3, max_t: f32, floor_y: f32, check_floor: bool) -> bool {
+    if check_floor && rd.y > 1e-6 {
+        let t = (floor_y - ro.y) / rd.y;
+        if t > RAY_EPS && t < max_t {
+            return true;
+        }
     }
     if scene.tlas_nodes.is_empty() || scene.instances.is_empty() {
         return false;
     }
     let inv_rd = safe_inv(rd);
     let root = &scene.tlas_nodes[0];
-    if ray_aabb(ro, inv_rd, root.bounds_min, root.bounds_max, f32::INFINITY).is_none() {
+    if ray_aabb(ro, inv_rd, root.bounds_min, root.bounds_max, max_t).is_none() {
         return false;
     }
     // Every pushed node's box was already hit, so popped nodes need no re-test.
@@ -456,12 +597,20 @@ fn occluded(scene: &PtScene, ro: Vec3, rd: Vec3, floor_y: f32, check_floor: bool
             let first = node.left_or_first as usize;
             let end = first + node.count as usize;
             for inst in &scene.instances[first..end] {
-                if intersect_instance_any(scene, inst, ro, rd) {
+                if intersect_instance_any(scene, inst, ro, rd, max_t) {
                     return true;
                 }
             }
         } else {
-            push_hit_children_any(&mut stack, &mut sp, &scene.tlas_nodes, node.left_or_first, ro, inv_rd);
+            push_hit_children_any(
+                &mut stack,
+                &mut sp,
+                &scene.tlas_nodes,
+                node.left_or_first,
+                ro,
+                inv_rd,
+                max_t,
+            );
         }
     }
     false
@@ -521,13 +670,13 @@ fn intersect_instance(scene: &PtScene, inst: &PtInstance, ro: Vec3, rd: Vec3, ma
     hit.then_some((best_t, best_n))
 }
 
-fn intersect_instance_any(scene: &PtScene, inst: &PtInstance, ro: Vec3, rd: Vec3) -> bool {
+fn intersect_instance_any(scene: &PtScene, inst: &PtInstance, ro: Vec3, rd: Vec3, max_t: f32) -> bool {
     let lro = transform_point_inv(inst, ro);
     let lrd = transform_dir_inv(inst, rd);
     let inv_lrd = safe_inv(lrd);
 
     let root = &scene.blas_nodes[inst.blas_root as usize];
-    if ray_aabb(lro, inv_lrd, root.bounds_min, root.bounds_max, f32::INFINITY).is_none() {
+    if ray_aabb(lro, inv_lrd, root.bounds_min, root.bounds_max, max_t).is_none() {
         return false;
     }
     let mut stack = [0u32; BVH_STACK_SIZE];
@@ -541,12 +690,20 @@ fn intersect_instance_any(scene: &PtScene, inst: &PtInstance, ro: Vec3, rd: Vec3
             let first = node.left_or_first as usize;
             let end = first + node.count as usize;
             for tri in &scene.triangles[first..end] {
-                if ray_triangle(lro, lrd, tri, f32::INFINITY).is_some() {
+                if ray_triangle(lro, lrd, tri, max_t).is_some() {
                     return true;
                 }
             }
         } else {
-            push_hit_children_any(&mut stack, &mut sp, &scene.blas_nodes, node.left_or_first, lro, inv_lrd);
+            push_hit_children_any(
+                &mut stack,
+                &mut sp,
+                &scene.blas_nodes,
+                node.left_or_first,
+                lro,
+                inv_lrd,
+                max_t,
+            );
         }
     }
     false
@@ -561,10 +718,11 @@ fn push_hit_children_any(
     left: u32,
     ro: Vec3,
     inv_rd: Vec3,
+    max_t: f32,
 ) {
     for child in [left, left + 1] {
         let c = &nodes[child as usize];
-        if ray_aabb(ro, inv_rd, c.bounds_min, c.bounds_max, f32::INFINITY).is_some() {
+        if ray_aabb(ro, inv_rd, c.bounds_min, c.bounds_max, max_t).is_some() {
             debug_assert!(*sp < BVH_STACK_SIZE, "BVH deeper than BVH_MAX_DEPTH");
             if *sp < BVH_STACK_SIZE {
                 stack[*sp] = child;
@@ -711,9 +869,11 @@ fn studio_floor_material(studio: StudioPreset, bg_rgb: Vec3) -> PtMaterial {
 fn studio_key_light(studio: StudioPreset, lighting: PtLighting, uv: (f32, f32)) -> (Vec3, Vec3) {
     let base_dir = lighting.key_direction();
     let color = match studio {
-        StudioPreset::StudioLight => Vec3::new(1.35, 1.32, 1.26),
-        StudioPreset::StudioDark => Vec3::new(1.70, 1.65, 1.55),
-        StudioPreset::StudioWarm => Vec3::new(1.65, 1.32, 0.95),
+        StudioPreset::StudioLight => Vec3::new(2.40, 2.34, 2.24),
+        StudioPreset::StudioDark => Vec3::new(2.85, 2.75, 2.60),
+        StudioPreset::StudioWarm => Vec3::new(2.85, 2.28, 1.65),
+        StudioPreset::ThreePoint => Vec3::new(2.70, 2.62, 2.50),
+        StudioPreset::OutdoorDaylight => Vec3::new(3.20, 2.98, 2.55),
     };
     let radius = lighting.shadow_softness.clamp(0.0, 0.5);
     let (t, b) = build_onb(base_dir);
@@ -728,27 +888,23 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-fn eval_studio_env(
-    rd: Vec3,
-    studio: StudioPreset,
-    background: BackgroundMode,
-    bg_rgb: Vec3,
-    lighting: PtLighting,
-    primary_ray: bool,
-) -> Vec3 {
-    // LDraw up is -Y, so elevation in [-1, 1] is -rd.y.
+fn eval_studio_dome(scene: &PtScene, rd: Vec3, studio: StudioPreset, lighting: PtLighting) -> Vec3 {
+    // Same "map present" rule as pathtrace.wgsl: width >= 1 and height >= 1.
+    if let Some(env_map) = &scene.env_map
+        && env_map.width > 0
+        && env_map.height > 0
+    {
+        let rgb = env_map.sample(rd.to_array(), lighting.hdri_rotation_deg.to_radians());
+        return Vec3::from_array(rgb) * lighting.env_intensity.max(0.0);
+    }
     let elev = (-rd.y).clamp(-1.0, 1.0);
     let t = (elev * 0.5 + 0.5).clamp(0.0, 1.0);
-    if primary_ray {
-        return match background {
-            BackgroundMode::SolidColor => bg_rgb,
-            BackgroundMode::Cyclorama => (bg_rgb * 0.72).lerp(bg_rgb * 0.94, t),
-        };
-    }
     let (horizon, zenith, softbox_boost) = match studio {
         StudioPreset::StudioLight => (Vec3::new(0.36, 0.38, 0.41), Vec3::new(0.50, 0.53, 0.57), 0.55),
         StudioPreset::StudioDark => (Vec3::new(0.03, 0.04, 0.06), Vec3::new(0.08, 0.10, 0.14), 0.90),
         StudioPreset::StudioWarm => (Vec3::new(0.32, 0.28, 0.24), Vec3::new(0.48, 0.42, 0.36), 0.55),
+        StudioPreset::ThreePoint => (Vec3::new(0.09, 0.10, 0.13), Vec3::new(0.18, 0.21, 0.27), 0.65),
+        StudioPreset::OutdoorDaylight => (Vec3::new(0.68, 0.78, 0.90), Vec3::new(0.18, 0.42, 0.85), 0.25),
     };
     let mut env = horizon.lerp(zenith, t);
     let soft = smoothstep(0.20, 0.95, elev);
@@ -756,7 +912,35 @@ fn eval_studio_env(
     let fill_dir = Vec3::new(-0.75, -0.35, -0.55).normalize();
     let fill = rd.dot(fill_dir).max(0.0).powi(4);
     env += Vec3::new(0.32, 0.39, 0.50) * (fill * 0.55);
+    if studio == StudioPreset::ThreePoint {
+        let rim_dir = Vec3::new(-0.45, -0.35, 0.82).normalize();
+        let rim = rd.dot(rim_dir).max(0.0).powi(6);
+        env += Vec3::new(1.15, 0.78, 0.45) * (rim * 1.15);
+    }
     env * lighting.env_intensity.max(0.0)
+}
+
+fn eval_studio_env(
+    scene: &PtScene,
+    rd: Vec3,
+    studio: StudioPreset,
+    background: BackgroundMode,
+    bg_rgb: Vec3,
+    lighting: PtLighting,
+    primary_ray: bool,
+) -> Vec3 {
+    if primary_ray {
+        return match background {
+            BackgroundMode::SolidColor => bg_rgb,
+            BackgroundMode::Environment => eval_studio_dome(scene, rd, studio, lighting),
+            BackgroundMode::Cyclorama => {
+                let elev = (-rd.y).clamp(-1.0, 1.0);
+                let t = (elev * 0.5 + 0.5).clamp(0.0, 1.0);
+                (bg_rgb * 0.72).lerp(bg_rgb * 0.94, t)
+            }
+        };
+    }
+    eval_studio_dome(scene, rd, studio, lighting)
 }
 
 #[inline]
@@ -1002,6 +1186,7 @@ mod tests {
                 24.0,
                 true,
                 PtLighting::default(),
+                &[],
                 step,
                 None,
             );
@@ -1076,7 +1261,18 @@ mod tests {
         let mask: Vec<bool> = (0..64 * 64)
             .map(|i| {
                 let (ro, rd) = camera_ray(inv_view_proj, (i % 64) as f32 + 0.5, (i / 64) as f32 + 0.5, 64.0, 64.0);
-                intersect_scene(&scene, ro, rd, 24.0, false, StudioPreset::StudioLight, Vec3::ONE).is_some()
+                intersect_scene(
+                    &scene,
+                    ro,
+                    rd,
+                    24.0,
+                    false,
+                    StudioPreset::StudioLight,
+                    Vec3::ONE,
+                    0.0,
+                    240.0,
+                )
+                .is_some()
             })
             .collect();
         let cube_pixels = mask.iter().filter(|&&m| m).count();

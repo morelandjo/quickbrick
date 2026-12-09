@@ -29,7 +29,7 @@ use color_picker::{ActiveTool, ColorCatalogUi, ColorPickerState};
 use eframe::egui;
 use eframe::egui_wgpu;
 use gizmo::{GizmoAxis, GizmoMode, GizmoState, build_gizmo_edges, build_gizmo_meshes, pick_gizmo_axis};
-use hud::{ViewAction, ViewportTool, show_tool_rail, show_view_bar};
+use hud::{ViewAction, ViewportTool, WorkspaceMode, show_tool_rail, show_view_bar};
 use library_setup::{LibrarySetup, LoadedLibrary};
 use palette::PaletteState;
 use placement::{GhostPlacement, PlacementCommitError};
@@ -47,9 +47,9 @@ use quickbrick_ldraw::{
 };
 use quickbrick_render::{
     Camera, CameraPreset, ConditionalLineVertex, EdgeVertex, GroundConfig, GroundMode, MeshVertex, PtMaterial,
-    PtMeshInput, PtPlacementInput, PtScene, RenderBackend, RenderInstance,
+    PtMeshInput, PtPlacementInput, PtScene, RenderInstance,
 };
-use render_dialog::RenderDialog;
+use render_dialog::{RenderDialog, RenderSelection, extract_render_meta, inject_render_meta};
 use selection::{SelectionMode, SelectionState, build_obb_highlight_edges};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -73,6 +73,8 @@ enum CameraFit {
 
 /// How often unsaved changes are written to this session's recovery slot.
 const AUTOSAVE_INTERVAL: Duration = Duration::from_secs(15);
+/// Idle time after the last Render Studio settings change before preferences.json is written.
+const PREFS_SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 
 /// A document action that replaces or discards the current model and so must first offer to
 /// save unsaved changes.
@@ -220,12 +222,20 @@ struct PlacementWorld {
     collision: CollisionWorld,
 }
 
+/// Active Move/Rotate gizmo drag on the Render Camera in Render mode.
+struct RenderCamDrag {
+    axis: GizmoAxis,
+    mode: GizmoMode,
+}
+
 struct QuickBrickApp {
     model: Model,
     command_stack: CommandStack,
     selection: SelectionState,
     clipboard: Clipboard,
     gizmo: GizmoState,
+    workspace_mode: WorkspaceMode,
+    render_cam_drag: Option<RenderCamDrag>,
     viewport_tool: ViewportTool,
     window_select_start: Option<egui::Pos2>,
     /// Set when `Esc` cancelled a gizmo drag while the primary button was still held: the rest
@@ -291,8 +301,15 @@ struct QuickBrickApp {
     /// Bumped on every model change; compared with `autosaved_generation` to skip rewriting an
     /// unchanged model.
     edit_generation: u64,
-    /// `edit_generation` last written to this session's slot, or `None` if the slot is empty.
+    /// Bumped on every model change and every render-only edit (Render Camera, lights, Render
+    /// Studio settings saved in the `.mpd`); autosave compares it with `autosaved_generation`.
+    /// Kept separate from `edit_generation`, which also keys geometry/BVH caches that render-only
+    /// edits must not invalidate.
+    doc_generation: u64,
+    /// `doc_generation` last written to this session's slot, or `None` if the slot is empty.
     autosaved_generation: Option<u64>,
+    /// When set, preferences.json is written once this instant passes (debounces slider drags).
+    prefs_save_due: Option<Instant>,
     /// Unsaved sessions of crashed/killed instances found at startup, offered one at a time via a
     /// recovery banner until each is recovered or discarded.
     pending_recovery: Vec<RecoverySnapshot>,
@@ -395,7 +412,7 @@ impl QuickBrickApp {
         app.extra_libraries = prefs.extra_libraries.clone();
         app.library_setup.set_extra_libraries(prefs.extra_libraries);
         app.render_dialog
-            .set_backend(RenderBackend::from_str_lossy(&prefs.render_backend));
+            .apply_preferences(&prefs.render, &prefs.render_backend);
         app.autosave = AutosaveStore::default_user();
         app.color_catalog = color_catalog_cache_path().and_then(|p| PartColorCatalog::load_tsv(&p).ok());
         app.updater.startup_check(cc.egui_ctx.clone());
@@ -427,6 +444,8 @@ impl QuickBrickApp {
             selection: SelectionState::default(),
             clipboard: Clipboard::default(),
             gizmo: GizmoState::default(),
+            workspace_mode: WorkspaceMode::Build,
+            render_cam_drag: None,
             viewport_tool: ViewportTool::Select,
             window_select_start: None,
             suppress_primary_drag: false,
@@ -471,7 +490,9 @@ impl QuickBrickApp {
             autosave: None,
             last_autosave: Instant::now(),
             edit_generation: 0,
+            doc_generation: 0,
             autosaved_generation: None,
+            prefs_save_due: None,
             pending_recovery: Vec::new(),
             prompt: None,
             recovered_from: None,
@@ -481,14 +502,54 @@ impl QuickBrickApp {
         }
     }
 
+    /// Switch between Build mode (model editing) and Render mode (camera/lighting studio).
+    fn set_workspace_mode(&mut self, mode: WorkspaceMode) {
+        if self.workspace_mode == mode {
+            return;
+        }
+        self.workspace_mode = mode;
+        self.render_cam_drag = None;
+        self.gizmo.hovered_axis = None;
+        match mode {
+            WorkspaceMode::Build => {
+                self.render_dialog.dismiss_overlay_image();
+                self.render_dialog.view_locked_to_camera = false;
+                self.status_message = "Build Mode".to_owned();
+            }
+            WorkspaceMode::Render => {
+                if self.gizmo.drag.is_some() {
+                    self.gizmo.cancel_drag(&mut self.model);
+                }
+                self.ghost = None;
+                self.selection.clear();
+                self.window_select_start = None;
+                if matches!(self.viewport_tool, ViewportTool::Paint | ViewportTool::Eyedropper) {
+                    self.viewport_tool = ViewportTool::Select;
+                    self.color_picker.tool = ActiveTool::Select;
+                }
+                self.render_dialog.ensure_camera_initialised(self.camera);
+                self.render_dialog.selected = RenderSelection::Camera;
+                self.status_message =
+                    "Render Mode (bricks locked; Select/Move/Rotate affect Render Camera & Key Light)".to_owned();
+            }
+        }
+        self.rebuild_scene();
+    }
+
     /// Switch the active viewport tool, keeping the colour picker and gizmo mode in sync.
-    fn set_tool(&mut self, tool: ViewportTool) {
+    fn set_tool(&mut self, mut tool: ViewportTool) {
+        if self.workspace_mode == WorkspaceMode::Render
+            && matches!(tool, ViewportTool::Paint | ViewportTool::Eyedropper)
+        {
+            tool = ViewportTool::Select;
+        }
         if self.viewport_tool == tool {
             return;
         }
         if self.gizmo.drag.is_some() {
             self.gizmo.cancel_drag(&mut self.model);
         }
+        self.render_cam_drag = None;
         self.gizmo.hovered_axis = None;
         self.viewport_tool = tool;
         match tool {
@@ -563,6 +624,25 @@ impl QuickBrickApp {
         }
     }
 
+    /// Schedule a preferences write after `PREFS_SAVE_DEBOUNCE` without further changes.
+    fn schedule_preferences_save(&mut self) {
+        self.prefs_save_due = Some(Instant::now() + PREFS_SAVE_DEBOUNCE);
+    }
+
+    /// Write a scheduled preferences save if it is due (or `force`). Returns the time left until
+    /// a pending save is due, so the caller can schedule a repaint.
+    fn flush_preferences_save(&mut self, force: bool) -> Option<Duration> {
+        let due = self.prefs_save_due?;
+        let now = Instant::now();
+        if force || now >= due {
+            self.prefs_save_due = None;
+            self.save_preferences();
+            None
+        } else {
+            Some(due - now)
+        }
+    }
+
     fn save_preferences(&self) {
         let Some(path) = self.preferences_path.as_deref() else {
             return;
@@ -571,6 +651,7 @@ impl QuickBrickApp {
             official_colors_only: self.color_picker.official_only,
             extra_libraries: self.extra_libraries.clone(),
             render_backend: self.render_dialog.backend().as_str().to_owned(),
+            render: self.render_dialog.to_preferences(),
         };
         let _ = preferences::save_preferences(path, &prefs);
     }
@@ -703,6 +784,10 @@ impl QuickBrickApp {
     /// Handle a window close request (title-bar X, Alt+F4, File -> Quit): cancel it and ask
     /// "Save changes?" while there are unsaved edits.
     fn handle_close_request(&mut self, ctx: &egui::Context) {
+        if self.close_now || ctx.input(|i| i.viewport().close_requested()) {
+            // Write any debounced preferences change before the window goes away.
+            self.flush_preferences_save(true);
+        }
         if self.close_now {
             self.close_now = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -807,6 +892,7 @@ impl QuickBrickApp {
         }
         self.placement_world = None;
         self.scene_base_key = None;
+        self.render_dialog.reset_for_new_model();
         self.rebuild_scene();
         self.ground.follow_model_bounds(None);
         self.camera = Camera::default();
@@ -872,7 +958,7 @@ impl QuickBrickApp {
             None => true,
         };
         if moved {
-            self.autosaved_generation = Some(self.edit_generation);
+            self.autosaved_generation = Some(self.doc_generation);
             self.last_autosave = Instant::now();
             snap.remove();
         }
@@ -989,6 +1075,14 @@ impl QuickBrickApp {
                     && let Some((min, max)) = bounds
                 {
                     self.camera.fit_to_bounds(min, max, 16.0 / 10.0);
+                }
+                if let Some(render_state) = extract_render_meta(bytes) {
+                    self.render_dialog.apply_model_render_state(&render_state);
+                } else {
+                    self.render_dialog.reset_for_new_model();
+                    if self.workspace_mode == WorkspaceMode::Render {
+                        self.render_dialog.ensure_camera_initialised(self.camera);
+                    }
                 }
                 let custom_note = if self.custom_parts.is_empty() {
                     String::new()
@@ -1264,15 +1358,37 @@ impl QuickBrickApp {
             edges.extend(build_obb_highlight_edges(&obb, highlight_color));
         }
 
-        // Move / Rotate 3D gizmo overlay when the active tool is Move/Rotate, parts are selected,
-        // and not placing a ghost (#27).
+        // Blender-style 3D Render Camera frustum + 3D Key Light + Point Light markers in Render mode.
+        if self.workspace_mode == WorkspaceMode::Render {
+            if !self.render_dialog.view_locked_to_camera {
+                edges.extend(self.render_dialog.build_camera_frustum_edges());
+            }
+            edges.extend(self.render_dialog.build_key_light_edges(model_bounds));
+            edges.extend(self.render_dialog.build_point_light_edges());
+        }
+
+        // Move / Rotate 3D gizmo overlay: on the selected Render item (Camera or Key Light) in
+        // Render mode, or on selected parts in Build mode (#27).
         let mut overlay_meshes = Vec::new();
-        if self.gizmo_active()
-            && self.ghost.is_none()
-            && let Some(center) = GizmoState::selection_center(&self.model, &self.selection)
-        {
+        let gizmo_center = if self.workspace_mode == WorkspaceMode::Render {
+            if self.gizmo_active() {
+                self.render_dialog.selected_gizmo_center(model_bounds)
+            } else {
+                None
+            }
+        } else if self.gizmo_active() && self.ghost.is_none() {
+            GizmoState::selection_center(&self.model, &self.selection)
+        } else {
+            None
+        };
+        if let Some(center) = gizmo_center {
             let handle_len = self.gizmo_handle_len();
-            let active = self.gizmo.drag.as_ref().map(|d| d.axis).or(self.gizmo.hovered_axis);
+            let active = self
+                .render_cam_drag
+                .as_ref()
+                .map(|d| d.axis)
+                .or_else(|| self.gizmo.drag.as_ref().map(|d| d.axis))
+                .or(self.gizmo.hovered_axis);
             edges.extend(build_gizmo_edges(self.gizmo.mode, center, handle_len, active));
             overlay_meshes = build_gizmo_meshes(self.gizmo.mode, center, handle_len, active);
         }
@@ -1437,6 +1553,14 @@ impl QuickBrickApp {
         self.placement_world = None;
         self.dirty = true;
         self.edit_generation = self.edit_generation.wrapping_add(1);
+        self.doc_generation = self.doc_generation.wrapping_add(1);
+    }
+
+    /// Mark a render-only edit (Render Camera, lights, Render Studio settings) that is saved in
+    /// the `.mpd` but does not change geometry: dirty for save/autosave, caches kept.
+    fn mark_render_changed(&mut self) {
+        self.dirty = true;
+        self.doc_generation = self.doc_generation.wrapping_add(1);
     }
 
     /// Connectivity and collision body bounds of `part`, inferred once per part per session.
@@ -1560,16 +1684,29 @@ impl QuickBrickApp {
         }
         let ndc_x = ((pos.x - rect.left()) / rect.width()) * 2.0 - 1.0;
         let ndc_y = 1.0 - ((pos.y - rect.top()) / rect.height()) * 2.0;
-        let (origin, dir) = self.camera.screen_ray(ndc_x, ndc_y, rect.width() / rect.height());
+        let cam = if self.workspace_mode == WorkspaceMode::Render {
+            self.render_dialog.viewport_camera_for_frame(self.camera, rect)
+        } else {
+            self.camera
+        };
+        let (origin, dir) = cam.screen_ray(ndc_x, ndc_y, rect.width() / rect.height());
         Some(Ray::new(origin, dir))
     }
 
-    /// Gizmo axis under `ray`, if the gizmo is shown (Move/Rotate tool, parts selected, no ghost).
+    /// Gizmo axis under `ray`, if the gizmo is shown (Move/Rotate tool on selected Render item
+    /// in Render mode, or on selected parts in Build mode).
     fn gizmo_axis_under(&self, ray: &Ray) -> Option<GizmoAxis> {
-        if !self.gizmo_active() || self.ghost.is_some() {
+        if !self.gizmo_active() {
             return None;
         }
-        let center = GizmoState::selection_center(&self.model, &self.selection)?;
+        let center = if self.workspace_mode == WorkspaceMode::Render {
+            self.render_dialog.selected_gizmo_center(self.scene_base_bounds)?
+        } else {
+            if self.ghost.is_some() {
+                return None;
+            }
+            GizmoState::selection_center(&self.model, &self.selection)?
+        };
         pick_gizmo_axis(self.gizmo.mode, ray, center, self.gizmo_handle_len())
     }
 
@@ -1776,7 +1913,10 @@ impl QuickBrickApp {
     /// Write the model to `path`, update `loaded_path` + watcher, and clear the dirty/autosave state.
     fn save_to_path(&mut self, path: &Path) {
         let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("model.mpd");
-        let text = save_model_mpd_with_custom_parts(&self.model, name, &self.custom_parts);
+        let mut text = save_model_mpd_with_custom_parts(&self.model, name, &self.custom_parts);
+        if let Some(render_state) = self.render_dialog.export_model_render_state() {
+            text = inject_render_meta(&text, &render_state);
+        }
         match fs::write(path, &text) {
             Ok(()) => {
                 self.loaded_path = Some(path.to_path_buf());
@@ -1814,7 +1954,7 @@ impl QuickBrickApp {
         let decision = decide_autosave(AutosaveInputs {
             dirty: self.dirty,
             model_empty: self.model.is_empty(),
-            generation: self.edit_generation,
+            generation: self.doc_generation,
             written_generation: self.autosaved_generation,
             since_last_write: self.last_autosave.elapsed(),
             interval: AUTOSAVE_INTERVAL,
@@ -1826,11 +1966,17 @@ impl QuickBrickApp {
             AutosaveDecision::WriteNow => {
                 // On failure, retry after a full interval rather than every frame.
                 self.last_autosave = Instant::now();
+                let render_state = self.render_dialog.export_model_render_state();
                 if store
-                    .write(&self.model, &self.custom_parts, self.loaded_path.as_deref())
+                    .write_with_render_state(
+                        &self.model,
+                        &self.custom_parts,
+                        self.loaded_path.as_deref(),
+                        render_state.as_ref(),
+                    )
                     .is_ok()
                 {
-                    self.autosaved_generation = Some(self.edit_generation);
+                    self.autosaved_generation = Some(self.doc_generation);
                     None
                 } else {
                     Some(AUTOSAVE_INTERVAL)
@@ -2055,6 +2201,9 @@ impl eframe::App for QuickBrickApp {
         if let Some(wait) = self.maybe_autosave() {
             ctx.request_repaint_after(wait);
         }
+        if let Some(wait) = self.flush_preferences_save(false) {
+            ctx.request_repaint_after(wait);
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -2125,10 +2274,6 @@ impl eframe::App for QuickBrickApp {
                         ui.close();
                     }
                     ui.separator();
-                    if ui.button("Render Image...").clicked() {
-                        self.render_dialog.open();
-                        ui.close();
-                    }
                     if ui.button("LDraw Library...").clicked() {
                         self.library_setup.open_window();
                         ui.close();
@@ -2294,7 +2439,35 @@ impl eframe::App for QuickBrickApp {
             .default_size(240.0)
             .min_size(200.0)
             .show(ui, |ui| {
-                if self.library.is_none() {
+                if self.workspace_mode == WorkspaceMode::Render {
+                    let default_light_spawn = self
+                        .scene_base_bounds
+                        .map_or(self.camera.target, |(min, max)| (min + max) * 0.5);
+                    let left_act = self.render_dialog.ui_left_panel(ui, default_light_spawn);
+                    if left_act.move_view_to_camera {
+                        self.camera = self.render_dialog.render_camera;
+                        self.render_dialog.view_locked_to_camera = true;
+                        self.render_dialog.dismiss_overlay_image();
+                        self.rebuild_scene();
+                    }
+                    if left_act.move_camera_to_view {
+                        self.render_dialog.move_camera_to_view(self.camera);
+                        self.mark_render_changed();
+                        self.rebuild_scene();
+                    }
+                    if left_act.lights_changed {
+                        self.mark_render_changed();
+                        if matches!(self.render_dialog.selected, RenderSelection::PointLight(_))
+                            && self.viewport_tool != ViewportTool::Move
+                        {
+                            self.set_tool(ViewportTool::Move);
+                        }
+                        self.rebuild_scene();
+                    }
+                    if left_act.started_camera_drag || left_act.selection_changed {
+                        self.rebuild_scene();
+                    }
+                } else if self.library.is_none() {
                     self.library_setup.ui_contents(ui);
                 } else if let Some(picked_part) = self.palette.ui(ui, self.library.as_ref(), &mut self.thumbnails) {
                     self.ghost = Some(GhostPlacement::new(picked_part.clone(), self.grid_mode));
@@ -2303,11 +2476,58 @@ impl eframe::App for QuickBrickApp {
                 }
             });
 
+        let save_stem = self
+            .loaded_path
+            .as_deref()
+            .or(self.imported_source.as_deref())
+            .and_then(Path::file_stem)
+            .and_then(|s| s.to_str())
+            .unwrap_or("render")
+            .to_owned();
+        let save_dir = self
+            .loaded_path
+            .as_deref()
+            .or(self.imported_source.as_deref())
+            .and_then(Path::parent)
+            .map(Path::to_path_buf);
+
         egui::Panel::right("properties")
-            .default_size(260.0)
-            .min_size(240.0)
-            .max_size(320.0)
+            .default_size(280.0)
+            .min_size(250.0)
+            .max_size(340.0)
             .show(ui, |ui| {
+                if self.workspace_mode == WorkspaceMode::Render {
+                    let egui_ctx = ui.ctx().clone();
+                    let render_act = self
+                        .render_dialog
+                        .ui_right_panel(&egui_ctx, ui, &save_stem, save_dir.as_deref());
+                    if render_act.prefs_changed {
+                        // A slider drag changes prefs every frame: debounce the disk write.
+                        self.schedule_preferences_save();
+                        self.mark_render_changed();
+                        self.rebuild_scene();
+                    }
+                    if render_act.lights_changed {
+                        self.mark_render_changed();
+                        self.rebuild_scene();
+                    }
+                    if render_act.start_preview || render_act.start_final_render {
+                        self.camera = self.render_dialog.render_camera;
+                        self.render_dialog.view_locked_to_camera = true;
+                        let inputs = self.pathtrace_inputs();
+                        let is_preview = render_act.start_preview;
+                        let scene_key = self.edit_generation;
+                        self.render_dialog.start_render(
+                            scene_key,
+                            move || inputs.build(),
+                            is_preview,
+                            ui.ctx().clone(),
+                        );
+                        self.rebuild_scene();
+                    }
+                    return;
+                }
+
                 let prev_picker_tool = self.color_picker.tool;
                 let prev_official_only = self.color_picker.official_only;
                 // Parts in the current context: the ghost, else the selection in model order.
@@ -2442,35 +2662,37 @@ impl eframe::App for QuickBrickApp {
         if !typing {
             let cmd_held = ui.input(|i| i.modifiers.command);
             let shift_held_kb = ui.input(|i| i.modifiers.shift);
-            // Model-mutating shortcuts are ignored mid-drag so they cannot interleave with the
-            // gizmo's preview transforms (which are only committed on release).
-            let dragging = self.gizmo.drag.is_some();
+            let in_render_mode = self.workspace_mode == WorkspaceMode::Render;
+            // Model-mutating shortcuts are ignored mid-drag or in Render mode (bricks are locked).
+            let dragging = self.gizmo.drag.is_some() || self.render_cam_drag.is_some();
 
             // Ctrl/Cmd+C/X/V arrive as clipboard events, never as key presses (egui-winit).
-            let clip_actions: Vec<ClipboardAction> =
-                ui.input(|i| i.events.iter().filter_map(clipboard_action).collect());
-            for action in clip_actions {
-                match action {
-                    ClipboardAction::Copy => self.action_copy(ui.ctx()),
-                    ClipboardAction::Cut if !dragging => self.action_cut(ui.ctx()),
-                    ClipboardAction::Paste if !dragging => self.action_paste(),
-                    ClipboardAction::Cut | ClipboardAction::Paste => {}
+            if !in_render_mode {
+                let clip_actions: Vec<ClipboardAction> =
+                    ui.input(|i| i.events.iter().filter_map(clipboard_action).collect());
+                for action in clip_actions {
+                    match action {
+                        ClipboardAction::Copy => self.action_copy(ui.ctx()),
+                        ClipboardAction::Cut if !dragging => self.action_cut(ui.ctx()),
+                        ClipboardAction::Paste if !dragging => self.action_paste(),
+                        ClipboardAction::Cut | ClipboardAction::Paste => {}
+                    }
                 }
             }
 
             if dragging && cmd_held && ui.input(|i| i.key_pressed(egui::Key::Z) || i.key_pressed(egui::Key::Y)) {
                 // Undo/redo mid-drag would fight the preview transforms.
-            } else if cmd_held && ui.input(|i| i.key_pressed(egui::Key::Z)) {
+            } else if !in_render_mode && cmd_held && ui.input(|i| i.key_pressed(egui::Key::Z)) {
                 if shift_held_kb {
                     self.redo();
                 } else {
                     self.undo();
                 }
-            } else if cmd_held && ui.input(|i| i.key_pressed(egui::Key::Y)) {
+            } else if !in_render_mode && cmd_held && ui.input(|i| i.key_pressed(egui::Key::Y)) {
                 self.redo();
-            } else if !dragging && cmd_held && ui.input(|i| i.key_pressed(egui::Key::D)) {
+            } else if !in_render_mode && !dragging && cmd_held && ui.input(|i| i.key_pressed(egui::Key::D)) {
                 self.action_clone();
-            } else if cmd_held && ui.input(|i| i.key_pressed(egui::Key::A)) {
+            } else if !in_render_mode && cmd_held && ui.input(|i| i.key_pressed(egui::Key::A)) {
                 select_all(&self.model, &mut self.selection);
                 self.rebuild_scene();
             } else if !dragging && cmd_held && ui.input(|i| i.key_pressed(egui::Key::N)) {
@@ -2496,11 +2718,30 @@ impl eframe::App for QuickBrickApp {
                     GroundMode::Baseplate => GroundMode::Hidden,
                     GroundMode::Hidden => GroundMode::Grid,
                 };
-            } else if !dragging && ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
+            } else if in_render_mode
+                && !dragging
+                && ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
+            {
+                if self.render_dialog.delete_selected_point_light() {
+                    self.mark_render_changed();
+                    self.rebuild_scene();
+                }
+            } else if !in_render_mode
+                && !dragging
+                && ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
             {
                 self.action_delete();
             } else if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                if self.gizmo.drag.is_some() {
+                if in_render_mode && self.render_dialog.is_showing_overlay_image() {
+                    self.render_dialog.cancel_active_render();
+                    self.render_dialog.dismiss_overlay_image();
+                } else if in_render_mode && self.render_dialog.view_locked_to_camera {
+                    self.render_dialog.view_locked_to_camera = false;
+                    self.rebuild_scene();
+                } else if self.render_cam_drag.is_some() {
+                    self.render_cam_drag = None;
+                    self.rebuild_scene();
+                } else if self.gizmo.drag.is_some() {
                     self.gizmo.cancel_drag(&mut self.model);
                     self.suppress_primary_drag = ui.input(|i| i.pointer.primary_down());
                     self.rebuild_scene();
@@ -2510,6 +2751,9 @@ impl eframe::App for QuickBrickApp {
                     self.refresh_ghost();
                 } else if self.viewport_tool != ViewportTool::Select {
                     self.set_tool(ViewportTool::Select);
+                } else if in_render_mode && self.render_dialog.selected != RenderSelection::None {
+                    self.render_dialog.selected = RenderSelection::None;
+                    self.rebuild_scene();
                 } else if self.selection.len() > 0 {
                     self.selection.clear();
                     self.rebuild_scene();
@@ -2525,15 +2769,17 @@ impl eframe::App for QuickBrickApp {
                 } else {
                     self.set_tool(ViewportTool::Rotate);
                 }
-            } else if ui.input(|i| i.key_pressed(egui::Key::B)) {
+            } else if !in_render_mode && ui.input(|i| i.key_pressed(egui::Key::B)) {
                 self.set_tool(ViewportTool::Paint);
-            } else if ui.input(|i| i.key_pressed(egui::Key::I)) {
+            } else if !in_render_mode && ui.input(|i| i.key_pressed(egui::Key::I)) {
                 self.set_tool(ViewportTool::Eyedropper);
             } else if ui.input(|i| i.key_pressed(egui::Key::F)) {
                 if let Some((min, max)) = self.rebuild_scene() {
                     self.camera.fit_to_bounds(min, max, 16.0 / 10.0);
+                    self.render_dialog.view_locked_to_camera = false;
+                    self.render_dialog.dismiss_overlay_image();
                 }
-            } else if !dragging && self.selection.len() > 0 {
+            } else if !in_render_mode && !dragging && self.selection.len() > 0 {
                 let (h, v) = self.grid_mode.steps();
                 let nudge = if ui.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
                     Some(Vec3::new(h, 0.0, 0.0))
@@ -2602,12 +2848,55 @@ impl eframe::App for QuickBrickApp {
                 }
             }
 
+            // Dragging the Render Camera card from the left Render Scene panel into the viewport
+            // moves the Render Camera freely to follow the pointer.
+            if self.workspace_mode == WorkspaceMode::Render && self.render_dialog.dragging_camera_from_panel {
+                if let Some(pos) = ui.input(|i| i.pointer.latest_pos())
+                    && rect.contains(pos)
+                    && let Some(ray) = self.viewport_ray(pos, rect)
+                {
+                    let model_center = self
+                        .scene_base_bounds
+                        .map_or(Vec3::ZERO, |(min, max)| (min + max) * 0.5);
+                    let dist = (self.camera.eye() - model_center).length().max(120.0);
+                    let target_eye = ray.origin + ray.direction * (dist * 0.65);
+                    let delta = target_eye - self.render_dialog.render_camera.eye();
+                    self.render_dialog.translate_camera(delta);
+                    self.mark_render_changed();
+                    self.rebuild_scene();
+                }
+                if !ui.input(|i| i.pointer.primary_down()) {
+                    self.render_dialog.dragging_camera_from_panel = false;
+                }
+            }
+
             if response.clicked_by(egui::PointerButton::Primary)
                 && let Some(pos) = response.interact_pointer_pos()
                 && rect.width() > 0.0
                 && rect.height() > 0.0
             {
-                if self.ghost.is_some() {
+                if self.workspace_mode == WorkspaceMode::Render {
+                    if let Some(ray) = self.viewport_ray(pos, rect) {
+                        let picked = self.render_dialog.pick_render_item(&ray, self.scene_base_bounds);
+                        if picked != self.render_dialog.selected {
+                            self.render_dialog.selected = picked;
+                            self.rebuild_scene();
+                        }
+                        self.status_message = match picked {
+                            RenderSelection::Camera => "Selected Render Camera (G: move, R: rotate)".to_owned(),
+                            RenderSelection::KeyLight => "Selected Key Light (G: move, R: rotate)".to_owned(),
+                            RenderSelection::PointLight(idx) => {
+                                let name = self
+                                    .render_dialog
+                                    .point_lights
+                                    .get(idx)
+                                    .map_or("Point Light", |l| l.name.as_str());
+                                format!("Selected {name} (G: move, Del: delete)")
+                            }
+                            RenderSelection::None => "Render Mode".to_owned(),
+                        };
+                    }
+                } else if self.ghost.is_some() {
                     self.commit_ghost();
                 } else {
                     let ndc_x = ((pos.x - rect.left()) / rect.width()) * 2.0 - 1.0;
@@ -2689,7 +2978,7 @@ impl eframe::App for QuickBrickApp {
             }
 
             // Highlight the gizmo axis under the cursor while no button is held (#27).
-            if self.gizmo.drag.is_none() && !self.suppress_primary_drag {
+            if self.gizmo.drag.is_none() && self.render_cam_drag.is_none() && !self.suppress_primary_drag {
                 let hovered = if response.hovered() && !ui.input(|i| i.pointer.any_down()) {
                     ui.input(|i| i.pointer.hover_pos())
                         .and_then(|pos| self.viewport_ray(pos, rect))
@@ -2704,8 +2993,8 @@ impl eframe::App for QuickBrickApp {
             }
 
             // Primary drag: a press on a gizmo handle always drags it (#27), even with Shift
-            // held (Shift then selects 45° rotate steps); otherwise Shift window select (#26),
-            // otherwise camera orbit.
+            // held (Shift then selects 45° rotate steps); otherwise Shift window select (#26) in
+            // Build mode, otherwise camera orbit.
             if response.drag_started_by(egui::PointerButton::Primary) {
                 let press_pos = ui
                     .input(|i| i.pointer.press_origin())
@@ -2713,13 +3002,72 @@ impl eframe::App for QuickBrickApp {
                 let press_ray = press_pos.and_then(|pos| self.viewport_ray(pos, rect));
                 let axis = press_ray.as_ref().and_then(|ray| self.gizmo_axis_under(ray));
                 if let (Some(axis), Some(ray)) = (axis, press_ray) {
-                    self.gizmo.begin_drag(&self.model, &self.selection, axis, &ray);
-                } else if shift_held {
+                    if self.workspace_mode == WorkspaceMode::Render {
+                        self.render_cam_drag = Some(RenderCamDrag {
+                            axis,
+                            mode: self.gizmo.mode,
+                        });
+                    } else {
+                        self.gizmo.begin_drag(&self.model, &self.selection, axis, &ray);
+                    }
+                } else if shift_held && self.workspace_mode == WorkspaceMode::Build {
                     self.window_select_start = press_pos;
                 }
             }
 
-            if self.gizmo.drag.is_some() {
+            if let Some(cam_drag) = self.render_cam_drag.as_ref() {
+                if response.drag_stopped() {
+                    self.render_cam_drag = None;
+                    self.mark_render_changed();
+                    if self.render_dialog.selected == RenderSelection::KeyLight {
+                        self.save_preferences();
+                    }
+                    self.rebuild_scene();
+                } else {
+                    let d = response.drag_delta();
+                    let axis_vec = match cam_drag.axis {
+                        GizmoAxis::X => Vec3::X,
+                        GizmoAxis::Y => Vec3::Y,
+                        GizmoAxis::Z => Vec3::Z,
+                    };
+                    match cam_drag.mode {
+                        GizmoMode::Move => {
+                            // Project the 3D axis onto screen space so dragging along the visible
+                            // handle moves the selected Render item (Camera or Key Light) freely.
+                            let aspect = rect.width() / rect.height().max(1.0);
+                            let vp = self.camera.view_proj(aspect);
+                            let origin = self
+                                .render_dialog
+                                .selected_gizmo_center(self.scene_base_bounds)
+                                .unwrap_or_else(|| self.render_dialog.render_camera.eye());
+                            let p0 = vp.project_point3(origin);
+                            let p1 = vp.project_point3(origin + axis_vec * 20.0);
+                            let screen_dir = egui::Vec2::new(
+                                (p1.x - p0.x) * rect.width() * 0.5,
+                                -(p1.y - p0.y) * rect.height() * 0.5,
+                            );
+                            let len = screen_dir.length();
+                            let step = if len > 1e-3 {
+                                d.dot(screen_dir / len) * (self.camera.distance * 0.0022)
+                            } else {
+                                (d.x - d.y) * (self.camera.distance * 0.002)
+                            };
+                            if step.abs() > 1e-4 {
+                                self.render_dialog
+                                    .translate_selected(axis_vec * step, self.scene_base_bounds);
+                                self.rebuild_scene();
+                            }
+                        }
+                        GizmoMode::Rotate => {
+                            let angle = (d.x - d.y) * 0.008;
+                            if angle.abs() > 1e-5 {
+                                self.render_dialog.rotate_selected(axis_vec, angle);
+                                self.rebuild_scene();
+                            }
+                        }
+                    }
+                }
+            } else if self.gizmo.drag.is_some() {
                 if response.drag_stopped() {
                     if let Ok(true) = self.gizmo.finish_drag(&mut self.model, &mut self.command_stack) {
                         self.mark_model_changed();
@@ -2770,17 +3118,38 @@ impl eframe::App for QuickBrickApp {
             } else if response.dragged_by(egui::PointerButton::Primary) && !self.suppress_primary_drag {
                 let d = response.drag_delta();
                 self.camera.orbit(-d.x * 0.008, d.y * 0.008);
+                if self.workspace_mode == WorkspaceMode::Render
+                    && (self.render_dialog.view_locked_to_camera || self.render_dialog.is_showing_overlay_image())
+                {
+                    self.render_dialog.view_locked_to_camera = false;
+                    self.render_dialog.dismiss_overlay_image();
+                    self.rebuild_scene();
+                }
             }
             if response.dragged_by(egui::PointerButton::Secondary) || response.dragged_by(egui::PointerButton::Middle) {
                 let d = response.drag_delta();
                 let scale = self.camera.distance * 0.002;
                 self.camera.pan(-d.x * scale, d.y * scale);
+                if self.workspace_mode == WorkspaceMode::Render
+                    && (self.render_dialog.view_locked_to_camera || self.render_dialog.is_showing_overlay_image())
+                {
+                    self.render_dialog.view_locked_to_camera = false;
+                    self.render_dialog.dismiss_overlay_image();
+                    self.rebuild_scene();
+                }
             }
             if response.hovered() {
                 let scroll = ui.input(|i| i.smooth_scroll_delta.y);
                 if scroll.abs() > 0.1 {
                     let factor = (1.0 - scroll * 0.002).clamp(0.5, 2.0);
                     self.camera.zoom(factor);
+                    if self.workspace_mode == WorkspaceMode::Render
+                        && (self.render_dialog.view_locked_to_camera || self.render_dialog.is_showing_overlay_image())
+                    {
+                        self.render_dialog.view_locked_to_camera = false;
+                        self.render_dialog.dismiss_overlay_image();
+                        self.rebuild_scene();
+                    }
                 }
             }
 
@@ -2788,10 +3157,15 @@ impl eframe::App for QuickBrickApp {
             let width = ((rect.width() * ppp).round() as u32).max(1);
             let height = ((rect.height() * ppp).round() as u32).max(1);
 
+            let viewport_cam = if self.workspace_mode == WorkspaceMode::Render {
+                self.render_dialog.viewport_camera_for_frame(self.camera, rect)
+            } else {
+                self.camera
+            };
             let cb = egui_wgpu::Callback::new_paint_callback(
                 rect,
                 ViewportCallback {
-                    camera: self.camera,
+                    camera: viewport_cam,
                     ground: self.ground,
                     stud_lod: self.stud_lod,
                     scene: Arc::clone(&self.scene),
@@ -2826,8 +3200,24 @@ impl eframe::App for QuickBrickApp {
                 painter.galley(badge_pos + egui::Vec2::new(6.0, 3.0), galley, egui::Color32::WHITE);
             }
 
-            // Translucent Blender-style Tool rail (left edge, with Select mode pullout) & View bar (bottom left).
-            let (clicked_tool, clicked_sel) = show_tool_rail(ui.ctx(), rect, self.viewport_tool, self.selection.mode);
+            // Render Mode viewport overlay: Blender-style aspect-ratio passepartout, 3D key-light
+            // direction indicator, and live Preview/Render image overlay inside the camera frame.
+            if self.workspace_mode == WorkspaceMode::Render {
+                self.render_dialog
+                    .draw_viewport_overlay(ui.ctx(), rect, &viewport_cam, self.scene_base_bounds);
+            }
+
+            // Translucent Blender-style Tool rail (Build/Render mode switcher + tools) & View bar.
+            let (clicked_mode, clicked_tool, clicked_sel) = show_tool_rail(
+                ui.ctx(),
+                rect,
+                self.workspace_mode,
+                self.viewport_tool,
+                self.selection.mode,
+            );
+            if let Some(mode) = clicked_mode {
+                self.set_workspace_mode(mode);
+            }
             if let Some(tool) = clicked_tool {
                 self.set_tool(tool);
             }
@@ -2858,29 +3248,6 @@ impl eframe::App for QuickBrickApp {
         // Floating dialogs drawn after the viewport HUD so they always sit in front of the
         // Tool rail and View bar.
         self.library_setup.ui_window(ui.ctx());
-        let save_stem = self
-            .loaded_path
-            .as_deref()
-            .or(self.imported_source.as_deref())
-            .and_then(Path::file_stem)
-            .and_then(|s| s.to_str())
-            .unwrap_or("render")
-            .to_owned();
-        let save_dir = self
-            .loaded_path
-            .as_deref()
-            .or(self.imported_source.as_deref())
-            .and_then(Path::parent)
-            .map(Path::to_path_buf);
-        let render_action = self.render_dialog.ui_window(ui.ctx(), &save_stem, save_dir.as_deref());
-        if render_action.backend_changed {
-            self.save_preferences();
-        }
-        if render_action.start_render {
-            let inputs = self.pathtrace_inputs();
-            self.render_dialog
-                .start_render(move || inputs.build(), self.camera, ui.ctx().clone());
-        }
         if let Some(extras) = self.library_setup.take_extra_libraries_changed() {
             self.extra_libraries = extras;
             self.save_preferences();
@@ -3147,6 +3514,49 @@ mod tests {
     /// Make the next `maybe_autosave` due now.
     fn autosave_due(app: &mut QuickBrickApp) {
         app.last_autosave = Instant::now().checked_sub(AUTOSAVE_INTERVAL * 2).unwrap();
+    }
+
+    #[test]
+    fn render_only_edit_is_autosaved_without_invalidating_scene_caches() {
+        let dir = std::env::temp_dir().join(format!("quickbrick-app-render-edit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut app = app_with_store(&dir, "render-edit");
+        add_brick(&mut app);
+        autosave_due(&mut app);
+        assert_eq!(app.maybe_autosave(), None);
+        let written = app.autosaved_generation;
+
+        let edit_generation = app.edit_generation;
+        app.mark_render_changed();
+        assert_eq!(app.edit_generation, edit_generation, "geometry/BVH caches stay valid");
+        assert!(app.dirty);
+        assert_ne!(Some(app.doc_generation), written, "autosave sees the render-only edit");
+        autosave_due(&mut app);
+        assert_eq!(app.maybe_autosave(), None);
+        assert_eq!(app.autosaved_generation, Some(app.doc_generation));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preferences_save_is_debounced() {
+        let dir = std::env::temp_dir().join(format!("quickbrick-app-prefs-debounce-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let prefs_path = dir.join("preferences.json");
+        let mut app = app_with_store(&dir, "prefs");
+        app.preferences_path = Some(prefs_path.clone());
+
+        app.schedule_preferences_save();
+        let wait = app.flush_preferences_save(false);
+        assert!(wait.is_some_and(|w| w <= PREFS_SAVE_DEBOUNCE));
+        assert!(!prefs_path.exists(), "no write while the drag is still active");
+
+        app.prefs_save_due = Some(Instant::now().checked_sub(Duration::from_millis(1)).unwrap());
+        assert_eq!(app.flush_preferences_save(false), None);
+        assert!(prefs_path.exists());
+        assert!(app.prefs_save_due.is_none());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

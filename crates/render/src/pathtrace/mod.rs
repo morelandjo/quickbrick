@@ -4,6 +4,7 @@
 pub mod bvh;
 pub mod cpu;
 pub mod gpu;
+pub mod hdri;
 
 use crate::camera::Camera;
 use crate::harness::{RenderError, encode_png};
@@ -11,7 +12,9 @@ pub use bvh::PtMaterial;
 use bvh::{BvhNode, PtInstance, PtTriangle, build_blas, build_tlas, transform_aabb};
 use cpu::CpuPathTracer;
 use gpu::GpuPathTracer;
+pub use hdri::{HdriError, MAX_FLOOR_TEXTURE_FILE_BYTES, MAX_HDRI_FILE_BYTES, PtEnvMap, PtFloorTexture};
 use quickbrick_core::{Affine3A, Vec3};
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
@@ -63,22 +66,34 @@ impl RenderBackend {
     }
 }
 
-/// Studio lighting and cyclorama floor preset.
+/// Studio lighting rig preset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StudioPreset {
     #[default]
     StudioLight,
     StudioDark,
     StudioWarm,
+    ThreePoint,
+    OutdoorDaylight,
 }
 
 impl StudioPreset {
+    pub const ALL: [Self; 5] = [
+        Self::StudioLight,
+        Self::StudioDark,
+        Self::StudioWarm,
+        Self::ThreePoint,
+        Self::OutdoorDaylight,
+    ];
+
     #[must_use]
     pub const fn as_u32(self) -> u32 {
         match self {
             Self::StudioLight => 0,
             Self::StudioDark => 1,
             Self::StudioWarm => 2,
+            Self::ThreePoint => 3,
+            Self::OutdoorDaylight => 4,
         }
     }
 
@@ -88,6 +103,30 @@ impl StudioPreset {
             Self::StudioLight => "Studio Light",
             Self::StudioDark => "Studio Dark",
             Self::StudioWarm => "Warm Key",
+            Self::ThreePoint => "Three-Point Rig",
+            Self::OutdoorDaylight => "Outdoor Daylight",
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::StudioLight => "light",
+            Self::StudioDark => "dark",
+            Self::StudioWarm => "warm",
+            Self::ThreePoint => "three_point",
+            Self::OutdoorDaylight => "daylight",
+        }
+    }
+
+    #[must_use]
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "dark" => Self::StudioDark,
+            "warm" => Self::StudioWarm,
+            "three_point" | "three-point" | "3point" => Self::ThreePoint,
+            "daylight" | "outdoor" | "sun" => Self::OutdoorDaylight,
+            _ => Self::StudioLight,
         }
     }
 
@@ -98,6 +137,8 @@ impl StudioPreset {
             Self::StudioLight => [225, 228, 233],
             Self::StudioDark => [32, 37, 46],
             Self::StudioWarm => [222, 212, 198],
+            Self::ThreePoint => [48, 54, 66],
+            Self::OutdoorDaylight => [206, 222, 240],
         }
     }
 }
@@ -110,16 +151,19 @@ pub enum BackgroundMode {
     Cyclorama,
     /// Flat static `background_color` behind the model (no studio floor, exact `#RRGGBB` fill).
     SolidColor,
+    /// Visible environment dome or loaded HDRI behind the model (with optional studio floor).
+    Environment,
 }
 
 impl BackgroundMode {
-    pub const ALL: [Self; 2] = [Self::Cyclorama, Self::SolidColor];
+    pub const ALL: [Self; 3] = [Self::Cyclorama, Self::SolidColor, Self::Environment];
 
     #[must_use]
     pub const fn as_u32(self) -> u32 {
         match self {
             Self::Cyclorama => 0,
             Self::SolidColor => 1,
+            Self::Environment => 2,
         }
     }
 
@@ -128,6 +172,25 @@ impl BackgroundMode {
         match self {
             Self::Cyclorama => "Cyclorama",
             Self::SolidColor => "Static Color",
+            Self::Environment => "Environment / HDRI",
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cyclorama => "cyclorama",
+            Self::SolidColor => "solid",
+            Self::Environment => "environment",
+        }
+    }
+
+    #[must_use]
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "solid" | "static" => Self::SolidColor,
+            "environment" | "env" | "hdri" => Self::Environment,
+            _ => Self::Cyclorama,
         }
     }
 }
@@ -157,12 +220,21 @@ pub struct PtLighting {
     pub key_intensity: f32,
     /// Horizontal angle of the key light in degrees (`0..=360`).
     pub key_azimuth_deg: f32,
-    /// Vertical elevation of the key light above the horizon in degrees (`10..=85`).
+    /// Vertical elevation of the key light above the horizon in degrees (`0..=89`).
     pub key_elevation_deg: f32,
     /// Angular softness radius of the key light (`0.0` = sharp sun, `0.25` = soft studio softbox).
     pub shadow_softness: f32,
-    /// Multiplier on the surrounding studio dome / fill environment (`0.0..=2.0`).
+    /// Artistic shadow contrast (`0.0` = pure physical, `1.0` = suppress ambient fill inside occluded
+    /// key-light shadows for crisp, dark dramatic shadows even in bright studios).
+    pub shadow_contrast: f32,
+    /// Multiplier on the surrounding studio dome / HDRI environment (`0.0..=2.0`).
     pub env_intensity: f32,
+    /// Strength of procedural brick micro-bevels and seam darkening (`0.0` = off, `0.45` = default, `1.0` = strong).
+    pub brick_seams: f32,
+    /// Horizontal rotation of a loaded equirectangular HDRI environment in degrees (`0..=360`).
+    pub hdri_rotation_deg: f32,
+    /// World-space tile size in LDU for a custom floor texture (`20..=2000`, default `240` = 12 studs).
+    pub floor_tile_ldu: f32,
 }
 
 impl Default for PtLighting {
@@ -172,8 +244,12 @@ impl Default for PtLighting {
             key_intensity: 1.0,
             key_azimuth_deg: 38.0,
             key_elevation_deg: 50.0,
-            shadow_softness: 0.18,
+            shadow_softness: 0.08,
+            shadow_contrast: 0.0,
             env_intensity: 0.85,
+            brick_seams: 0.45,
+            hdri_rotation_deg: 0.0,
+            floor_tile_ldu: 240.0,
         }
     }
 }
@@ -183,7 +259,7 @@ impl PtLighting {
     #[must_use]
     pub fn key_direction(self) -> Vec3 {
         let az = self.key_azimuth_deg.to_radians();
-        let el = self.key_elevation_deg.clamp(5.0, 89.0).to_radians();
+        let el = self.key_elevation_deg.clamp(0.0, 89.0).to_radians();
         let cos_el = el.cos();
         Vec3::new(az.sin() * cos_el, -el.sin(), -az.cos() * cos_el).normalize_or_zero()
     }
@@ -195,8 +271,36 @@ impl PtLighting {
     }
 }
 
-/// Render parameters for an offline or progressive photoreal render.
+/// Maximum number of local point lights evaluated per render (fits comfortably in the GPU uniform
+/// buffer without adding extra storage bindings beyond WebGPU's default limit of 8).
+pub const MAX_PT_POINT_LIGHTS: usize = 32;
+
+/// Local omnidirectional point/spherical light source (e.g., torch, lantern, interior window glow).
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PtPointLight {
+    /// World-space position in LDraw LDU coordinates (`-Y` is up).
+    pub position: [f32; 3],
+    /// sRGB colour tint of the emitted light.
+    pub color: [u8; 3],
+    /// Luminous power multiplier (`1.0` brightly illuminates roughly a 100 LDU / 5-stud radius).
+    pub intensity: f32,
+    /// Emitting bulb radius in LDU (clamped to `0.5..=100.0`); larger values cast softer local shadows.
+    pub radius: f32,
+}
+
+impl Default for PtPointLight {
+    fn default() -> Self {
+        Self {
+            position: [0.0, -40.0, 0.0],
+            color: [255, 198, 122],
+            intensity: 8.0,
+            radius: 6.0,
+        }
+    }
+}
+
+/// Render parameters for an offline or progressive photoreal render.
+#[derive(Debug, Clone, PartialEq)]
 pub struct PtConfig {
     pub width: u32,
     pub height: u32,
@@ -209,6 +313,8 @@ pub struct PtConfig {
     pub floor_y: f32,
     pub backend: RenderBackend,
     pub lighting: PtLighting,
+    /// Optional local point lights (up to [`MAX_PT_POINT_LIGHTS`] evaluated per render).
+    pub point_lights: Vec<PtPointLight>,
 }
 
 impl Default for PtConfig {
@@ -225,6 +331,7 @@ impl Default for PtConfig {
             floor_y: 24.0,
             backend: RenderBackend::Auto,
             lighting: PtLighting::default(),
+            point_lights: Vec::new(),
         }
     }
 }
@@ -253,6 +360,10 @@ pub struct PtScene {
     pub materials: Vec<PtMaterial>,
     pub bounds: Option<(Vec3, Vec3)>,
     pub bvh_build_time: Duration,
+    /// Optional equirectangular HDRI environment map (`.hdr`, `.exr`, `.png`, `.jpg`).
+    pub env_map: Option<Arc<PtEnvMap>>,
+    /// Optional tiled albedo texture mapped onto the studio floor plane.
+    pub floor_texture: Option<Arc<PtFloorTexture>>,
 }
 
 impl PtScene {
@@ -311,7 +422,23 @@ impl PtScene {
             materials,
             bounds: scene_bounds,
             bvh_build_time: start.elapsed(),
+            env_map: None,
+            floor_texture: None,
         }
+    }
+
+    /// Attach or replace an equirectangular HDRI environment map on this scene.
+    #[must_use]
+    pub fn with_env_map(mut self, env_map: Option<Arc<PtEnvMap>>) -> Self {
+        self.env_map = env_map;
+        self
+    }
+
+    /// Attach or replace a tiled floor albedo texture on this scene.
+    #[must_use]
+    pub fn with_floor_texture(mut self, floor_texture: Option<Arc<PtFloorTexture>>) -> Self {
+        self.floor_texture = floor_texture;
+        self
     }
 }
 
@@ -490,6 +617,32 @@ impl PtSession {
     }
 
     #[must_use]
+    pub const fn dimensions(&self) -> (u32, u32) {
+        (self.config.width, self.config.height)
+    }
+
+    /// Reuse the already-uploaded GPU/CPU buffers for a new camera pose or lighting/background
+    /// config at the same `(width, height)`. Resets sample accumulation to 0 without re-uploading
+    /// the BVH. Returns `false` if dimensions or backend changed and a new session is required.
+    pub fn reset_view_and_config(&mut self, camera: &Camera, config: PtConfig) -> bool {
+        if config.width != self.config.width
+            || config.height != self.config.height
+            || config.backend != self.config.backend
+        {
+            return false;
+        }
+        let aspect = (config.width.max(1) as f32) / (config.height.max(1) as f32);
+        self.inv_view_proj = camera.view_proj(aspect).inverse();
+        let new_samples = config.samples;
+        self.config = config;
+        match &mut self.inner {
+            SessionInner::GpuHighPerf(g) | SessionInner::GpuLowPower(g) => g.reset_samples(new_samples),
+            SessionInner::Cpu(c) => c.reset_samples(),
+        }
+        true
+    }
+
+    #[must_use]
     pub fn samples_done(&self) -> u32 {
         match &self.inner {
             SessionInner::GpuHighPerf(g) | SessionInner::GpuLowPower(g) => g.samples_done(),
@@ -514,6 +667,7 @@ impl PtSession {
                     self.config.floor_y,
                     self.config.show_floor,
                     self.config.lighting,
+                    &self.config.point_lights,
                     batch_samples,
                 )
                 .unwrap_or(0),
@@ -527,6 +681,7 @@ impl PtSession {
                 self.config.floor_y,
                 self.config.show_floor,
                 self.config.lighting,
+                &self.config.point_lights,
                 batch_samples,
                 cancel,
             ),
@@ -547,12 +702,13 @@ impl PtSession {
 /// Automatically falls back `discrete GPU -> integrated GPU -> CPU` if a GPU error occurs during
 /// initialisation or readback.
 pub fn render_to_rgba8(scene: &PtScene, camera: &Camera, config: PtConfig) -> Result<(Vec<u8>, PtStats), RenderError> {
+    let (width, height, target_samples) = (config.width, config.height, config.samples.max(1));
     let mut session = PtSession::new(scene, camera, config)?;
     let start = Instant::now();
     loop {
         // Run in small batches (4 samples on GPU, 2 on CPU) so GPUs never hit OS TDR timeouts.
         let batch = if session.is_gpu() { 4 } else { 2 };
-        let mut remaining = config.samples.max(1);
+        let mut remaining = target_samples;
         while remaining > 0 {
             let step = remaining.min(batch);
             session.step_samples(scene, step, None);
@@ -564,8 +720,8 @@ pub fn render_to_rgba8(scene: &PtScene, camera: &Camera, config: PtConfig) -> Re
                     backend_used: session.backend_used(),
                     adapter_name: session.adapter_name().map(str::to_owned),
                     fallback_reason: session.fallback_reason().map(str::to_owned),
-                    width: config.width,
-                    height: config.height,
+                    width,
+                    height,
                     samples: session.samples_done(),
                     instances: scene.instances.len(),
                     unique_triangles: scene.triangles.len(),
@@ -585,8 +741,9 @@ pub fn render_to_rgba8(scene: &PtScene, camera: &Camera, config: PtConfig) -> Re
 
 /// Render `scene` offline directly to encoded PNG bytes plus timing statistics.
 pub fn render_to_png(scene: &PtScene, camera: &Camera, config: PtConfig) -> Result<(Vec<u8>, PtStats), RenderError> {
+    let (width, height) = (config.width, config.height);
     let (rgba, stats) = render_to_rgba8(scene, camera, config)?;
-    let png_bytes = encode_png(config.width, config.height, &rgba)?;
+    let png_bytes = encode_png(width, height, &rgba)?;
     Ok((png_bytes, stats))
 }
 
@@ -701,7 +858,7 @@ mod tests {
             backend: RenderBackend::Cpu,
             ..PtConfig::default()
         };
-        let (png_cpu, stats_cpu) = render_to_png(&scene, &camera, cfg_cpu).unwrap();
+        let (png_cpu, stats_cpu) = render_to_png(&scene, &camera, cfg_cpu.clone()).unwrap();
         assert_eq!(stats_cpu.backend_used, "cpu");
         assert!(png_cpu.starts_with(b"\x89PNG\r\n\x1a\n"));
 
@@ -763,5 +920,143 @@ mod tests {
         }
         assert_eq!(session.backend_used(), "cpu");
         assert!(!session.fallback_on_error(&scene, &simulated));
+    }
+
+    #[test]
+    fn point_light_illuminates_dark_scene() {
+        let scene = PtScene::build(
+            &[unit_cube_mesh()],
+            vec![PtMaterial::from_rgba_and_finish(
+                [0.85, 0.85, 0.85, 1.0],
+                Some(&ColorFinish::Solid),
+                0,
+            )],
+            &[PtPlacementInput {
+                mesh_index: 0,
+                material_index: 0,
+                transform: Affine3A::IDENTITY,
+            }],
+        );
+        let mut camera = Camera::default();
+        camera.set_preset(CameraPreset::Isometric);
+        camera.fit_to_bounds(Vec3::new(-10.0, 0.0, -10.0), Vec3::new(10.0, 24.0, 10.0), 1.0);
+
+        let dark_lighting = PtLighting {
+            key_intensity: 0.0,
+            env_intensity: 0.0,
+            ..PtLighting::default()
+        };
+        let dark_cfg = PtConfig {
+            width: 32,
+            height: 32,
+            samples: 4,
+            max_bounces: 2,
+            show_floor: true,
+            floor_y: 24.0,
+            backend: RenderBackend::Cpu,
+            lighting: dark_lighting,
+            point_lights: Vec::new(),
+            ..PtConfig::default()
+        };
+        let (dark_rgba, _) = render_to_rgba8(&scene, &camera, dark_cfg.clone()).unwrap();
+        let dark_sum: u64 = dark_rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| u64::from(p[0]) + u64::from(p[1]) + u64::from(p[2]))
+            .sum();
+
+        let lit_cfg = PtConfig {
+            point_lights: vec![PtPointLight {
+                position: [25.0, -30.0, -25.0],
+                color: [255, 190, 100],
+                intensity: 12.0,
+                radius: 4.0,
+            }],
+            ..dark_cfg
+        };
+        let (lit_rgba, _) = render_to_rgba8(&scene, &camera, lit_cfg).unwrap();
+        let lit_sum: u64 = lit_rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| u64::from(p[0]) + u64::from(p[1]) + u64::from(p[2]))
+            .sum();
+        assert!(
+            lit_sum > dark_sum + 5000,
+            "point light should brighten a dark scene (dark_sum={dark_sum}, lit_sum={lit_sum})"
+        );
+    }
+
+    #[test]
+    fn point_light_below_floor_does_not_light_through_it() {
+        let scene = PtScene::build(
+            &[unit_cube_mesh()],
+            vec![PtMaterial::from_rgba_and_finish(
+                [0.85, 0.85, 0.85, 1.0],
+                Some(&ColorFinish::Solid),
+                0,
+            )],
+            &[PtPlacementInput {
+                mesh_index: 0,
+                material_index: 0,
+                transform: Affine3A::IDENTITY,
+            }],
+        );
+        let mut camera = Camera::default();
+        camera.set_preset(CameraPreset::Isometric);
+        camera.fit_to_bounds(Vec3::new(-10.0, 0.0, -10.0), Vec3::new(10.0, 24.0, 10.0), 1.0);
+        let sum = |rgba: &[u8]| -> u64 {
+            rgba.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|p| u64::from(p[0]) + u64::from(p[1]) + u64::from(p[2]))
+                .sum()
+        };
+
+        for backend in [RenderBackend::Cpu, RenderBackend::Gpu] {
+            let dark_cfg = PtConfig {
+                width: 32,
+                height: 32,
+                samples: 4,
+                max_bounces: 2,
+                show_floor: true,
+                floor_y: 24.0,
+                backend,
+                lighting: PtLighting {
+                    key_intensity: 0.0,
+                    env_intensity: 0.0,
+                    ..PtLighting::default()
+                },
+                point_lights: Vec::new(),
+                ..PtConfig::default()
+            };
+            let Ok((dark_rgba, stats)) = render_to_rgba8(&scene, &camera, dark_cfg.clone()) else {
+                assert_eq!(backend, RenderBackend::Gpu, "CPU render must succeed");
+                eprintln!("no GPU adapter: GPU half of the below-floor point-light test skipped");
+                continue;
+            };
+            if backend == RenderBackend::Gpu && stats.backend_used == "cpu" {
+                eprintln!("GPU fell back to CPU: GPU half of the below-floor point-light test skipped");
+                continue;
+            }
+            // Entire bulb below the floor plane (LDraw +Y is down), beside the brick so its side
+            // faces would see it if the floor did not block it.
+            let below_cfg = PtConfig {
+                point_lights: vec![PtPointLight {
+                    position: [40.0, 50.0, 40.0],
+                    color: [255, 255, 255],
+                    intensity: 40.0,
+                    radius: 4.0,
+                }],
+                ..dark_cfg
+            };
+            let (below_rgba, _) = render_to_rgba8(&scene, &camera, below_cfg).unwrap();
+            let (dark_sum, below_sum) = (sum(&dark_rgba), sum(&below_rgba));
+            assert!(
+                below_sum <= dark_sum + 500,
+                "{backend:?}: light below the floor must not light the scene (dark={dark_sum}, below={below_sum})"
+            );
+        }
     }
 }

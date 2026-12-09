@@ -193,11 +193,26 @@ impl AutosaveStore {
     /// Custom parts that `model` places (and their nested sub-files) are embedded from
     /// `custom_parts` as `0 FILE` blocks, so recovering the slot restores their geometry.
     pub fn write(&self, model: &Model, custom_parts: &CustomParts, source_path: Option<&Path>) -> io::Result<()> {
+        self.write_with_render_state(model, custom_parts, source_path, None)
+    }
+
+    /// Same as [`Self::write`], optionally embedding a `0 !QUICKBRICK RENDER` header so crash
+    /// recovery also restores the Render Camera pose and lighting settings.
+    pub fn write_with_render_state(
+        &self,
+        model: &Model,
+        custom_parts: &CustomParts,
+        source_path: Option<&Path>,
+        render_state: Option<&crate::render_dialog::ModelRenderState>,
+    ) -> io::Result<()> {
         let model_name = source_path
             .and_then(|p| p.file_name())
             .and_then(|s| s.to_str())
             .unwrap_or("untitled.mpd");
-        let mpd_text = save_model_mpd_with_custom_parts(model, model_name, custom_parts);
+        let mut mpd_text = save_model_mpd_with_custom_parts(model, model_name, custom_parts);
+        if let Some(state) = render_state {
+            mpd_text = crate::render_dialog::inject_render_meta(&mpd_text, state);
+        }
         let saved_unix_secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let meta = AutosaveMeta {
             source_path: source_path.map(Path::to_path_buf),

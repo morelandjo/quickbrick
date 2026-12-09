@@ -6,13 +6,14 @@ use quickbrick_ldraw::{
     flatten_part_with_lod, locate_library, normalise_part_key, open_any_model_bytes,
 };
 use quickbrick_render::{
-    BackgroundMode, Camera, CameraPreset, PtConfig, PtLighting, PtMaterial, PtMeshInput, PtPlacementInput, PtScene,
-    RenderBackend, StudioPreset, render_to_png,
+    BackgroundMode, Camera, CameraPreset, PtConfig, PtEnvMap, PtLighting, PtMaterial, PtMeshInput, PtPlacementInput,
+    PtScene, RenderBackend, StudioPreset, render_to_png,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Instant;
 
 const RENDER_USAGE: &str = "\
@@ -25,15 +26,18 @@ OPTIONS:
     --samples <N>           Samples per pixel (default: 64)
     --bounces <N>           Max path bounces (default: 5)
     --backend <MODE>        auto | gpu | igpu | cpu (default: auto)
-    --studio <PRESET>       light | dark | warm (default: light)
-    --background <MODE>     cyclorama | solid (default: cyclorama)
+    --studio <PRESET>       light | dark | warm | three_point | daylight (default: light)
+    --background <MODE>     cyclorama | solid | environment (default: cyclorama)
     --bg-color <HEX>        Background sRGB hex colour, e.g. #E1E4E9 or #1E242E
     --exposure <EV>         Exposure compensation in EV, e.g. -0.5 or 0.5 (default: 0.0)
     --key-strength <F>      Key light multiplier (default: 1.0)
     --light-angle <DEG>     Key light horizontal azimuth in degrees (default: 38)
     --light-height <DEG>    Key light elevation in degrees (default: 50)
-    --shadow-softness <F>   Key light angular softness 0.0..0.5 (default: 0.18)
+    --shadow-softness <F>   Key light angular softness 0.0..0.5 (default: 0.08)
     --ambient <F>           Studio environment / fill multiplier (default: 0.85)
+    --brick-seams <F>       Brick micro-bevel & seam darkening 0.0..1.0 (default: 0.45)
+    --hdri <PATH>           Equirectangular environment map (.hdr, .exr, .png, .jpg; max 512 MiB)
+    --hdri-rotation <DEG>   Horizontal rotation of the loaded HDRI in degrees (default: 0)
     --no-floor              Disable the studio floor plane
     --library <PATH>        Path to an LDraw library directory or complete.zip
 ";
@@ -51,6 +55,7 @@ struct RenderCliArgs {
     background_color: [u8; 3],
     floor: bool,
     lighting: PtLighting,
+    hdri: Option<PathBuf>,
     library: Option<PathBuf>,
 }
 
@@ -134,7 +139,17 @@ pub(crate) fn run_render(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let scene = PtScene::build(&meshes, materials, &placements);
+    let env_map = match &parsed.hdri {
+        Some(path) => match PtEnvMap::load_hdr_file(path) {
+            Ok(env) => Some(Arc::new(env)),
+            Err(err) => {
+                eprintln!("quickbrick-cli render: failed to load HDRI {}: {err}", path.display());
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
+    let scene = PtScene::build(&meshes, materials, &placements).with_env_map(env_map);
     let aspect = (parsed.width.max(1) as f32) / (parsed.height.max(1) as f32);
     let mut camera = Camera::default();
     let floor_y = if let Some((min, max)) = scene.bounds {
@@ -157,6 +172,7 @@ pub(crate) fn run_render(args: &[String]) -> ExitCode {
         floor_y,
         backend: parsed.backend,
         lighting: parsed.lighting,
+        point_lights: Vec::new(),
     };
 
     let (png_bytes, stats) = match render_to_png(&scene, &camera, config) {
@@ -313,6 +329,7 @@ fn parse_args(args: &[String]) -> Result<Option<RenderCliArgs>, String> {
     let mut background_color: Option<[u8; 3]> = None;
     let mut floor = true;
     let mut lighting = PtLighting::default();
+    let mut hdri: Option<PathBuf> = None;
     let mut library: Option<PathBuf> = None;
 
     let mut i = 0;
@@ -348,21 +365,36 @@ fn parse_args(args: &[String]) -> Result<Option<RenderCliArgs>, String> {
             }
             "--studio" => {
                 i += 1;
-                let val = args.get(i).ok_or("--studio requires a value (light|dark|warm)")?;
+                let val = args
+                    .get(i)
+                    .ok_or("--studio requires a value (light|dark|warm|three_point|daylight)")?;
                 studio = match val.as_str() {
                     "light" => StudioPreset::StudioLight,
                     "dark" => StudioPreset::StudioDark,
                     "warm" => StudioPreset::StudioWarm,
-                    other => return Err(format!("unknown --studio '{other}' (expected light|dark|warm)")),
+                    "three_point" | "three-point" | "3point" => StudioPreset::ThreePoint,
+                    "daylight" | "outdoor" => StudioPreset::OutdoorDaylight,
+                    other => {
+                        return Err(format!(
+                            "unknown --studio '{other}' (expected light|dark|warm|three_point|daylight)"
+                        ));
+                    }
                 };
             }
             "--background" => {
                 i += 1;
-                let val = args.get(i).ok_or("--background requires a value (cyclorama|solid)")?;
+                let val = args
+                    .get(i)
+                    .ok_or("--background requires a value (cyclorama|solid|environment)")?;
                 background = match val.as_str() {
                     "cyclorama" | "studio" => BackgroundMode::Cyclorama,
                     "solid" | "static" => BackgroundMode::SolidColor,
-                    other => return Err(format!("unknown --background '{other}' (expected cyclorama|solid)")),
+                    "environment" | "env" | "hdri" => BackgroundMode::Environment,
+                    other => {
+                        return Err(format!(
+                            "unknown --background '{other}' (expected cyclorama|solid|environment)"
+                        ));
+                    }
                 };
             }
             "--bg-color" => {
@@ -394,6 +426,21 @@ fn parse_args(args: &[String]) -> Result<Option<RenderCliArgs>, String> {
                 i += 1;
                 lighting.env_intensity = parse_f32_flag(args.get(i), "--ambient")?;
             }
+            "--brick-seams" => {
+                i += 1;
+                lighting.brick_seams = parse_f32_flag(args.get(i), "--brick-seams")?;
+            }
+            "--hdri" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or("--hdri requires a path to an environment map (.hdr, .exr, .png, .jpg)")?;
+                hdri = Some(PathBuf::from(val));
+            }
+            "--hdri-rotation" => {
+                i += 1;
+                lighting.hdri_rotation_deg = parse_f32_flag(args.get(i), "--hdri-rotation")?;
+            }
             "--no-floor" => floor = false,
             "--library" => {
                 i += 1;
@@ -423,6 +470,7 @@ fn parse_args(args: &[String]) -> Result<Option<RenderCliArgs>, String> {
         background_color: background_color.unwrap_or_else(|| studio.default_background_color()),
         floor,
         lighting,
+        hdri,
         library,
     }))
 }

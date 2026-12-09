@@ -9,8 +9,81 @@ use std::path::{Path, PathBuf};
 
 const PREFERENCES_FILE: &str = "preferences.json";
 
+/// Persisted settings for the offline/photoreal Render Studio dialog.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RenderPreferences {
+    /// Preferred path-tracer backend (`"auto"`, `"gpu"`, `"igpu"`, or `"cpu"`).
+    pub backend: String,
+    /// Output resolution preset (`"800x600"`, `"1280x720"`, `"1920x1080"`, `"1080x1080"`, `"1080x1920"`).
+    pub resolution: String,
+    /// Final render sample count per pixel.
+    pub samples: u32,
+    /// Studio lighting rig (`"light"`, `"dark"`, `"warm"`, `"three_point"`, `"daylight"`).
+    pub studio: String,
+    /// Backdrop mode (`"cyclorama"`, `"solid"`, `"environment"`).
+    pub background: String,
+    /// Custom sRGB background / cyclorama colour.
+    pub background_color: [u8; 3],
+    /// Show the studio floor plane (when not in `Static Color` mode).
+    pub show_floor: bool,
+    /// Exposure compensation in stops (EV).
+    pub exposure_ev: f32,
+    /// Key light intensity multiplier.
+    pub key_intensity: f32,
+    /// Key light horizontal azimuth in degrees.
+    pub key_azimuth_deg: f32,
+    /// Key light vertical elevation in degrees.
+    pub key_elevation_deg: f32,
+    /// Key light angular softness radius.
+    pub shadow_softness: f32,
+    /// Artistic shadow darkness/contrast (`0.0` = pure physical, `1.0` = deep dark shadows).
+    pub shadow_contrast: f32,
+    /// Surrounding dome / HDRI environment multiplier.
+    pub env_intensity: f32,
+    /// Procedural brick micro-bevel & seam darkening strength (`0.0..=1.0`).
+    pub brick_seams: f32,
+    /// Optional path to an equirectangular environment map (`.hdr`, `.exr`, `.png`, `.jpg`).
+    pub hdri_path: Option<PathBuf>,
+    /// Horizontal HDRI rotation in degrees.
+    pub hdri_rotation_deg: f32,
+    /// Optional path to a tiled studio floor albedo texture (`.png`, `.jpg`, `.exr`, `.hdr`).
+    pub floor_texture_path: Option<PathBuf>,
+    /// World-space tile size in LDU for the floor texture (`20..=2000`, default `240`).
+    pub floor_tile_ldu: f32,
+    /// Auto-update low-res live preview while adjusting camera or lighting.
+    pub live_preview: bool,
+}
+
+impl Default for RenderPreferences {
+    fn default() -> Self {
+        Self {
+            backend: "auto".to_owned(),
+            resolution: "1280x720".to_owned(),
+            samples: 128,
+            studio: "light".to_owned(),
+            background: "cyclorama".to_owned(),
+            background_color: [225, 228, 233],
+            show_floor: true,
+            exposure_ev: 0.0,
+            key_intensity: 1.0,
+            key_azimuth_deg: 38.0,
+            key_elevation_deg: 50.0,
+            shadow_softness: 0.08,
+            shadow_contrast: 0.0,
+            env_intensity: 0.85,
+            brick_seams: 0.45,
+            hdri_path: None,
+            hdri_rotation_deg: 0.0,
+            floor_texture_path: None,
+            floor_tile_ldu: 240.0,
+            live_preview: true,
+        }
+    }
+}
+
 /// User preferences persisted across QuickBrick launches.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UserPreferences {
     /// Remember the "Limit colors to real world pieces" filter toggle in the colour picker.
@@ -18,8 +91,10 @@ pub struct UserPreferences {
     /// Additional user-imported custom part library ZIP archives or folders layered behind the
     /// official LDraw library.
     pub extra_libraries: Vec<PathBuf>,
-    /// Preferred offline path-tracer backend (`"auto"`, `"gpu"`, `"igpu"`, or `"cpu"`).
+    /// Legacy top-level render backend field (migrated into `render.backend` when present).
     pub render_backend: String,
+    /// Persisted Render Studio settings.
+    pub render: RenderPreferences,
 }
 
 /// Default location of the preferences file (`<data dir>/quickbrick/preferences.json`).
@@ -82,15 +157,20 @@ mod tests {
             official_colors_only: true,
             extra_libraries: vec![PathBuf::from("/tmp/custom-pack.zip")],
             render_backend: "gpu".to_owned(),
+            render: RenderPreferences {
+                backend: "gpu".to_owned(),
+                studio: "three_point".to_owned(),
+                background: "solid".to_owned(),
+                background_color: [30, 41, 59],
+                brick_seams: 0.7,
+                hdri_path: Some(PathBuf::from("/tmp/studio.hdr")),
+                ..RenderPreferences::default()
+            },
         };
         save_preferences(&path, &prefs).unwrap();
         assert_eq!(load_preferences(&path), prefs);
 
-        let cleared = UserPreferences {
-            official_colors_only: false,
-            extra_libraries: Vec::new(),
-            render_backend: String::new(),
-        };
+        let cleared = UserPreferences::default();
         save_preferences(&path, &cleared).unwrap();
         assert_eq!(load_preferences(&path), cleared);
 
