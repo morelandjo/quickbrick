@@ -9,7 +9,7 @@ milestone lands.
 
 | Question | Answer |
 |---|---|
-| Where are we? | Early alpha, latest release v0.4.0. M0 and M5 done; M1 to M4 nearly done; M10 and M11 partly shipped. Build order and issues: [mvp-plan.md](mvp-plan.md). |
+| Where are we? | Early alpha, latest release v0.5.0. M0 and M5 done; M1 to M4 nearly done; M10 and M11 partly shipped. Build order and issues: [mvp-plan.md](mvp-plan.md). |
 | Features | Open, edit and save `.ldr` / `.mpd` / `.qbk` models; Stud.io `.io` and LDD import; GPU/CPU path-traced rendering with Render Studio; CLI and stdio MCP; signed releases and an in-app update check. |
 | Tests | Unit and integration tests across the workspace; see CI. The 50-model LDraw round-trip corpus target is not claimed as met. |
 | Gates | `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test --workspace`, `cargo xtask layers`, `cargo deny`. |
@@ -154,7 +154,7 @@ gizmos). M5 only needs core commands, so the CLI half can start after M1.
 - **Not done:** LDD write, Collada and OBJ export, wanted-list XML.
 - **Depends on:** M1.
 
-## M11 Rendering (partly shipped in v0.3.0 and v0.4.0)
+## M11 Rendering (partly shipped in v0.3.0, v0.4.0 and v0.5.0)
 
 - **Goal:** pictures and animations of models.
 - **Scope:** "Photoreal (Eyesight)" equivalent (offline renderer, design open), "POV-Ray" export, "Animation" (turntable, build sequence), "Render queue".
@@ -162,7 +162,7 @@ gizmos). M5 only needs core commands, so the CLI half can start after M1.
 - **Shipped:**
   - v0.3.0: wgpu/WGSL path tracer with CPU fallback ([crates/render/src/pathtrace](../crates/render/src/pathtrace)), decorrelated low-discrepancy sampling, tiled GPU output above 4K, render dialog off the UI thread, shared stud predicates ([crates/core/src/stud.rs](../crates/core/src/stud.rs)), `quickbrick-cli render`. Renderer choice: [RFC 0002](rfcs/0002-offline-photoreal-renderer.md).
   - v0.4.0: Render Studio workspace, HDRI/EXR environments (512 MiB file cap, maps kept at 2048 px or less per side), point lights, floor textures, render settings in `.mpd` (`0 !QUICKBRICK RENDER`).
-  - Next release: render settings in the native `.qbk` format ([formats/qbk.md](formats/qbk.md)).
+  - v0.5.0: render settings in the native `.qbk` format ([formats/qbk.md](formats/qbk.md)).
 - **Not done:** POV-Ray export, turntable and build animation, render queue.
 - **Depends on:** M2.
 

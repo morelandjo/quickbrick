@@ -7,7 +7,7 @@ QuickBrick aims to match the design features of BrickLink Stud.io on Windows, ma
 [![CI](https://github.com/morelandjo/quickbrick/actions/workflows/ci.yml/badge.svg)](https://github.com/morelandjo/quickbrick/actions/workflows/ci.yml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 
-> **Status: early alpha (v0.4.0).** Signed releases are published for Linux and Windows. You can
+> **Status: early alpha (v0.5.0).** Signed releases are published for Linux and Windows. You can
 > open, edit and save models and render them, but many designer features are still missing. See
 > [ROADMAP.md](ROADMAP.md) for what is done and what comes next.
 

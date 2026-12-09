@@ -1,6 +1,6 @@
 # Roadmap
 
-Status as of 2026-12-08 (latest release v0.4.0; the next release adds the `.qbk` format). Progress numbers are rough and are not a promise. For the developer view
+Status as of 2026-12-09 (latest release v0.5.0). Progress numbers are rough and are not a promise. For the developer view
 (scope, exit criteria, dependencies) see [docs/roadmap-detail.md](docs/roadmap-detail.md).
 
 ## What QuickBrick is
@@ -19,7 +19,7 @@ The project is **early alpha**. Signed Linux (tarball, `.deb`) and Windows (zip)
 - **Shipped in v0.2.x**: faster imports, Stud.io `.io` import with embedded custom parts, LDD `.lxf` / `.lxfml` import (experimental), a fix for the File > Open restart, and 4K-part performance work.
 - **Shipped in v0.3.0** (M11, part): photoreal path tracer on wgpu/WGSL with a CPU fallback, low-discrepancy sampling, tiled GPU rendering above 4K, render off the UI thread, `quickbrick-cli render`, signed releases (minisign, SHA256SUMS) and the in-app update check.
 - **Shipped in v0.4.0** (M11, part): Render Studio workspace (Build/Render toggle), HDRI and EXR environments, point lights, floor textures, and render settings saved in `.mpd`.
-- **Next release** (branch `feat/qbk-format-and-render-fixes`, PR #60): native `.qbk` project format, a warning before a lossy save, in-place light duplication and a glossy-floor speckle fix.
+- **Shipped in v0.5.0**: native `.qbk` project format, a warning before a lossy save, in-place light duplication, a glossy-floor speckle fix, atomic user saves and an overwrite prompt for `.qbk`.
 
 ## In progress now
 
@@ -37,7 +37,7 @@ One line each. Order may change.
 - **[M8 Instructions maker](https://github.com/morelandjo/quickbrick/milestone/9)**: step editor, page layout, bill of materials, PDF and PNG export.
 - **[M9 Checks and model info](https://github.com/morelandjo/quickbrick/milestone/10)**: connectivity, stability, colour validity, dimensions, parts-list CSV.
 - **[M10 Interop](https://github.com/morelandjo/quickbrick/milestone/11)**: partly shipped (v0.2.x): read-only import of LDD `.lxf` / `.lxfml` (experimental) and Stud.io `.io`. Still open: LDD write, Collada and OBJ export, wanted-list XML.
-- **[M11 Rendering](https://github.com/morelandjo/quickbrick/milestone/12)**: partly shipped (v0.3.0, v0.4.0): offline photoreal render and Render Studio. Still open: POV-Ray export, turntable and build animation, render queue.
+- **[M11 Rendering](https://github.com/morelandjo/quickbrick/milestone/12)**: partly shipped (v0.3.0, v0.4.0, v0.5.0): offline photoreal render and Render Studio. Still open: POV-Ray export, turntable and build animation, render queue.
 - **[M12 Creative tools](https://github.com/morelandjo/quickbrick/milestone/13)**: mosaic, sculpture, custom part designer.
 
 These are not yet broken into issues.
@@ -52,7 +52,7 @@ These are not yet broken into issues.
 - No dates. We do not promise when a milestone lands.
 - Features are not tied to releases. A feature ships when it is done and its checks pass.
 - Bug fixes are not listed here; see the issue tracker and release notes.
-- The first release was `v0.1.0`; the latest is `v0.4.0`. Releases follow semver; tags `vX.Y.Z` publish signed Linux and Windows builds. macOS builds are paused in the release workflow.
+- The first release was `v0.1.0`; the latest is `v0.5.0`. Releases follow semver; tags `vX.Y.Z` publish signed Linux and Windows builds. macOS builds are paused in the release workflow.
 
 ## How to follow along
 
