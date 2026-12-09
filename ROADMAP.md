@@ -23,7 +23,7 @@ The project is **early alpha**. Signed Linux (tarball, `.deb`) and Windows (zip)
 
 ## In progress now
 
-- **[M1 Parts library and LDraw I/O](https://github.com/morelandjo/quickbrick/milestone/2)**: LDraw parser and writer, LDConfig colours, library download and cache, open and save `.ldr` / `.mpd` (and `.qbk`). 11 of 12 pieces done (as of 2026-12-06, rough, not a promise).
+- **[M1 Parts library and LDraw I/O](https://github.com/morelandjo/quickbrick/milestone/2)**: LDraw parser and writer, LDConfig colours, library download and cache, open and save `.ldr` / `.mpd` (and `.qbk`). Still open: a round-trip corpus of 50+ real models, library update detection, pruning old mesh caches, and plain `.ldr` saves without MPD framing. 12 of 16 pieces done (as of 2026-12-09, rough, not a promise).
 - **[M2 Viewport](https://github.com/morelandjo/quickbrick/milestone/3)**: wgpu instanced rendering, camera (orbit, pan, zoom, presets, orthographic), edge lines, ground grid, picking. 8 of 9 pieces done (as of 2026-12-07, rough, not a promise).
 - **[M3 Building basics](https://github.com/morelandjo/quickbrick/milestone/4)**: place a part, grid modes, stud snapping, collision, move and rotate gizmos, selection modes, clone, delete, undo and redo. 9 of 10 pieces done (as of 2026-12-07, rough, not a promise).
 - **[M4 Parts palette and colours](https://github.com/morelandjo/quickbrick/milestone/5)**: search, categories, thumbnails, colour picker, favourites. All 4 pieces done (as of 2026-12-06).
