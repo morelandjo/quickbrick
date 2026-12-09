@@ -4,17 +4,7 @@ use crate::ast::{BfcCommand, ColourFinish, ColourMeta, Document, EdgeColour, Ldr
 use quickbrick_core::ColorId;
 use std::fmt::{self, Write};
 
-/// Serialise a [`Document`] to an LDraw-formatted [`String`] using LF line endings.
-///
-/// For fallible serialisation that explicitly rejects non-finite (`NaN` / `±inf`) numbers, see
-/// [`try_write_document`].
-pub fn write_document(doc: &Document) -> String {
-    let mut out = String::new();
-    let _ = write_document_to(doc, &mut out);
-    out
-}
-
-/// Serialise a [`Document`] to an LDraw-formatted [`String`], returning `Err(fmt::Error)` if any
+/// Serialise a [`Document`] to an LDraw-formatted [`String`] using LF line endings, returning `Err(fmt::Error)` if any
 /// coordinate or transform component is non-finite (`NaN` or `±inf`).
 pub fn try_write_document(doc: &Document) -> Result<String, fmt::Error> {
     let mut out = String::new();

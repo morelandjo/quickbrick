@@ -232,7 +232,7 @@ mod tests {
 
     #[test]
     fn qbk_round_trips_model_camera_and_point_lights() {
-        let mpd = save_model_mpd_with_custom_parts(&Model::new(), "tower.mpd", &CustomParts::default());
+        let mpd = save_model_mpd_with_custom_parts(&Model::new(), "tower.mpd", &CustomParts::default()).unwrap();
         let state = ModelRenderState {
             version: 1,
             camera: SavedCamera {
@@ -273,7 +273,7 @@ mod tests {
 
     #[test]
     fn qbk_with_corrupt_or_missing_render_json_still_opens_the_model() {
-        let mpd = save_model_mpd_with_custom_parts(&Model::new(), "model.mpd", &CustomParts::default());
+        let mpd = save_model_mpd_with_custom_parts(&Model::new(), "model.mpd", &CustomParts::default()).unwrap();
         let build = |render: Option<&[u8]>| {
             let mut cursor = Cursor::new(Vec::new());
             {

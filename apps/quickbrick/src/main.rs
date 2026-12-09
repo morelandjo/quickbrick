@@ -2086,7 +2086,13 @@ impl QuickBrickApp {
         } else {
             path.file_name().and_then(|s| s.to_str()).unwrap_or("model.mpd")
         };
-        let mpd_text = save_model_mpd_with_custom_parts(&self.model, mpd_name, &self.custom_parts);
+        let mpd_text = match save_model_mpd_with_custom_parts(&self.model, mpd_name, &self.custom_parts) {
+            Ok(text) => text,
+            Err(err) => {
+                self.status_message = format!("Failed to save {}: {err}", path.display());
+                return;
+            }
+        };
         let bytes = if is_qbk_path(path) {
             let render_state = self.render_dialog.export_model_render_state();
             match write_qbk_bytes(&mpd_text, render_state.as_ref()) {

@@ -490,7 +490,8 @@ impl ModelSession {
             ));
         }
         let file_name = target.file_name().and_then(|s| s.to_str()).unwrap_or("model.mpd");
-        let text = save_model_mpd_with_custom_parts(&self.model, file_name, &self.custom_parts);
+        let text = save_model_mpd_with_custom_parts(&self.model, file_name, &self.custom_parts)
+            .map_err(|e| format!("failed to save {}: {e}", target.display()))?;
         if let Some(parent) = target.parent()
             && !parent.as_os_str().is_empty()
         {

@@ -10,7 +10,7 @@
 use quickbrick_core::{ColorId, Vec3};
 use quickbrick_ldraw::{
     BakedMeshCache, LibrarySource, PartIndex, PartKind, PartSearchIndex, flatten_part, parse_bytes, parse_str,
-    write_document,
+    try_write_document,
 };
 use std::fs::File;
 use std::io::Read;
@@ -119,7 +119,7 @@ fn round_trips_sample_of_complete_zip() {
         entry.read_to_end(&mut buf).unwrap();
 
         let doc1 = parse_bytes(&buf, Some(&name)).unwrap();
-        let written = write_document(&doc1);
+        let written = try_write_document(&doc1).unwrap();
         let doc2 = parse_str(&written, Some(&name)).unwrap();
         assert_eq!(doc1, doc2, "round-trip mismatch on {name}");
 

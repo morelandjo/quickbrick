@@ -13,7 +13,7 @@ use quickbrick_ldraw::{
     CustomParts, DownloadProgress, LibrarySource, ModelFormat, OverlayResolver, PartIndex, collect_custom_parts,
     default_mesh_cache_dir, download_ldraw_library, download_shadow_library, flatten_part, locate_library,
     locate_shadow_library, normalise_part_key, open_any_model_bytes, open_any_model_with_custom_parts, parse_bytes,
-    save_model_mpd_with_custom_parts, use_existing_library, write_document,
+    save_model_mpd_with_custom_parts, try_write_document, use_existing_library,
 };
 use std::collections::HashMap;
 use std::fs;
@@ -118,7 +118,15 @@ fn run_convert(args: &[String]) -> ExitCode {
         // `model2.ldr`. Convert has no library, so every placed `.io` part is a candidate; only
         // those Studio stored a `model2.ldr` block for are extracted.
         match open_any_model_with_custom_parts(&bytes, input_name, |_| false) {
-            Ok((model, _, custom_parts)) => save_model_mpd_with_custom_parts(&model, output_name, &custom_parts),
+            Ok((model, _, custom_parts)) => {
+                match save_model_mpd_with_custom_parts(&model, output_name, &custom_parts) {
+                    Ok(text) => text,
+                    Err(err) => {
+                        eprintln!("quickbrick-cli convert: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
             Err(err) => {
                 eprintln!("quickbrick-cli convert: {err}");
                 return ExitCode::FAILURE;
@@ -126,7 +134,13 @@ fn run_convert(args: &[String]) -> ExitCode {
         }
     } else {
         match parse_bytes(&bytes, input_name) {
-            Ok(doc) => write_document(&doc),
+            Ok(doc) => match try_write_document(&doc) {
+                Ok(text) => text,
+                Err(_) => {
+                    eprintln!("quickbrick-cli convert: document contains a non-finite number and cannot be written");
+                    return ExitCode::FAILURE;
+                }
+            },
             Err(err) => {
                 eprintln!("quickbrick-cli convert: {err}");
                 return ExitCode::FAILURE;
