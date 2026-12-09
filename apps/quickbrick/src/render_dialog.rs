@@ -138,8 +138,36 @@ pub struct ModelRenderState {
     pub point_lights: Vec<ScenePointLight>,
 }
 
-/// Insert a `0 !QUICKBRICK RENDER <json>` meta comment into `mpd_text` right after the first
-/// `0 FILE ...` line (or at the very top if no `0 FILE` header is present).
+/// True when `line` (already trimmed) is an LDraw `0 FILE <name>` header. Byte-safe for
+/// multi-byte UTF-8 comment lines.
+fn is_file_header_line(line: &str) -> bool {
+    line.strip_prefix("0 ")
+        .map(str::trim_start)
+        .and_then(|rest| rest.as_bytes().get(..5))
+        .is_some_and(|head| head.eq_ignore_ascii_case(b"FILE "))
+}
+
+/// True when `line` (already trimmed) belongs to an LDraw file header block after the title:
+/// `0 Name:`, `0 Author:`, `0 BFC ...` or an official `0 !META` line (other than our own).
+fn is_header_meta_line(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("0 ").map(str::trim_start) else {
+        return false;
+    };
+    if line.starts_with(QUICKBRICK_RENDER_META_PREFIX) {
+        return false;
+    }
+    let starts_ci = |prefix: &str| {
+        rest.as_bytes()
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+    };
+    starts_ci("Name:") || starts_ci("Author:") || starts_ci("BFC") || rest.starts_with('!')
+}
+
+/// Insert a `0 !QUICKBRICK RENDER <json>` meta comment into `mpd_text` after the main model's
+/// header block: the optional first `0 FILE ...` line, the title line, then any `0 Name:`,
+/// `0 Author:`, `0 BFC` and `0 !META` lines. The title therefore stays the first line after
+/// `0 FILE`, as LDraw readers expect.
 #[must_use]
 pub fn inject_render_meta(mpd_text: &str, state: &ModelRenderState) -> String {
     let Ok(json) = serde_json::to_string(state) else {
@@ -147,25 +175,46 @@ pub fn inject_render_meta(mpd_text: &str, state: &ModelRenderState) -> String {
     };
     let meta_line = format!("{QUICKBRICK_RENDER_META_PREFIX}{json}");
     let line_ending = if mpd_text.contains("\r\n") { "\r\n" } else { "\n" };
-    if let Some(first_nl) = mpd_text.find('\n') {
-        let first_line = mpd_text[..first_nl].trim();
-        let is_file_header = first_line
-            .strip_prefix("0 ")
-            .map(str::trim_start)
-            .is_some_and(|rest| rest.len() >= 5 && rest[..5].eq_ignore_ascii_case("FILE "));
-        if is_file_header {
-            let mut out = String::with_capacity(mpd_text.len() + meta_line.len() + 2);
-            out.push_str(&mpd_text[..=first_nl]);
-            out.push_str(&meta_line);
-            out.push_str(line_ending);
-            out.push_str(&mpd_text[first_nl + 1..]);
-            return out;
+
+    // Byte offset just past each line (including its '\n'), walking the header block.
+    let mut offset = 0usize;
+    let next_line = |offset: usize| -> Option<(&str, usize)> {
+        if offset >= mpd_text.len() {
+            return None;
         }
+        let rest = &mpd_text[offset..];
+        let end = rest.find('\n').map_or(rest.len(), |i| i + 1);
+        Some((rest[..end].trim(), offset + end))
+    };
+    if let Some((line, after)) = next_line(offset)
+        && is_file_header_line(line)
+    {
+        offset = after;
     }
+    // Title: a plain `0 ` comment that is not itself a header meta or a new FILE.
+    if let Some((line, after)) = next_line(offset)
+        && line.starts_with("0 ")
+        && !is_file_header_line(line)
+        && !is_header_meta_line(line)
+        && !line.starts_with(QUICKBRICK_RENDER_META_PREFIX)
+    {
+        offset = after;
+    }
+    while let Some((line, after)) = next_line(offset) {
+        if !is_header_meta_line(line) {
+            break;
+        }
+        offset = after;
+    }
+
     let mut out = String::with_capacity(mpd_text.len() + meta_line.len() + 2);
+    out.push_str(&mpd_text[..offset]);
+    if offset > 0 && !out.ends_with('\n') {
+        out.push_str(line_ending);
+    }
     out.push_str(&meta_line);
     out.push_str(line_ending);
-    out.push_str(mpd_text);
+    out.push_str(&mpd_text[offset..]);
     out
 }
 
@@ -179,7 +228,7 @@ pub fn extract_render_meta(bytes: &[u8]) -> Option<ModelRenderState> {
         let line = raw_line.trim();
         if let Some(rest) = line.strip_prefix("0 ") {
             let rest = rest.trim_start();
-            if rest.len() >= 5 && rest[..5].eq_ignore_ascii_case("FILE ") {
+            if is_file_header_line(line) {
                 if seen_first_file {
                     break;
                 }
@@ -2342,6 +2391,72 @@ mod tests {
         assert!((restored.lighting.hdri_rotation_deg - 90.0).abs() < 1e-4);
         assert!((restored.lighting.floor_tile_ldu - 320.0).abs() < 1e-4);
         assert_eq!(restored.point_lights, dialog.point_lights);
+    }
+
+    fn sample_state() -> ModelRenderState {
+        ModelRenderState {
+            version: 1,
+            camera: SavedCamera::from(Camera::default()),
+            settings: RenderPreferences::default(),
+            point_lights: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn extract_render_meta_handles_multibyte_comment_lines() {
+        // Multi-byte comments shorter than / straddling 5 bytes must not panic on slicing.
+        let mpd = "0 FILE main.mpd\n0 Автор\n0 日本語\n0 é\n0 Name: main.mpd\n1 16 0 0 0 1 0 0 0 1 0 0 0 1 3001.dat\n";
+        assert!(extract_render_meta(mpd.as_bytes()).is_none());
+        let state = sample_state();
+        let saved = inject_render_meta(mpd, &state);
+        assert_eq!(extract_render_meta(saved.as_bytes()), Some(state));
+    }
+
+    #[test]
+    fn inject_render_meta_keeps_title_first_after_file_header() {
+        let base_mpd = save_model_mpd_with_custom_parts(&Model::new(), "tower.mpd", &CustomParts::default());
+        let state = sample_state();
+        let saved = inject_render_meta(&base_mpd, &state);
+        let lines: Vec<&str> = saved.lines().collect();
+        assert_eq!(lines[0], "0 FILE tower.mpd");
+        assert_eq!(lines[1], "0 tower.mpd");
+        let meta_idx = lines
+            .iter()
+            .position(|l| l.starts_with(QUICKBRICK_RENDER_META_PREFIX))
+            .expect("meta line present");
+        // Every line between the title and the meta line is a header meta line.
+        assert!(meta_idx >= 2);
+        assert!(lines[2..meta_idx].iter().all(|l| is_header_meta_line(l)), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("0 Author:")));
+        assert!(
+            lines[..meta_idx].iter().any(|l| l.starts_with("0 Author:")),
+            "meta must follow the header block: {lines:?}"
+        );
+        let (_model, _fmt) = open_any_model_bytes(saved.as_bytes(), Some("tower.mpd")).expect("valid MPD");
+        assert_eq!(extract_render_meta(saved.as_bytes()), Some(state));
+    }
+
+    #[test]
+    fn inject_render_meta_crlf_and_no_file_header() {
+        let ldr = "0 Title\r\n0 Name: a.ldr\r\n1 16 0 0 0 1 0 0 0 1 0 0 0 1 3001.dat\r\n";
+        let state = sample_state();
+        let saved = inject_render_meta(ldr, &state);
+        let lines: Vec<&str> = saved.split("\r\n").collect();
+        assert_eq!(lines[0], "0 Title");
+        assert_eq!(lines[1], "0 Name: a.ldr");
+        assert!(lines[2].starts_with(QUICKBRICK_RENDER_META_PREFIX));
+        assert!(lines[3].starts_with("1 16"));
+        assert_eq!(extract_render_meta(saved.as_bytes()), Some(state));
+    }
+
+    #[test]
+    fn extract_render_meta_reads_legacy_placement_and_missing_meta() {
+        let state = sample_state();
+        let json = serde_json::to_string(&state).expect("serialise");
+        // Older builds put the meta directly after `0 FILE`.
+        let legacy = format!("0 FILE m.mpd\n{QUICKBRICK_RENDER_META_PREFIX}{json}\n0 m.mpd\n0 Name: m.mpd\n");
+        assert_eq!(extract_render_meta(legacy.as_bytes()), Some(state));
+        assert!(extract_render_meta(b"0 FILE m.mpd\n0 m.mpd\n0 Name: m.mpd\n").is_none());
     }
 
     #[test]
