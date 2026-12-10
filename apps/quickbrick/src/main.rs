@@ -1369,15 +1369,19 @@ impl QuickBrickApp {
                     }
                 }
                 if sub_colors.is_empty() {
-                    if lod_meshes[0].is_none() {
-                        // Fallback box slot when the part could not be flattened.
+                    let edge_only = lod_meshes[0]
+                        .as_ref()
+                        .is_some_and(|m| m.warnings.is_empty() && !m.edges.is_empty());
+                    if !edge_only {
+                        // Fallback box slot when the part could not be flattened, or has nothing
+                        // to draw (for example because its sub-files are missing).
                         let base = verts.len();
                         for _ in 0..STUD_LOD_TIERS {
                             verts.push(Vec::new());
                         }
                         map.insert(key.clone(), vec![(ColorId::MAIN, base)]);
                     } else {
-                        // Flattened cleanly with no triangle geometry (e.g. a wireframe-only edge
+                        // Flattened cleanly to edge lines alone (e.g. a wireframe-only edge
                         // primitive like `4-4edge.dat`): omit solid fallback box.
                         map.insert(key.clone(), Vec::new());
                     }
@@ -1441,6 +1445,15 @@ impl QuickBrickApp {
                 );
 
                 if let Some(groups) = part_to_mesh.get(&key) {
+                    if groups.is_empty() {
+                        push_part_lines(
+                            &mut part_lines.unmeshed,
+                            flattened.as_deref(),
+                            placement.transform,
+                            placement.color,
+                            &self.colors,
+                        );
+                    }
                     for (idx, &(sub_color, mesh_id)) in groups.iter().enumerate() {
                         let effective_color = if sub_color == ColorId::MAIN {
                             if placement.color == ColorId::MAIN {
@@ -4419,5 +4432,78 @@ mod tests {
         assert_eq!(fs::read_to_string(&original).unwrap(), ONE_BRICK);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// An app whose model has one `odd.dat` followed by one brick, with `mesh` as `odd.dat`.
+    fn app_with_odd_part(mesh: FlattenedMesh) -> QuickBrickApp {
+        let mut app = QuickBrickApp::with_library(None, ColorTable::default(), egui::Context::default());
+        let mesh = Arc::new(mesh);
+        for detail in [StudDetail::Full, StudDetail::Simplified, StudDetail::Omitted] {
+            app.part_meshes
+                .meshes
+                .insert(("odd.dat".to_owned(), detail), Some(Arc::clone(&mesh)));
+        }
+        for part in ["odd.dat", "3001.dat"] {
+            app.model
+                .insert(PartId::new(part), ColorId(4), Affine3A::IDENTITY)
+                .unwrap();
+        }
+        app.mark_model_changed();
+        app.rebuild_scene();
+        app
+    }
+
+    fn drawn_part_edges(app: &QuickBrickApp) -> usize {
+        let (mut edges, mut conds) = (Vec::new(), Vec::new());
+        viewport::assemble_part_lines(&app.scene.part_lines, |_| true, &mut edges, &mut conds);
+        edges.len()
+    }
+
+    fn one_edge() -> quickbrick_ldraw::FlattenedEdge {
+        quickbrick_ldraw::FlattenedEdge {
+            color: ColorId::EDGE,
+            main_color: ColorId::MAIN,
+            v1: Vec3::ZERO,
+            v2: Vec3::X,
+        }
+    }
+
+    #[test]
+    fn a_part_with_missing_geometry_shows_the_fallback_box() {
+        let missing = || quickbrick_ldraw::FlattenWarning::MissingSubfile {
+            name: "gone.dat".to_owned(),
+            referenced_from: None,
+        };
+        let app = app_with_odd_part(FlattenedMesh {
+            warnings: vec![missing()],
+            ..FlattenedMesh::default()
+        });
+        assert_eq!(app.scene.instances.len(), 2, "box for odd.dat and for 3001.dat");
+
+        // Edge lines do not make up for missing geometry.
+        let app = app_with_odd_part(FlattenedMesh {
+            edges: vec![one_edge()],
+            warnings: vec![missing()],
+            ..FlattenedMesh::default()
+        });
+        assert_eq!(app.scene.instances.len(), 2);
+        assert_eq!(drawn_part_edges(&app), 2);
+
+        // Nothing at all to draw: still visible as a box.
+        let app = app_with_odd_part(FlattenedMesh::default());
+        assert_eq!(app.scene.instances.len(), 2);
+    }
+
+    #[test]
+    fn an_edge_only_part_draws_its_lines_without_a_box() {
+        let app = app_with_odd_part(FlattenedMesh {
+            edges: vec![one_edge()],
+            ..FlattenedMesh::default()
+        });
+        assert_eq!(app.scene.instances.len(), 1, "only 3001.dat has a box");
+        assert_eq!(drawn_part_edges(&app), 2, "the edge of odd.dat is drawn");
+        // Line runs stay paired with instances, so stud LOD picks the right run.
+        assert_eq!(app.scene.part_lines.full.ends.len(), 1);
+        assert_eq!(app.scene.part_lines.reduced.ends.len(), 1);
     }
 }

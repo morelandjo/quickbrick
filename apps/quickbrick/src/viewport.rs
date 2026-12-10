@@ -76,10 +76,13 @@ impl LineSet {
 pub struct PartLines {
     pub full: LineSet,
     pub reduced: LineSet,
+    /// Lines of edge-only parts, which have no mesh instance to pair a run (or an LOD tier) with;
+    /// always drawn.
+    pub unmeshed: LineSet,
 }
 
 /// Append each part instance's lines to `edges`/`conds`: its `full` run when `is_full(i)`, its
-/// `reduced` run otherwise.
+/// `reduced` run otherwise; then the lines of parts without an instance.
 pub fn assemble_part_lines(
     lines: &PartLines,
     is_full: impl Fn(usize) -> bool,
@@ -92,6 +95,8 @@ pub fn assemble_part_lines(
         edges.extend_from_slice(e);
         conds.extend_from_slice(c);
     }
+    edges.extend_from_slice(&lines.unmeshed.edges);
+    conds.extend_from_slice(&lines.unmeshed.conds);
 }
 
 /// CPU-side scene snapshot sent to the wgpu viewport callback each frame.
