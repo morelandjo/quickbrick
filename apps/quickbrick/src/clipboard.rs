@@ -176,6 +176,7 @@ fn insert_copies(
     offset: Vec3,
 ) -> Result<Vec<PlacementId>, CommandError> {
     let shift = Affine3A::from_translation(offset);
+    let step = model.last_step();
     let mut new_ids = Vec::with_capacity(sources.len());
     let mut cmds = Vec::with_capacity(sources.len());
 
@@ -187,7 +188,7 @@ fn insert_copies(
             part: src.part.clone(),
             color: src.color,
             transform: shift * src.transform,
-            step: src.step,
+            step,
         }));
     }
 
@@ -287,5 +288,33 @@ mod tests {
             }),
             None
         );
+    }
+
+    #[test]
+    fn pasted_and_cloned_bricks_join_the_last_step() {
+        let mut model = Model::new();
+        for step in 0..3 {
+            model
+                .insert_at_step(PartId::from("3001.dat"), ColorId(4), Affine3A::IDENTITY, step)
+                .unwrap();
+        }
+        let mut stack = CommandStack::new();
+        let mut sel = SelectionState::default();
+        let mut clip = Clipboard::default();
+        let steps = |m: &Model| m.placements().iter().map(|p| p.step).collect::<Vec<_>>();
+
+        sel.select_single(model.placements()[0].id, false);
+        sel.select_single(model.placements()[1].id, true);
+        clip.copy(&model, &sel);
+        clone_selection(&mut model, &mut stack, &mut sel, Vec3::X).unwrap();
+        assert_eq!(steps(&model), [0, 1, 2, 2, 2]);
+        clip.paste(&mut model, &mut stack, &mut sel, Vec3::Y).unwrap();
+        assert_eq!(steps(&model), [0, 1, 2, 2, 2, 2, 2]);
+
+        // Undoing a delete of several bricks keeps their original steps.
+        select_all(&model, &mut sel);
+        delete_selection(&mut model, &mut stack, &mut sel).unwrap();
+        assert!(stack.undo(&mut model).unwrap());
+        assert_eq!(steps(&model), [0, 1, 2, 2, 2, 2, 2]);
     }
 }

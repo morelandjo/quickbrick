@@ -336,4 +336,27 @@ mod tests {
         assert!(!json.contains("note"), "{json}");
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn a_part_added_to_a_stepped_model_joins_the_last_step() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("quickbrick_mcp_steps_{nanos}.ldr"));
+        fs::write(
+            &path,
+            "1 4 0 0 0 1 0 0 0 1 0 0 0 1 3001.dat\n0 STEP\n1 4 0 -24 0 1 0 0 0 1 0 0 0 1 3001.dat\n",
+        )
+        .unwrap();
+        let mut session = ModelSession::new(None);
+        session.open_model(&path).unwrap();
+        session
+            .add_part("3001.dat", 1, [0.0, -48.0, 0.0], 0.0, false, true)
+            .unwrap();
+        session.save_model(None, false).unwrap();
+
+        let text = fs::read_to_string(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        let model = quickbrick_ldraw::open_model_str(&text, Some("steps.ldr")).unwrap();
+        let steps: Vec<u32> = model.placements().iter().map(|p| p.step).collect();
+        assert_eq!(steps, [0, 1, 1], "{text}");
+    }
 }

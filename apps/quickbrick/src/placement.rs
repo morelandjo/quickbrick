@@ -105,7 +105,7 @@ impl GhostPlacement {
             part: PartId::from(self.part_id.as_str()),
             color,
             transform: self.transform,
-            step: 0,
+            step: model.last_step(),
         };
         stack
             .execute(model, Command::add(placement))
@@ -230,5 +230,36 @@ mod tests {
         assert!(!ghost.colliding, "transform clear of the base must not collide");
         let id = ghost.commit(&mut model, &mut stack, ColorId(4)).unwrap();
         assert_eq!(model.get(id).unwrap().transform, ghost.transform);
+    }
+
+    #[test]
+    fn a_brick_added_to_a_stepped_model_joins_the_last_step() {
+        use quickbrick_ldraw::{open_model_str, save_model_mpd};
+
+        let stepped = "1 4 0 0 0 1 0 0 0 1 0 0 0 1 3001.dat\n0 STEP\n\
+                       1 4 0 -24 0 1 0 0 0 1 0 0 0 1 3001.dat\n0 STEP\n\
+                       1 4 0 -48 0 1 0 0 0 1 0 0 0 1 3001.dat\n";
+        let steps = |m: &Model| m.placements().iter().map(|p| p.step).collect::<Vec<_>>();
+        let mut model = open_model_str(stepped, Some("stepped.ldr")).unwrap();
+        let mut stack = CommandStack::new();
+        let ghost = GhostPlacement::new("3002.dat".to_owned(), GridMode::MediumPlate);
+        ghost.commit(&mut model, &mut stack, ColorId(1)).unwrap();
+        assert_eq!(steps(&model), [0, 1, 2, 2]);
+
+        let saved = save_model_mpd(&model, "stepped.mpd").unwrap();
+        let reloaded = open_model_str(&saved, Some("stepped.mpd")).unwrap();
+        assert_eq!(steps(&reloaded), [0, 1, 2, 2]);
+
+        // Undoing a delete restores the removed brick's own step, at its own place in the list.
+        let first = model.placements()[0].id;
+        stack.execute(&mut model, Command::Remove(first)).unwrap();
+        assert_eq!(steps(&model), [1, 2, 2]);
+        assert!(stack.undo(&mut model).unwrap());
+        assert_eq!(steps(&model), [0, 1, 2, 2]);
+
+        // The first brick of an empty model is in step 0.
+        let mut empty = Model::new();
+        ghost.commit(&mut empty, &mut CommandStack::new(), ColorId(1)).unwrap();
+        assert_eq!(steps(&empty), [0]);
     }
 }

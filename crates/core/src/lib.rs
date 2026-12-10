@@ -267,6 +267,13 @@ impl Model {
             .map_or(0, |max_step| max_step as usize + 1)
     }
 
+    /// Build step of the last placement in the list (`0` when the model is empty). New and pasted
+    /// placements take this step, so steps never decrease along the list; a saved file only
+    /// records where the step changes, so a decrease would reload as a new, later step.
+    pub fn last_step(&self) -> u32 {
+        self.placements.last().map_or(0, |p| p.step)
+    }
+
     /// Insert a new placement (at step `0`) and return its newly allocated [`PlacementId`], or
     /// [`IdOverflowError`] if the ID counter is exhausted (the model is left unchanged).
     pub fn insert(
