@@ -2257,7 +2257,7 @@ impl PathtraceInputs {
         };
 
         let mut placements: Vec<PtPlacementInput> = Vec::new();
-        for placement in &self.placements {
+        for (source, placement) in self.placements.iter().enumerate() {
             let key = placement.part.as_str().to_ascii_lowercase();
             if !part_buckets.contains_key(&key) {
                 let mut buckets = Vec::new();
@@ -2291,6 +2291,7 @@ impl PathtraceInputs {
                         material_index,
                         transform: placement.transform,
                         step: placement.step,
+                        source,
                     });
                 }
             }

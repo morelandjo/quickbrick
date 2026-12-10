@@ -673,6 +673,16 @@ impl RenderDialog {
             env_intensity: prefs.env_intensity.clamp(0.0, 2.0),
             brick_seams: prefs.brick_seams.clamp(0.0, 1.0),
             hdri_rotation_deg: prefs.hdri_rotation_deg.rem_euclid(360.0),
+            hdri_horizon_tilt_deg: if prefs.hdri_horizon_tilt_deg.is_finite() {
+                prefs.hdri_horizon_tilt_deg.clamp(-45.0, 45.0)
+            } else {
+                0.0
+            },
+            hdri_bg_brightness: if prefs.hdri_bg_brightness.is_finite() {
+                prefs.hdri_bg_brightness.clamp(0.1, 3.0)
+            } else {
+                1.0
+            },
             floor_tile_ldu: prefs.floor_tile_ldu.clamp(20.0, 2000.0),
             floor_distance_ldu: if prefs.floor_distance_ldu.is_finite() {
                 prefs.floor_distance_ldu.max(0.0)
@@ -908,6 +918,8 @@ impl RenderDialog {
             brick_seams: self.lighting.brick_seams,
             hdri_path: self.hdri_path.clone(),
             hdri_rotation_deg: self.lighting.hdri_rotation_deg,
+            hdri_horizon_tilt_deg: self.lighting.hdri_horizon_tilt_deg,
+            hdri_bg_brightness: self.lighting.hdri_bg_brightness,
             floor_texture_path: self.floor_texture_path.clone(),
             floor_tile_ldu: self.lighting.floor_tile_ldu,
             floor_distance_ldu: self.lighting.floor_distance_ldu,
@@ -2742,14 +2754,36 @@ impl RenderDialog {
             if let Some(path) = &self.hdri_path {
                 let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("HDRI");
                 ui.small(format!("HDRI: {name}"));
-                ui.horizontal(|ui| {
-                    ui.label("HDRI Rotation:");
-                    ui.add(
-                        egui::Slider::new(&mut self.lighting.hdri_rotation_deg, 0.0..=360.0)
-                            .suffix("°")
-                            .fixed_decimals(0),
-                    );
-                });
+                egui::Grid::new("render_hdri_grid")
+                    .num_columns(2)
+                    .spacing([8.0, 4.0])
+                    .show(ui, |ui| {
+                        ui.label("HDRI Rotation:");
+                        ui.add(
+                            egui::Slider::new(&mut self.lighting.hdri_rotation_deg, 0.0..=360.0)
+                                .suffix("°")
+                                .fixed_decimals(0),
+                        );
+                        ui.end_row();
+
+                        ui.label("Horizon Tilt:")
+                            .on_hover_text("Positive values pull the upper sky/clouds down into frame");
+                        ui.add(
+                            egui::Slider::new(&mut self.lighting.hdri_horizon_tilt_deg, -45.0..=45.0)
+                                .suffix("°")
+                                .fixed_decimals(0),
+                        );
+                        ui.end_row();
+
+                        ui.label("Sky Brightness:")
+                            .on_hover_text("Adjusts visible HDRI background brightness without changing brick lighting");
+                        ui.add(
+                            egui::Slider::new(&mut self.lighting.hdri_bg_brightness, 0.1..=3.0)
+                                .suffix("×")
+                                .fixed_decimals(2),
+                        );
+                        ui.end_row();
+                    });
             }
 
             // Custom Floor Texture loader (.png, .jpg, .exr, .hdr)
@@ -3268,6 +3302,8 @@ mod tests {
                 env_intensity: 0.85,
                 brick_seams: 0.75,
                 hdri_rotation_deg: 90.0,
+                hdri_horizon_tilt_deg: 18.0,
+                hdri_bg_brightness: 0.55,
                 floor_tile_ldu: 320.0,
                 floor_distance_ldu: 900.0,
             },
@@ -3314,6 +3350,8 @@ mod tests {
         assert!((restored.lighting.shadow_softness - 0.05).abs() < 1e-4);
         assert!((restored.lighting.shadow_contrast - 0.65).abs() < 1e-4);
         assert!((restored.lighting.hdri_rotation_deg - 90.0).abs() < 1e-4);
+        assert!((restored.lighting.hdri_horizon_tilt_deg - 18.0).abs() < 1e-4);
+        assert!((restored.lighting.hdri_bg_brightness - 0.55).abs() < 1e-4);
         assert!((restored.lighting.floor_tile_ldu - 320.0).abs() < 1e-4);
         assert!((restored.lighting.floor_distance_ldu - 900.0).abs() < 1e-4);
         assert_eq!(restored.point_lights, dialog.point_lights);

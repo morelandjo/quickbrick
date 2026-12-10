@@ -253,13 +253,22 @@ impl PtEnvMap {
     /// around the vertical axis by `rotation_rad`.
     #[must_use]
     pub fn sample(&self, rd: [f32; 3], rotation_rad: f32) -> [f32; 3] {
+        self.sample_tilted(rd, rotation_rad, 0.0)
+    }
+
+    /// Bilinearly sample the equirectangular HDRI for unit direction `rd` (LDraw `-Y` up) with
+    /// horizontal `rotation_rad` and vertical horizon `tilt_rad` (positive pulls the sky/clouds
+    /// downward toward the horizon).
+    #[must_use]
+    pub fn sample_tilted(&self, rd: [f32; 3], rotation_rad: f32, tilt_rad: f32) -> [f32; 3] {
         if self.width == 0 || self.height == 0 || self.pixels.is_empty() {
             return [0.0; 3];
         }
         // Equirectangular mapping: azimuth around Y, elevation = -rd.y (LDraw -Y is up).
         let az = rd[2].atan2(rd[0]) + rotation_rad;
         let u = (az / std::f32::consts::TAU).rem_euclid(1.0);
-        let v = ((-rd[1]).clamp(-1.0, 1.0).acos()) / std::f32::consts::PI;
+        let theta = ((-rd[1]).clamp(-1.0, 1.0).acos() - tilt_rad).clamp(0.0, std::f32::consts::PI);
+        let v = theta / std::f32::consts::PI;
 
         let wf = self.width as f32;
         let hf = self.height as f32;
@@ -618,5 +627,38 @@ mod tests {
         assert_eq!((floor.width, floor.height), (2, 2));
         let lin = floor.sample_linear(0.5, 0.5);
         assert!(lin.x > 0.99 && lin.y > 0.2 && lin.z < 0.01);
+    }
+
+    #[test]
+    fn sample_tilted_pulls_upper_sky_down_into_horizon() {
+        // 2x4 map: top two rows (sky) are blue [0, 0, 1], bottom two rows (ground) are red [1, 0, 0].
+        let mut pixels = Vec::with_capacity(8);
+        for row in 0..4 {
+            let c = if row < 2 {
+                [0.0, 0.0, 1.0, 1.0]
+            } else {
+                [1.0, 0.0, 0.0, 1.0]
+            };
+            pixels.push(c);
+            pixels.push(c);
+        }
+        let env = PtEnvMap {
+            width: 2,
+            height: 4,
+            pixels,
+        };
+        // A ray pitched 15° below the horizon (+Y in LDraw -Y-up space) normally samples the red
+        // ground half, but with +35° horizon tilt it pulls the blue sky down into frame.
+        let down_ray = [15.0_f32.to_radians().cos(), 15.0_f32.to_radians().sin(), 0.0];
+        let untitled = env.sample_tilted(down_ray, 0.0, 0.0);
+        let tilted = env.sample_tilted(down_ray, 0.0, 35.0_f32.to_radians());
+        assert!(
+            untitled[0] > untitled[2],
+            "without tilt, downward ray sees ground: {untitled:?}"
+        );
+        assert!(
+            tilted[2] > tilted[0],
+            "positive tilt should pull blue sky down: {tilted:?}"
+        );
     }
 }

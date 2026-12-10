@@ -52,6 +52,12 @@ pub struct RenderPreferences {
     pub hdri_path: Option<PathBuf>,
     /// Horizontal HDRI rotation in degrees.
     pub hdri_rotation_deg: f32,
+    /// Vertical HDRI horizon tilt in degrees (`-45..=45`). Positive values pull the upper sky and
+    /// clouds downward into frame behind a downward-pitched camera.
+    pub hdri_horizon_tilt_deg: f32,
+    /// Visible HDRI background brightness multiplier (`0.1..=3.0`, default `1.0`), independent of
+    /// `env_intensity` (ambient/indirect brick lighting).
+    pub hdri_bg_brightness: f32,
     /// Optional path to a tiled studio floor albedo texture (`.png`, `.jpg`, `.exr`, `.hdr`).
     pub floor_texture_path: Option<PathBuf>,
     /// World-space tile size in LDU for the floor texture (`20..=2000`, default `240`).
@@ -83,6 +89,8 @@ impl Default for RenderPreferences {
             brick_seams: 0.45,
             hdri_path: None,
             hdri_rotation_deg: 0.0,
+            hdri_horizon_tilt_deg: 0.0,
+            hdri_bg_brightness: 1.0,
             floor_texture_path: None,
             floor_tile_ldu: 240.0,
             floor_distance_ldu: 0.0,
