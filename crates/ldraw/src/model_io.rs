@@ -163,7 +163,8 @@ impl FlattenCtx<'_> {
     }
 }
 
-/// Tracks the global 0-based build step index across a flattened LDraw document (`0 STEP`).
+/// Tracks the global 0-based build step index across a flattened LDraw document (`0 STEP` and
+/// `0 ROTSTEP`).
 #[derive(Default)]
 struct StepCounter {
     current: u32,
@@ -201,8 +202,10 @@ fn flatten_file_into_model(
     }
 
     for line in &file.lines {
-        if matches!(line, Line::Meta(Meta::Step)) {
-            steps.on_step();
+        if let Line::Meta(meta) = line {
+            if meta.is_step_boundary() {
+                steps.on_step();
+            }
             continue;
         }
         let Line::SubfileRef(sub) = line else {
@@ -266,22 +269,92 @@ fn has_model_extension(name: &str) -> bool {
     lower.ends_with(".ldr") || lower.ends_with(".mpd")
 }
 
+/// `true` when `kind`, the first word after `0 !LDRAW_ORG`, is one of the official part file
+/// types, with or without the `Unofficial_` prefix. Anything else (`Model`, `Unofficial Model`,
+/// `Submodel`, ...) says nothing about the block being a part.
+fn is_ldraw_org_part_type(kind: &str) -> bool {
+    const PREFIX: &str = "unofficial_";
+    let lower = kind.to_ascii_lowercase();
+    matches!(
+        lower.strip_prefix(PREFIX).unwrap_or(&lower),
+        "part" | "subpart" | "primitive" | "8_primitive" | "48_primitive" | "shortcut"
+    )
+}
+
+/// `true` when `name` follows the naming of a file that is only ever a piece of a part: a
+/// subpart (`s/`), or a primitive of the LDraw primitives reference (the `8/` and `48/` folders,
+/// `N-F...` fractions such as `4-4cyli.dat`, `tNNx...` tori, and the well-known name stems).
+///
+/// Official part names start with a digit or with one letter and digits, and have no dash after
+/// one or two leading digits, so they never match.
+fn is_primitive_or_subpart_name(name: &str) -> bool {
+    const STEMS: [&str; 24] = [
+        "arm", "axl", "bump", "box", "chrd", "clip", "confric", "conn", "cyli", "disc", "empty", "filstud", "joint",
+        "logo", "ndis", "npeg", "peghole", "rect", "ring", "stug", "stud", "tooth", "tri", "wpin",
+    ];
+    let key = normalise_key(name);
+    if ["s/", "p/", "8/", "48/"].iter().any(|dir| key.starts_with(dir)) {
+        return true;
+    }
+    let Some(stem) = key.strip_suffix(".dat") else {
+        return false;
+    };
+    let digits = |s: &str| s.bytes().take_while(u8::is_ascii_digit).count();
+    let lead = digits(stem);
+    if (1..=2).contains(&lead)
+        && let Some(rest) = stem[lead..].strip_prefix('-')
+    {
+        let den = digits(rest);
+        return den > 0 && rest[den..].starts_with(|c: char| c.is_ascii_alphabetic());
+    }
+    if let Some(torus) = stem.strip_prefix('t')
+        && digits(torus) == 2
+        && torus[2..].starts_with(['i', 'o', 'q', 'r', 's'])
+    {
+        return true;
+    }
+    STEMS.iter().any(|s| stem.starts_with(s))
+}
+
+/// `true` when `transform` scales or shears (beyond rounding), which builders do to primitives
+/// and not to real bricks. Rotations and mirrored rotations are neither.
+fn scales_or_shears(transform: Affine3A) -> bool {
+    const TOLERANCE: f32 = 0.01;
+    let m = transform.matrix3;
+    let rigid = [m.x_axis, m.y_axis, m.z_axis]
+        .iter()
+        .all(|axis| (axis.length() - 1.0).abs() <= TOLERANCE)
+        && [m.x_axis.dot(m.y_axis), m.y_axis.dot(m.z_axis), m.z_axis.dot(m.x_axis)]
+            .iter()
+            .all(|dot| dot.abs() <= TOLERANCE);
+    !rigid
+}
+
+/// `true` when `block`, marked `0 !LDCAD GENERATED`, is generated geometry (a hose, a rope)
+/// rather than a generated arrangement of real bricks (a chain, a tread).
+///
+/// The library is not available here, so a primitive is told from a part by its name
+/// ([`is_primitive_or_subpart_name`]) or by being scaled ([`scales_or_shears`]).
+fn is_generated_geometry(block: &LdrFile) -> bool {
+    has_geometry(block)
+        || block.lines.iter().any(|l| match l {
+            Line::SubfileRef(sub) => is_primitive_or_subpart_name(&sub.file) || scales_or_shears(sub.affine()),
+            _ => false,
+        })
+}
+
 /// `true` when `block` explicitly declares itself as an LDraw part, subpart, primitive,
 /// shortcut, or LDCad-generated flexible part rather than a submodel.
 fn has_part_declaration(block: &LdrFile) -> bool {
     block.lines.iter().any(|l| match l {
-        Line::Meta(Meta::LDrawOrg(org)) => {
-            let Some(kind) = org.split_whitespace().next() else {
-                return false;
-            };
-            !kind.eq_ignore_ascii_case("model") && !kind.eq_ignore_ascii_case("unofficial_model")
-        }
+        Line::Meta(Meta::LDrawOrg(org)) => org.split_whitespace().next().is_some_and(is_ldraw_org_part_type),
         Line::Meta(Meta::Comment(text)) => {
             let trimmed = text.trim();
             trimmed.eq_ignore_ascii_case("unofficial part")
-                || trimmed
+                || (trimmed
                     .get(..16)
                     .is_some_and(|prefix| prefix.eq_ignore_ascii_case("!ldcad generated"))
+                    && is_generated_geometry(block))
         }
         _ => false,
     })
@@ -293,7 +366,7 @@ fn has_part_declaration(block: &LdrFile) -> bool {
 /// A block is a submodel when any of these holds, and a custom part otherwise:
 /// - it is the main (first) block;
 /// - it does not declare itself a part (`0 !LDRAW_ORG <part-type>`, `0 UNOFFICIAL PART`, or
-///   `0 !LDCAD GENERATED`) AND either its name has a `.ldr` / `.mpd` extension or it has no
+///   `0 !LDCAD GENERATED` on a block of generated geometry) AND either its name has a `.ldr` / `.mpd` extension or it has no
 ///   geometry lines of its own;
 /// - it references (type 1) another embedded block that is itself a submodel.
 ///
@@ -792,5 +865,102 @@ mod tests {
         let reloaded = open_model_str(&saved, Some("steps.mpd")).unwrap();
         let reloaded_steps: Vec<u32> = reloaded.placements().iter().map(|p| p.step).collect();
         assert_eq!(reloaded_steps, [0, 1, 2]);
+    }
+
+    #[test]
+    fn only_real_part_types_declare_a_block_a_part() {
+        let open = |org: &str| {
+            let text = format!(
+                "0 FILE main.ldr\n\
+                 1 16 0 0 0 1 0 0 0 1 0 0 0 1 sub.ldr\n\
+                 0 FILE sub.ldr\n\
+                 0 !LDRAW_ORG {org}\n\
+                 1 4 0 0 0 1 0 0 0 1 0 0 0 1 3001.dat\n\
+                 1 4 40 0 0 1 0 0 0 1 0 0 0 1 3002.dat\n"
+            );
+            open_model_str(&text, Some("main.mpd")).unwrap().len()
+        };
+        for org in [
+            "Unofficial Model",
+            "Official Model",
+            "Submodel",
+            "Model",
+            "Unofficial_Model",
+            "Unofficial Submodel",
+            "",
+        ] {
+            assert_eq!(open(org), 2, "{org:?} is a submodel");
+        }
+        for org in [
+            "Part UPDATE 2020-01",
+            "Unofficial_Part",
+            "UNOFFICIAL_SUBPART",
+            "Primitive",
+            "8_Primitive",
+            "Unofficial_48_Primitive",
+            "unofficial_shortcut",
+        ] {
+            assert_eq!(open(org), 1, "{org:?} is a part");
+        }
+    }
+
+    #[test]
+    fn ldcad_generated_chain_of_library_parts_stays_individual_bricks() {
+        // Links are rotated, mirrored and carry rounded matrix values, but none is scaled.
+        let text = "0 FILE main.ldr\n\
+                    1 0 0 0 0 1 0 0 0 1 0 0 0 1 chain.ldr\n\
+                    0 FILE chain.ldr\n\
+                    0 !LDCAD GENERATED [generator=LDCad 1.6d]\n\
+                    1 16 0 0 0 1 0 0 0 1 0 0 0 1 3711.dat\n\
+                    1 16 0 0 16 1 0 0 0 0.7071 -0.7071 0 0.7071 0.7071 3711.dat\n\
+                    1 16 0 0 32 -1 0 0 0 1 0 0 0 1 3711.dat\n";
+        let model = open_model_str(text, Some("main.mpd")).unwrap();
+        assert_eq!(model.len(), 3);
+        assert!(model.placements().iter().all(|p| p.part.as_str() == "3711.dat"));
+        assert!(extract_mpd_custom_parts(text.as_bytes()).is_empty());
+    }
+
+    #[test]
+    fn ldcad_generated_block_with_geometry_or_primitives_is_a_part() {
+        for body in [
+            "3 16 0 0 0 1 0 0 0 1 0",
+            "2 24 0 0 0 1 0 0",
+            "1 16 0 0 0 1 0 0 0 1 0 0 0 1 4-4cyli.dat",
+            "1 16 0 0 0 1 0 0 0 1 0 0 0 1 48\\1-4edge.dat",
+            "1 16 0 0 0 1 0 0 0 1 0 0 0 1 stud4.dat",
+            "1 16 0 0 0 1 0 0 0 1 0 0 0 1 t04o2000.dat",
+            "1 16 0 0 0 1 0 0 0 250 0 0 0 1 u9999.dat",
+        ] {
+            let text = format!(
+                "0 FILE main.ldr\n\
+                 1 0 0 0 0 1 0 0 0 1 0 0 0 1 hose.ldr\n\
+                 0 FILE hose.ldr\n\
+                 0 !LDCAD GENERATED [generator=LDCad 1.6d]\n\
+                 {body}\n"
+            );
+            let model = open_model_str(&text, Some("main.mpd")).unwrap();
+            assert_eq!(model.len(), 1, "{body}");
+            assert_eq!(model.placements()[0].part.as_str(), "hose.ldr", "{body}");
+        }
+    }
+
+    #[test]
+    fn rotstep_is_a_step_boundary_and_survives_a_round_trip() {
+        let text = "1 4 0 0 0 1 0 0 0 1 0 0 0 1 3001.dat\n\
+                    0 ROTSTEP 30 45 0 ABS\n\
+                    1 4 0 0 0 1 0 0 0 1 0 0 0 1 3002.dat\n\
+                    0 ROTSTEP END\n\
+                    0 STEP\n\
+                    1 4 0 0 0 1 0 0 0 1 0 0 0 1 3003.dat\n\
+                    0 ROTSTEPS are not a command\n\
+                    1 4 0 0 0 1 0 0 0 1 0 0 0 1 3004.dat\n";
+        let model = open_model_str(text, Some("rot.ldr")).unwrap();
+        let steps: Vec<u32> = model.placements().iter().map(|p| p.step).collect();
+        assert_eq!(steps, [0, 1, 2, 2]);
+
+        let doc = crate::parser::parse_str(text, Some("rot.ldr")).unwrap();
+        let written = try_write_document(&doc).unwrap();
+        assert!(written.contains("0 ROTSTEP 30 45 0 ABS\n"), "{written}");
+        assert!(written.contains("0 ROTSTEP END\n"), "{written}");
     }
 }
