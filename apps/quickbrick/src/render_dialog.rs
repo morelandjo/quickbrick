@@ -661,7 +661,8 @@ impl RenderDialog {
         self.studio = StudioPreset::from_str_lossy(&prefs.studio);
         self.background = BackgroundMode::from_str_lossy(&prefs.background);
         self.background_color = prefs.background_color;
-        self.floor_color = prefs.floor_color;
+        // Saved before the floor had its own colour: it used the background colour.
+        self.floor_color = prefs.floor_color.unwrap_or(prefs.background_color);
         self.show_floor = prefs.show_floor;
         self.lighting = PtLighting {
             exposure_ev: prefs.exposure_ev.clamp(-2.5, 2.5),
@@ -896,7 +897,7 @@ impl RenderDialog {
             studio: self.studio.as_str().to_owned(),
             background: self.background.as_str().to_owned(),
             background_color: self.background_color,
-            floor_color: self.floor_color,
+            floor_color: Some(self.floor_color),
             show_floor: self.show_floor,
             exposure_ev: self.lighting.exposure_ev,
             key_intensity: self.lighting.key_intensity,
@@ -3449,6 +3450,23 @@ mod tests {
         dialog.poll_assets();
         assert!(dialog.hdri_map.is_none());
         fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn settings_without_a_floor_colour_use_the_background_colour() {
+        let prefs: RenderPreferences =
+            serde_json::from_str(r#"{"background_color": [10, 20, 30]}"#).expect("old settings");
+        let mut dialog = RenderDialog::default();
+        dialog.apply_preferences(&prefs, "");
+        assert_eq!(dialog.floor_color, [10, 20, 30]);
+
+        // A saved floor colour survives the round trip.
+        dialog.floor_color = [1, 2, 3];
+        let json = serde_json::to_string(&dialog.to_preferences()).expect("serialise");
+        let mut restored = RenderDialog::default();
+        restored.apply_preferences(&serde_json::from_str(&json).expect("parse"), "");
+        assert_eq!(restored.floor_color, [1, 2, 3]);
+        assert_eq!(restored.background_color, [10, 20, 30]);
     }
 
     #[test]

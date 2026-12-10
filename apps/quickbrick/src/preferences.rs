@@ -28,8 +28,10 @@ pub struct RenderPreferences {
     pub background: String,
     /// Custom sRGB background / cyclorama colour.
     pub background_color: [u8; 3],
-    /// Custom sRGB studio floor colour.
-    pub floor_color: [u8; 3],
+    /// Custom sRGB studio floor colour. `None` in settings saved before the floor had its own
+    /// colour, when it used `background_color`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub floor_color: Option<[u8; 3]>,
     /// Show the studio floor plane (when not in `Static Color` mode).
     pub show_floor: bool,
     /// Exposure compensation in stops (EV).
@@ -71,7 +73,7 @@ impl Default for RenderPreferences {
             studio: "light".to_owned(),
             background: "cyclorama".to_owned(),
             background_color: [225, 228, 233],
-            floor_color: [225, 228, 233],
+            floor_color: None,
             show_floor: true,
             exposure_ev: 0.0,
             key_intensity: 1.0,
@@ -114,6 +116,18 @@ pub fn record_recent_file(recent: &mut Vec<PathBuf>, path: &Path) {
     recent.retain(|existing| existing != path);
     recent.insert(0, path.to_path_buf());
     recent.truncate(MAX_RECENT_FILES);
+}
+
+/// `path` in a form that still opens after a start from another working directory.
+#[must_use]
+pub fn resolve_recent_path(path: &Path) -> PathBuf {
+    // `fs::canonicalize` gives `\\?\` paths on Windows, where `absolute` already removes `..`.
+    let resolved = if cfg!(windows) {
+        std::path::absolute(path)
+    } else {
+        fs::canonicalize(path).or_else(|_| std::path::absolute(path))
+    };
+    resolved.unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// Default location of the preferences file (`<data dir>/quickbrick/preferences.json`).

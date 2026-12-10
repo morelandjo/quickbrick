@@ -684,7 +684,7 @@ impl QuickBrickApp {
     }
 
     fn record_recent_file(&mut self, path: &Path) {
-        preferences::record_recent_file(&mut self.recent_files, path);
+        preferences::record_recent_file(&mut self.recent_files, &preferences::resolve_recent_path(path));
         self.save_preferences();
     }
 
@@ -3631,6 +3631,42 @@ mod tests {
 
     const ONE_BRICK: &str = "1 4 0 0 0 1 0 0 0 1 0 0 0 1 3001.dat\n";
     const TWO_BRICKS: &str = "1 4 0 0 0 1 0 0 0 1 0 0 0 1 3001.dat\n1 4 400 0 0 1 0 0 0 1 0 0 0 1 3001.dat\n";
+
+    #[test]
+    fn recent_files_are_absolute() {
+        let mut app = QuickBrickApp::with_library(None, ColorTable::default(), egui::Context::default());
+        // Tests run in the package directory. Both spellings are one file.
+        app.record_recent_file(Path::new("Cargo.toml"));
+        app.record_recent_file(Path::new("src/../Cargo.toml"));
+        assert_eq!(app.recent_files.len(), 1, "{:?}", app.recent_files);
+        let recent = &app.recent_files[0];
+        assert!(recent.is_absolute() && recent.is_file(), "{recent:?}");
+        assert!(!recent.to_string_lossy().starts_with(r"\\?\"), "{recent:?}");
+    }
+
+    #[test]
+    fn pathtrace_colour_buckets_share_their_source_placement() {
+        let app = {
+            let mut app = QuickBrickApp::with_library(None, ColorTable::default(), egui::Context::default());
+            app.load_model_bytes(TWO_BRICKS.as_bytes(), Path::new("two.ldr"), CameraFit::KeepView);
+            app
+        };
+        let triangle = |color| quickbrick_ldraw::FlattenedTriangle {
+            vertices: [Vec3::ZERO, Vec3::X, Vec3::Y],
+            normal: Vec3::Z,
+            color: ColorId(color),
+            bfc_culled: false,
+        };
+        let two_colours = FlattenedMesh {
+            triangles: vec![triangle(16), triangle(1)],
+            ..FlattenedMesh::default()
+        };
+        let mut inputs = app.pathtrace_inputs();
+        inputs.cached_meshes = HashMap::from([("3001.dat".to_owned(), Some(Arc::new(two_colours)))]);
+        let (_, _, placements, _) = inputs.build_geometry();
+        let sources: Vec<usize> = placements.iter().map(|p| p.source).collect();
+        assert_eq!(sources, [0, 0, 1, 1]);
+    }
 
     #[test]
     fn each_part_is_flattened_once_across_placements_and_rebuilds() {
