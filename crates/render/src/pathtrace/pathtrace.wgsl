@@ -62,7 +62,7 @@ struct PtUniforms {
     bg_color_mode: vec4<f32>,
     // Tile being rendered, in full-image pixels. `width`/`height` above are the FULL image size;
     // `accum` and `rgba_out` hold only this tile (row-major, `tile_w` wide). Must match the
-    // Rust `PtUniforms` layout (1232 bytes, 16-byte aligned).
+    // Rust `PtUniforms` layout (1248 bytes, 16-byte aligned).
     tile_x: u32,
     tile_y: u32,
     tile_w: u32,
@@ -70,6 +70,7 @@ struct PtUniforms {
     env_hdri_params: vec4<f32>,
     shadow_params: vec4<f32>,
     floor_color_pad: vec4<f32>,
+    floor_center: vec4<f32>,
     point_lights: array<PtPointLight, 32>,
 }
 
@@ -369,12 +370,8 @@ fn intersect_scene(ro: vec3<f32>, rd: vec3<f32>) -> Hit {
             let fp = ro + rd * t_floor;
             var in_floor = true;
             if u.shadow_params.w > 0.0 {
-                var center_xz = vec2<f32>(0.0, 0.0);
-                if u.instance_count > 0u {
-                    let root = tlas_nodes[0];
-                    center_xz = 0.5 * (root.bounds_min.xz + root.bounds_max.xz);
-                }
-                let d = fp.xz - center_xz;
+                // Fixed centre of the completed model, not the (animated) TLAS root.
+                let d = fp.xz - u.floor_center.xy;
                 in_floor = dot(d, d) <= u.shadow_params.w * u.shadow_params.w;
             }
             if in_floor {

@@ -475,12 +475,7 @@ fn intersect_scene(
         if t_floor > RAY_EPS && t_floor < best_t {
             let fp = ro + rd * t_floor;
             let in_floor = if floor_distance_ldu > 0.0 {
-                let (cx, cz) = scene.tlas_nodes.first().map_or((0.0, 0.0), |root| {
-                    (
-                        0.5 * (root.bounds_min[0] + root.bounds_max[0]),
-                        0.5 * (root.bounds_min[2] + root.bounds_max[2]),
-                    )
-                });
+                let (cx, cz) = scene.floor_center_xz();
                 let dx = fp.x - cx;
                 let dz = fp.z - cz;
                 dx * dx + dz * dz <= floor_distance_ldu * floor_distance_ldu
@@ -1286,6 +1281,7 @@ mod tests {
                 material_index: 0,
                 transform: Affine3A::IDENTITY,
                 step: 0,
+                source: 0,
             }],
         );
         let mut camera = Camera::default();
@@ -1376,5 +1372,51 @@ mod tests {
             0.0,
         );
         assert!(hit_infinite.is_some());
+    }
+
+    /// A partly built animation frame (TLAS smaller than the model) must clip the floor around
+    /// the completed model's centre, not around the bricks placed so far.
+    #[test]
+    fn floor_disc_is_centred_on_the_completed_model() {
+        use crate::pathtrace::{PtPlacementInput, tests::unit_cube_mesh};
+        use quickbrick_core::Affine3A;
+
+        let place = |x: f32, source| PtPlacementInput {
+            mesh_index: 0,
+            material_index: 0,
+            transform: Affine3A::from_translation(Vec3::new(x, 0.0, 0.0)),
+            step: 0,
+            source,
+        };
+        let material = PtMaterial::from_rgba_and_finish([0.8, 0.1, 0.1, 1.0], None, 0);
+        let full = PtScene::build(&[unit_cube_mesh()], vec![material], &[place(0.0, 0), place(400.0, 1)]);
+        let mut partial = PtScene::build(&[unit_cube_mesh()], vec![material], &[place(0.0, 0)]);
+        partial.bounds = full.bounds;
+
+        // Floor below the cubes; the full model is centred at x = 200, so with radius 100 the
+        // floor spans x = 100..300.
+        for scene in [&full, &partial] {
+            for (x, expected) in [
+                (-60.0, false),
+                (90.0, false),
+                (110.0, true),
+                (290.0, true),
+                (310.0, false),
+            ] {
+                let hit = intersect_scene(
+                    scene,
+                    Vec3::new(x, 100.0, 0.0),
+                    Vec3::Y,
+                    200.0,
+                    true,
+                    StudioPreset::StudioLight,
+                    Vec3::ONE,
+                    0.0,
+                    240.0,
+                    100.0,
+                );
+                assert_eq!(hit.is_some(), expected, "x = {x}");
+            }
+        }
     }
 }

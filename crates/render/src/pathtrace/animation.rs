@@ -139,13 +139,27 @@ impl VideoAnimationConfig {
     }
 }
 
+/// One mesh instance (one colour bucket of a brick).
 #[derive(Debug, Clone)]
 struct AnimatedPlacement {
     blas_root: u32,
     local_aabb: (Vec3, Vec3),
     material_id: u32,
     base_transform: Affine3A,
-    world_center: Vec3,
+    /// Index into [`PtAnimatedScene::bricks`]; all colour buckets of a brick share one entry.
+    brick: usize,
+}
+
+/// Animation state of one whole brick (one source model placement).
+#[derive(Debug, Clone)]
+struct AnimatedBrick {
+    /// Union of the world AABBs of all the brick's colour buckets.
+    world_aabb: (Vec3, Vec3),
+    /// Union of the local AABBs of all the brick's colour buckets.
+    local_aabb: (Vec3, Vec3),
+    transform: Affine3A,
+    /// Zero-based LDraw `0 STEP` index.
+    step: u32,
     /// Horizontal outward offset along the brick's local `-Y` (stud-up) axis for sideways/SNOT
     /// pieces (`Vec3::ZERO` for upright bricks). During `FallFromSky`, the brick drops clear at
     /// this offset and then pushes straight in to connect.
@@ -163,6 +177,42 @@ struct AnimatedPlacement {
     step_order_t: f32,
 }
 
+impl AnimatedBrick {
+    fn world_center(&self) -> Vec3 {
+        (self.world_aabb.0 + self.world_aabb.1) * 0.5
+    }
+
+    /// Compute `snot_standoff` and `grow_pivot` from the brick's complete local AABB.
+    fn set_motion_anchors(&mut self) {
+        let (lmin, lmax) = self.local_aabb;
+        let up_world = self.transform.transform_vector3(Vec3::NEG_Y).normalize_or_zero();
+        let up_horiz = Vec3::new(up_world.x, 0.0, up_world.z);
+        let sideways = up_horiz.length();
+        self.snot_standoff = if sideways > 0.25 {
+            let thickness = (lmax.y - lmin.y).abs();
+            let push_dist = (thickness * 1.15 + 24.0).clamp(28.0, 96.0) * sideways;
+            (up_horiz / sideways) * push_dist
+        } else {
+            Vec3::ZERO
+        };
+        let local_base = Vec3::new(0.5 * (lmin.x + lmax.x), lmax.y, 0.5 * (lmin.z + lmax.z));
+        self.grow_pivot = self.transform.transform_point3(local_base);
+    }
+}
+
+fn union_aabb(a: (Vec3, Vec3), b: (Vec3, Vec3)) -> (Vec3, Vec3) {
+    (a.0.min(b.0), a.1.max(b.1))
+}
+
+/// Normalised `[0.0, 1.0]` position of `rank` among `total` bricks.
+fn order_fraction(rank: usize, total: usize) -> f32 {
+    if total <= 1 {
+        0.0
+    } else {
+        rank as f32 / (total - 1) as f32
+    }
+}
+
 /// Pre-built BLAS + placement template that generates per-frame [`PtScene`]s for build animations
 /// without rebuilding any part BLASes.
 #[derive(Debug, Clone)]
@@ -171,6 +221,7 @@ pub struct PtAnimatedScene {
     triangles: Vec<PtTriangle>,
     materials: Vec<PtMaterial>,
     placements: Vec<AnimatedPlacement>,
+    bricks: Vec<AnimatedBrick>,
     has_manual_steps: bool,
     bounds: Option<(Vec3, Vec3)>,
     env_map: Option<Arc<PtEnvMap>>,
@@ -206,8 +257,8 @@ impl PtAnimatedScene {
         }
 
         let mut anim_placements = Vec::with_capacity(placements.len());
-        let mut world_aabbs: Vec<(Vec3, Vec3)> = Vec::with_capacity(placements.len());
-        let mut placement_steps: Vec<u32> = Vec::with_capacity(placements.len());
+        let mut bricks: Vec<AnimatedBrick> = Vec::new();
+        let mut brick_by_source: HashMap<usize, usize> = HashMap::new();
         let mut scene_bounds: Option<(Vec3, Vec3)> = None;
 
         for p in placements {
@@ -215,96 +266,71 @@ impl PtAnimatedScene {
                 continue;
             };
             let mat_id = (p.material_index.min(materials.len().saturating_sub(1))) as u32;
-            let (wmin, wmax) = transform_aabb(local_aabb.0, local_aabb.1, p.transform);
-            scene_bounds = Some(match scene_bounds {
-                Some((cmin, cmax)) => (cmin.min(wmin), cmax.max(wmax)),
-                None => (wmin, wmax),
-            });
-            let up_world = p.transform.transform_vector3(Vec3::NEG_Y).normalize_or_zero();
-            let up_horiz = Vec3::new(up_world.x, 0.0, up_world.z);
-            let sideways = up_horiz.length();
-            let snot_standoff = if sideways > 0.25 {
-                let thickness = (local_aabb.1.y - local_aabb.0.y).abs();
-                let push_dist = (thickness * 1.15 + 24.0).clamp(28.0, 96.0) * sideways;
-                (up_horiz / sideways) * push_dist
-            } else {
-                Vec3::ZERO
-            };
-            let local_base = Vec3::new(
-                0.5 * (local_aabb.0.x + local_aabb.1.x),
-                local_aabb.1.y,
-                0.5 * (local_aabb.0.z + local_aabb.1.z),
-            );
-            let grow_pivot = p.transform.transform_point3(local_base);
+            let world_aabb = transform_aabb(local_aabb.0, local_aabb.1, p.transform);
+            scene_bounds = Some(scene_bounds.map_or(world_aabb, |b| union_aabb(b, world_aabb)));
 
-            world_aabbs.push((wmin, wmax));
-            placement_steps.push(p.step);
+            let brick = *brick_by_source.entry(p.source).or_insert(bricks.len());
+            if let Some(existing) = bricks.get_mut(brick) {
+                existing.world_aabb = union_aabb(existing.world_aabb, world_aabb);
+                existing.local_aabb = union_aabb(existing.local_aabb, local_aabb);
+            } else {
+                bricks.push(AnimatedBrick {
+                    world_aabb,
+                    local_aabb,
+                    transform: p.transform,
+                    step: p.step,
+                    snot_standoff: Vec3::ZERO,
+                    grow_pivot: Vec3::ZERO,
+                    order_t: 0.0,
+                    grow_order_t: 0.0,
+                    step_order_t: 0.0,
+                });
+            }
             anim_placements.push(AnimatedPlacement {
                 blas_root,
                 local_aabb,
                 material_id: mat_id,
                 base_transform: p.transform,
-                world_center: (wmin + wmax) * 0.5,
-                snot_standoff,
-                grow_pivot,
-                order_t: 0.0,
-                grow_order_t: 0.0,
-                step_order_t: 0.0,
+                brick,
             });
+        }
+        for brick in &mut bricks {
+            brick.set_motion_anchors();
         }
 
         // Order bottom-to-top in LDraw coordinates (-Y is up, so higher Y is closer to the floor).
         // Quantise Y into 8 LDU (1-plate) layers and deterministically shuffle within each layer
         // by quantised world centre so individual bricks rain/pop in across the layer instead of
-        // moving in a solid diagonal chunk, while multi-colour buckets of the same brick stay synced.
-        let mut keys: Vec<(usize, i32, u64)> = anim_placements
+        // moving in a solid diagonal chunk.
+        let total = bricks.len();
+        let mut keys: Vec<(i32, u64, usize)> = bricks
             .iter()
             .enumerate()
-            .map(|(i, p)| {
-                let layer = -(p.world_center.y / 8.0).round() as i32;
-                let hash = hash_brick_center(p.world_center);
-                (i, layer, hash)
+            .map(|(i, b)| {
+                let center = b.world_center();
+                (-(center.y / 8.0).round() as i32, hash_brick_center(center), i)
             })
             .collect();
-        keys.sort_by_key(|&(_, layer, hash)| (layer, hash));
-
-        // Assign normalised [0, 1] order_t, keeping bricks with identical (layer, hash) synced.
-        let total = keys.len().max(1);
-        let mut rank_for_group = 0usize;
-        for (rank, &(idx, layer, hash)) in keys.iter().enumerate() {
-            if rank > 0 && (layer, hash) != (keys[rank - 1].1, keys[rank - 1].2) {
-                rank_for_group = rank;
-            }
-            anim_placements[idx].order_t = if total <= 1 {
-                0.0
-            } else {
-                rank_for_group as f32 / (total - 1) as f32
-            };
+        keys.sort_unstable();
+        for (rank, &(_, _, idx)) in keys.iter().enumerate() {
+            bricks[idx].order_t = order_fraction(rank, total);
         }
 
         // Compute ground-up connectivity order for GrowIntoPlace so overhanging/drooping parts
         // (such as tree branches and hanging leaves) wait until a connected piece exists.
-        compute_connected_grow_order(&mut anim_placements, &world_aabbs, scene_bounds);
+        compute_connected_grow_order(&mut bricks, scene_bounds);
 
-        // Compute instruction-manual `0 STEP` order (preserving multi-colour sub-mesh sync).
-        let has_manual_steps = placement_steps.iter().any(|&s| s > 0);
+        // Compute instruction-manual `0 STEP` order.
+        let has_manual_steps = bricks.iter().any(|b| b.step > 0);
         if has_manual_steps {
-            let mut step_keys: Vec<(usize, u32, u64)> = anim_placements
+            let mut step_keys: Vec<(u32, u64, usize)> = bricks
                 .iter()
                 .enumerate()
-                .map(|(i, p)| (i, placement_steps[i], hash_brick_center(p.world_center)))
+                .map(|(i, b)| (b.step, hash_brick_center(b.world_center()), i))
                 .collect();
-            step_keys.sort_by_key(|&(_, step, hash)| (step, hash));
-            let mut rank_for_group = 0usize;
-            for (rank, &(idx, step, hash)) in step_keys.iter().enumerate() {
-                if rank > 0 && (step, hash) != (step_keys[rank - 1].1, step_keys[rank - 1].2) {
-                    rank_for_group = rank;
-                }
-                anim_placements[idx].step_order_t = if total <= 1 {
-                    0.0
-                } else {
-                    rank_for_group as f32 / (total - 1) as f32
-                };
+            step_keys.sort_unstable();
+            for (rank, &(_, _, idx)) in step_keys.iter().enumerate() {
+                bricks[idx].step_order_t = order_fraction(rank, total);
             }
         }
 
@@ -313,6 +339,7 @@ impl PtAnimatedScene {
             triangles,
             materials,
             placements: anim_placements,
+            bricks,
             has_manual_steps,
             bounds: scene_bounds,
             env_map,
@@ -394,12 +421,15 @@ impl PtAnimatedScene {
         let mut world_aabbs = Vec::with_capacity(self.placements.len());
 
         for p in &self.placements {
+            let Some(brick) = self.bricks.get(p.brick) else {
+                continue;
+            };
             let order_t = if config.build_order == VideoBuildOrder::ManualSteps && self.has_manual_steps {
-                p.step_order_t
+                brick.step_order_t
             } else {
                 match config.build_mode {
-                    VideoBuildAnimation::GrowIntoPlace => p.grow_order_t,
-                    VideoBuildAnimation::FallFromSky | VideoBuildAnimation::None => p.order_t,
+                    VideoBuildAnimation::GrowIntoPlace => brick.grow_order_t,
+                    VideoBuildAnimation::FallFromSky | VideoBuildAnimation::None => brick.order_t,
                 }
             };
             let start_t = order_t * stagger_span;
@@ -413,7 +443,7 @@ impl PtAnimatedScene {
                 let u = ((t - start_t) / brick_dur).clamp(0.0, 1.0);
                 match config.build_mode {
                     VideoBuildAnimation::FallFromSky => {
-                        if p.snot_standoff.length_squared() > 1e-4 {
+                        if brick.snot_standoff.length_squared() > 1e-4 {
                             // Two-stage SNOT arrival: drop clear of the side studs, then push
                             // straight inward along the stud axis to snap into place.
                             const DROP_SPLIT: f32 = 0.62;
@@ -422,12 +452,12 @@ impl PtAnimatedScene {
                                 let inv = 1.0 - du;
                                 let ease = 1.0 - inv * inv * inv;
                                 let y_offset = -drop_height * (1.0 - ease);
-                                p.snot_standoff + Vec3::new(0.0, y_offset, 0.0)
+                                brick.snot_standoff + Vec3::new(0.0, y_offset, 0.0)
                             } else {
                                 let pu = ((u - DROP_SPLIT) / (1.0 - DROP_SPLIT)).clamp(0.0, 1.0);
                                 let inv = 1.0 - pu;
                                 let ease = 1.0 - inv * inv * inv;
-                                p.snot_standoff * (1.0 - ease)
+                                brick.snot_standoff * (1.0 - ease)
                             };
                             Affine3A::from_translation(offset) * p.base_transform
                         } else {
@@ -445,7 +475,7 @@ impl PtAnimatedScene {
                         let c3 = c1 + 1.0;
                         let um1 = u - 1.0;
                         let scale = (1.0 + c3 * um1 * um1 * um1 + c1 * um1 * um1).clamp(0.02, 1.12);
-                        let pivot = p.grow_pivot;
+                        let pivot = brick.grow_pivot;
                         Affine3A::from_translation(pivot)
                             * Affine3A::from_scale(Vec3::splat(scale))
                             * Affine3A::from_translation(-pivot)
@@ -490,19 +520,13 @@ impl PtAnimatedScene {
 /// from floor-touching bricks. Each hop adds a base cost plus a small droop penalty when moving
 /// downward (higher `+Y` in LDraw `-Y`-up space) and deterministic per-brick jitter, so trunks and
 /// supporting branches grow first and hanging/drooping sub-assemblies wait for their parent.
-fn compute_connected_grow_order(
-    placements: &mut [AnimatedPlacement],
-    world_aabbs: &[(Vec3, Vec3)],
-    scene_bounds: Option<(Vec3, Vec3)>,
-) {
-    let n = placements.len();
-    if n == 0 {
+fn compute_connected_grow_order(bricks: &mut [AnimatedBrick], scene_bounds: Option<(Vec3, Vec3)>) {
+    let n = bricks.len();
+    if n <= 1 {
+        // `grow_order_t` is already 0.0.
         return;
     }
-    if n == 1 {
-        placements[0].grow_order_t = 0.0;
-        return;
-    }
+    let world_aabbs: Vec<(Vec3, Vec3)> = bricks.iter().map(|b| b.world_aabb).collect();
     let Some((_, scene_max)) = scene_bounds else {
         return;
     };
@@ -569,8 +593,8 @@ fn compute_connected_grow_order(
         neighbors.dedup();
     }
 
-    // Precompute deterministic hashes so multi-colour sub-meshes stay synced and tie-breaking is organic.
-    let hashes: Vec<u64> = placements.iter().map(|p| hash_brick_center(p.world_center)).collect();
+    // Precompute deterministic hashes so tie-breaking is organic.
+    let hashes: Vec<u64> = bricks.iter().map(|b| hash_brick_center(b.world_center())).collect();
 
     // Dijkstra flood-fill from floor-touching bricks (LDraw -Y is up, so max Y is the floor).
     let floor_y = scene_max.y;
@@ -592,9 +616,9 @@ fn compute_connected_grow_order(
             if d > dist[u] {
                 continue;
             }
-            let uy = placements[u].world_center.y;
+            let uy = bricks[u].world_center().y;
             for &v in &adj[u] {
-                let vy = placements[v].world_center.y;
+                let vy = bricks[v].world_center().y;
                 // Prefer building upward/horizontally before drooping downward (+Y in LDraw).
                 let droop_penalty: u32 = if vy > uy + 4.0 { 350 } else { 0 };
                 let jitter = (hashes[v] % 250) as u32;
@@ -633,30 +657,10 @@ fn compute_connected_grow_order(
         run_dijkstra(&mut dist, &mut heap);
     }
 
-    // Keep multi-colour sub-meshes of the same brick synced by using the minimum distance per hash.
-    let mut min_by_hash: HashMap<u64, u32> = HashMap::with_capacity(n);
-    for (i, &h) in hashes.iter().enumerate() {
-        min_by_hash
-            .entry(h)
-            .and_modify(|cur| *cur = (*cur).min(dist[i]))
-            .or_insert(dist[i]);
-    }
-
-    let mut keys: Vec<(usize, u32, u64)> = (0..n)
-        .map(|i| {
-            let h = hashes[i];
-            let synced_d = min_by_hash.get(&h).copied().unwrap_or(dist[i]);
-            (i, synced_d, h)
-        })
-        .collect();
-    keys.sort_by_key(|&(_, d, h)| (d, h));
-
-    let mut rank_for_group = 0usize;
-    for (rank, &(idx, d, h)) in keys.iter().enumerate() {
-        if rank > 0 && (d, h) != (keys[rank - 1].1, keys[rank - 1].2) {
-            rank_for_group = rank;
-        }
-        placements[idx].grow_order_t = rank_for_group as f32 / (n - 1) as f32;
+    let mut keys: Vec<(u32, u64, usize)> = (0..n).map(|i| (dist[i], hashes[i], i)).collect();
+    keys.sort_unstable();
+    for (rank, &(_, _, idx)) in keys.iter().enumerate() {
+        bricks[idx].grow_order_t = order_fraction(rank, n);
     }
 }
 
@@ -681,8 +685,7 @@ fn aabb_connected(a: (Vec3, Vec3), b: (Vec3, Vec3)) -> bool {
 }
 
 /// Deterministic spatial hash of a brick's quantised world centre, used to shuffle brick arrival
-/// order within each horizontal plate layer while keeping multi-colour sub-meshes of the same
-/// brick synced.
+/// order within each horizontal plate layer.
 fn hash_brick_center(center: Vec3) -> u64 {
     let qx = (center.x.round() as i64) as u64;
     let qy = (center.y.round() as i64) as u64;
@@ -773,18 +776,21 @@ mod tests {
                 material_index: 0,
                 transform: Affine3A::from_translation(Vec3::new(0.0, -48.0, 0.0)),
                 step: 0,
+                source: 0,
             },
             PtPlacementInput {
                 mesh_index: 0,
                 material_index: 0,
                 transform: Affine3A::from_translation(Vec3::new(0.0, 0.0, 0.0)),
                 step: 0,
+                source: 1,
             },
             PtPlacementInput {
                 mesh_index: 0,
                 material_index: 0,
                 transform: Affine3A::from_translation(Vec3::new(0.0, -24.0, 0.0)),
                 step: 0,
+                source: 2,
             },
         ];
         let anim = PtAnimatedScene::build(&meshes, mats, &placements, None, None);
@@ -833,12 +839,13 @@ mod tests {
             material_index: 0,
             transform: snot_xform,
             step: 0,
+            source: 0,
         }];
         let anim = PtAnimatedScene::build(&meshes, mats, &placements, None, None);
 
         // Standoff must point strictly outward in +X, and grow_pivot must lie on the anti-stud
         // back face (X = 80 - 24 = 56).
-        let p = &anim.placements[0];
+        let p = &anim.bricks[0];
         assert!(
             p.snot_standoff.x > 25.0,
             "standoff should be outward +X: {:?}",
@@ -914,46 +921,52 @@ mod tests {
                 material_index: 0,
                 transform: Affine3A::from_translation(Vec3::new(0.0, 0.0, 0.0)),
                 step: 0,
+                source: 0,
             },
             PtPlacementInput {
                 mesh_index: 0,
                 material_index: 0,
                 transform: Affine3A::from_translation(Vec3::new(0.0, -24.0, 0.0)),
                 step: 0,
+                source: 1,
             },
             PtPlacementInput {
                 mesh_index: 0,
                 material_index: 0,
                 transform: Affine3A::from_translation(Vec3::new(0.0, -48.0, 0.0)),
                 step: 0,
+                source: 2,
             },
             PtPlacementInput {
                 mesh_index: 0,
                 material_index: 0,
                 transform: Affine3A::from_translation(Vec3::new(20.0, -48.0, 0.0)),
                 step: 0,
+                source: 3,
             },
             PtPlacementInput {
                 mesh_index: 0,
                 material_index: 0,
                 transform: Affine3A::from_translation(Vec3::new(40.0, -48.0, 0.0)),
                 step: 0,
+                source: 4,
             },
             PtPlacementInput {
                 mesh_index: 0,
                 material_index: 0,
                 transform: Affine3A::from_translation(Vec3::new(40.0, -24.0, 0.0)),
                 step: 0,
+                source: 5,
             },
         ];
         let anim = PtAnimatedScene::build(&meshes, mats, &placements, None, None);
 
-        let t_base = anim.placements[0].grow_order_t;
-        let t_mid = anim.placements[1].grow_order_t;
-        let t_top = anim.placements[2].grow_order_t;
-        let t_arm1 = anim.placements[3].grow_order_t;
-        let t_arm2 = anim.placements[4].grow_order_t;
-        let t_leaf = anim.placements[5].grow_order_t;
+        let t_base = anim.bricks[0].grow_order_t;
+        let t_mid = anim.bricks[1].grow_order_t;
+        let t_top = anim.bricks[2].grow_order_t;
+        let t_arm1 = anim.bricks[3].grow_order_t;
+        let t_arm2 = anim.bricks[4].grow_order_t;
+        let t_leaf = anim.bricks[5].grow_order_t;
 
         assert!(t_base < t_mid, "base ({t_base}) must grow before mid ({t_mid})");
         assert!(t_mid < t_top, "mid ({t_mid}) must grow before top ({t_top})");
@@ -981,26 +994,29 @@ mod tests {
                 material_index: 0,
                 transform: Affine3A::from_translation(Vec3::new(0.0, -48.0, 0.0)),
                 step: 0,
+                source: 0,
             },
             PtPlacementInput {
                 mesh_index: 0,
                 material_index: 0,
                 transform: Affine3A::from_translation(Vec3::new(0.0, -24.0, 0.0)),
                 step: 1,
+                source: 1,
             },
             PtPlacementInput {
                 mesh_index: 0,
                 material_index: 0,
                 transform: Affine3A::from_translation(Vec3::new(0.0, 0.0, 0.0)),
                 step: 2,
+                source: 2,
             },
         ];
         let anim = PtAnimatedScene::build(&meshes, mats, &placements, None, None);
         assert!(anim.has_manual_steps);
-        assert!(anim.placements[0].step_order_t < anim.placements[1].step_order_t);
-        assert!(anim.placements[1].step_order_t < anim.placements[2].step_order_t);
+        assert!(anim.bricks[0].step_order_t < anim.bricks[1].step_order_t);
+        assert!(anim.bricks[1].step_order_t < anim.bricks[2].step_order_t);
         // Meanwhile Auto order is still bottom-to-top (lowest brick first).
-        assert!(anim.placements[2].order_t < anim.placements[0].order_t);
+        assert!(anim.bricks[2].order_t < anim.bricks[0].order_t);
 
         let cfg = VideoAnimationConfig {
             build_mode: VideoBuildAnimation::GrowIntoPlace,
@@ -1013,5 +1029,102 @@ mod tests {
         };
         let (first, _) = anim.build_frame_scene(&cfg, 0, cfg.total_frames());
         assert_eq!(first.instances.len(), 1);
+    }
+
+    /// A 1x1 brick with a thin print on its front face, as two colour buckets of `source` 0, plus
+    /// other bricks (the last one sideways) so the build order has room to separate the buckets.
+    fn printed_brick_scene() -> PtAnimatedScene {
+        let print = PtMeshInput {
+            triangles: vec![(
+                [
+                    Vec3::new(-6.0, 2.0, -10.0),
+                    Vec3::new(6.0, 2.0, -10.0),
+                    Vec3::new(6.0, 5.0, -10.0),
+                ],
+                Vec3::NEG_Z,
+            )],
+        };
+        let place = |mesh_index, transform, step, source| PtPlacementInput {
+            mesh_index,
+            material_index: 0,
+            transform,
+            step,
+            source,
+        };
+        let sideways = Affine3A::from_cols(
+            Vec3::new(0.0, 1.0, 0.0).into(),
+            Vec3::new(-1.0, 0.0, 0.0).into(),
+            Vec3::new(0.0, 0.0, 1.0).into(),
+            Vec3::new(80.0, -100.0, 0.0).into(),
+        );
+        let mut placements = vec![
+            place(0, sideways, 1, 0),
+            place(1, sideways, 1, 0),
+            place(0, Affine3A::IDENTITY, 0, 1),
+            place(1, Affine3A::IDENTITY, 0, 1),
+        ];
+        for i in 0..6 {
+            let x = i as f32 * 20.0;
+            placements.push(place(0, Affine3A::from_translation(Vec3::new(x, -24.0, 0.0)), 1, 2 + i));
+        }
+        let material = PtMaterial::from_rgba_and_finish([0.8, 0.1, 0.1, 1.0], Some(&ColorFinish::Solid), 0);
+        PtAnimatedScene::build(&[unit_cube_mesh(), print], vec![material], &placements, None, None)
+    }
+
+    #[test]
+    fn colour_buckets_of_one_brick_move_together() {
+        let anim = printed_brick_scene();
+        let root_of = |i: usize| anim.placements[i].blas_root;
+        let (body, print) = (root_of(0), root_of(1));
+        for build_mode in [VideoBuildAnimation::FallFromSky, VideoBuildAnimation::GrowIntoPlace] {
+            for build_order in VideoBuildOrder::ALL {
+                let cfg = VideoAnimationConfig {
+                    build_mode,
+                    build_order,
+                    duration_secs: 4.0,
+                    fps: 30,
+                    ..VideoAnimationConfig::default()
+                };
+                let total = cfg.total_frames();
+                for frame in 0..total {
+                    let (scene, _) = anim.build_frame_scene(&cfg, frame, total);
+                    // Every print instance must use exactly the transform of some brick body.
+                    let transforms = |root: u32| -> Vec<[[f32; 4]; 3]> {
+                        scene
+                            .instances
+                            .iter()
+                            .filter(|inst| inst.blas_root == root)
+                            .map(|inst| [inst.inv_row0, inst.inv_row1, inst.inv_row2])
+                            .collect()
+                    };
+                    let bodies = transforms(body);
+                    let prints = transforms(print);
+                    for p in &prints {
+                        assert!(
+                            bodies.contains(p),
+                            "{build_mode:?}/{build_order:?} frame {frame}: print apart from its brick"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn floor_disc_center_stays_fixed_while_bricks_appear() {
+        let anim = printed_brick_scene();
+        let expected = anim.build_full_scene().floor_center_xz();
+        assert!(expected.0 > 20.0, "the model is off-centre: {expected:?}");
+        for build_mode in [VideoBuildAnimation::FallFromSky, VideoBuildAnimation::GrowIntoPlace] {
+            let cfg = VideoAnimationConfig {
+                build_mode,
+                ..VideoAnimationConfig::default()
+            };
+            let total = cfg.total_frames();
+            for frame in [0, total / 4, total / 2, total - 1] {
+                let (scene, _) = anim.build_frame_scene(&cfg, frame, total);
+                assert_eq!(scene.floor_center_xz(), expected, "{build_mode:?} frame {frame}");
+            }
+        }
     }
 }

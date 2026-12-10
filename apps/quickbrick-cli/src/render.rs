@@ -272,7 +272,7 @@ fn build_scene_inputs(
 
     let mut placements: Vec<PtPlacementInput> = Vec::new();
 
-    for placement in model.placements() {
+    for (source, placement) in model.placements().iter().enumerate() {
         let key = normalise_part_key(placement.part.as_str());
         if !part_buckets.contains_key(&key) {
             let mut buckets_for_part = Vec::new();
@@ -311,6 +311,7 @@ fn build_scene_inputs(
                     material_index,
                     transform: placement.transform,
                     step: placement.step,
+                    source,
                 });
             }
         }

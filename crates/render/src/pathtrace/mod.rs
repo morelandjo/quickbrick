@@ -357,6 +357,9 @@ pub struct PtPlacementInput {
     pub transform: Affine3A,
     /// Zero-based instruction-manual build step index (`0` when no `0 STEP` markers exist).
     pub step: u32,
+    /// Index of the model placement this entry came from. A multi-colour part is split into one
+    /// entry per colour; entries with the same `source` move together in build animations.
+    pub source: usize,
 }
 
 /// Flat 2-level BVH scene shared identically by GPU compute and CPU backends.
@@ -376,6 +379,16 @@ pub struct PtScene {
 }
 
 impl PtScene {
+    /// Horizontal `(x, z)` centre of the studio floor disc: the centre of the *completed* model's
+    /// bounds, so the disc stays still while an animation adds bricks. Both backends use this.
+    #[must_use]
+    pub fn floor_center_xz(&self) -> (f32, f32) {
+        self.bounds.map_or((0.0, 0.0), |(min, max)| {
+            let center = (min + max) * 0.5;
+            (center.x, center.z)
+        })
+    }
+
     /// Build a 2-level BVH (per-mesh BLAS + scene TLAS) from unique part meshes, materials, and
     /// placed instances.
     #[must_use]
@@ -850,6 +863,7 @@ mod tests {
             material_index: 0,
             transform: Affine3A::IDENTITY,
             step: 0,
+            source: 0,
         }];
         let scene = PtScene::build(&meshes, materials, &placements);
         assert_eq!(scene.instances.len(), 1);
@@ -904,6 +918,7 @@ mod tests {
                 material_index: 0,
                 transform: Affine3A::IDENTITY,
                 step: 0,
+                source: 0,
             }],
         );
         let camera = Camera::default();
@@ -949,6 +964,7 @@ mod tests {
                 material_index: 0,
                 transform: Affine3A::IDENTITY,
                 step: 0,
+                source: 0,
             }],
         );
         let mut camera = Camera::default();
@@ -1016,6 +1032,7 @@ mod tests {
                 material_index: 0,
                 transform: Affine3A::IDENTITY,
                 step: 0,
+                source: 0,
             }],
         );
         let mut camera = Camera::default();
