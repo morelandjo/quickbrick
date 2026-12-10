@@ -927,7 +927,12 @@ fn eval_studio_dome(scene: &PtScene, rd: Vec3, studio: StudioPreset, lighting: P
         && env_map.width > 0
         && env_map.height > 0
     {
-        let rgb = env_map.sample(rd.to_array(), lighting.hdri_rotation_deg.to_radians());
+        let tilt_rad = if lighting.hdri_horizon_tilt_deg.is_finite() {
+            lighting.hdri_horizon_tilt_deg.clamp(-45.0, 45.0).to_radians()
+        } else {
+            0.0
+        };
+        let rgb = env_map.sample_tilted(rd.to_array(), lighting.hdri_rotation_deg.to_radians(), tilt_rad);
         return Vec3::from_array(rgb) * lighting.env_intensity.max(0.0);
     }
     let elev = (-rd.y).clamp(-1.0, 1.0);
@@ -965,7 +970,19 @@ fn eval_studio_env(
     if primary_ray {
         return match background {
             BackgroundMode::SolidColor => bg_rgb,
-            BackgroundMode::Environment => eval_studio_dome(scene, rd, studio, lighting),
+            BackgroundMode::Environment => {
+                let dome = eval_studio_dome(scene, rd, studio, lighting);
+                if scene.env_map.as_ref().is_some_and(|e| e.width > 0 && e.height > 0) {
+                    let bg_scale = if lighting.hdri_bg_brightness.is_finite() {
+                        lighting.hdri_bg_brightness.clamp(0.05, 4.0)
+                    } else {
+                        1.0
+                    };
+                    dome * bg_scale
+                } else {
+                    dome
+                }
+            }
             BackgroundMode::Cyclorama => {
                 let elev = (-rd.y).clamp(-1.0, 1.0);
                 let t = (elev * 0.5 + 0.5).clamp(0.0, 1.0);

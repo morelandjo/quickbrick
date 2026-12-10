@@ -69,11 +69,13 @@ struct PtUniforms {
     floor_color_pad: [f32; 4],
     /// `[x, z, 0, 0]` centre of the floor disc (see `PtScene::floor_center_xz`).
     floor_center: [f32; 4],
+    /// `[hdri_horizon_tilt_rad, hdri_bg_brightness, 0.0, 0.0]`.
+    hdri_adjust: [f32; 4],
     point_lights: [GpuPointLight; MAX_PT_POINT_LIGHTS],
 }
 
-// Must match `PtUniforms` in pathtrace.wgsl: 224 + 32*32 = 1248 bytes, a multiple of 16.
-const _: () = assert!(std::mem::size_of::<PtUniforms>() == 1248);
+// Must match `PtUniforms` in pathtrace.wgsl: 240 + 32*32 = 1264 bytes, a multiple of 16.
+const _: () = assert!(std::mem::size_of::<PtUniforms>() == 1264);
 
 /// One rectangular region of the image, in full-image pixel coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -705,6 +707,20 @@ impl GpuPathTracer {
             ],
             floor_color_pad: [floor_linear[0], floor_linear[1], floor_linear[2], 0.0],
             floor_center: [self.floor_center_xz.0, self.floor_center_xz.1, 0.0, 0.0],
+            hdri_adjust: [
+                if lighting.hdri_horizon_tilt_deg.is_finite() {
+                    lighting.hdri_horizon_tilt_deg.clamp(-45.0, 45.0).to_radians()
+                } else {
+                    0.0
+                },
+                if lighting.hdri_bg_brightness.is_finite() {
+                    lighting.hdri_bg_brightness.clamp(0.05, 4.0)
+                } else {
+                    1.0
+                },
+                0.0,
+                0.0,
+            ],
             point_lights: gpu_lights,
         };
         let result = self.step_tiles(base, batch_samples);

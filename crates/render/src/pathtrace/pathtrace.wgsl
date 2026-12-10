@@ -62,7 +62,7 @@ struct PtUniforms {
     bg_color_mode: vec4<f32>,
     // Tile being rendered, in full-image pixels. `width`/`height` above are the FULL image size;
     // `accum` and `rgba_out` hold only this tile (row-major, `tile_w` wide). Must match the
-    // Rust `PtUniforms` layout (1248 bytes, 16-byte aligned).
+    // Rust `PtUniforms` layout (1264 bytes, 16-byte aligned).
     tile_x: u32,
     tile_y: u32,
     tile_w: u32,
@@ -71,6 +71,7 @@ struct PtUniforms {
     shadow_params: vec4<f32>,
     floor_color_pad: vec4<f32>,
     floor_center: vec4<f32>,
+    hdri_adjust: vec4<f32>,
     point_lights: array<PtPointLight, 32>,
 }
 
@@ -555,7 +556,8 @@ fn sample_hdri(rd: vec3<f32>) -> vec3<f32> {
     let h = u32(hf);
     let az = atan2(rd.z, rd.x) + u.env_hdri_params.z;
     let uu = fract(az / TAU);
-    let vv = acos(clamp(-rd.y, -1.0, 1.0)) / PI;
+    let theta = clamp(acos(clamp(-rd.y, -1.0, 1.0)) - u.hdri_adjust.x, 0.0, PI);
+    let vv = theta / PI;
     let fx = uu * wf - 0.5;
     let fy = vv * hf - 0.5;
     let ix = i32(floor(fx));
@@ -622,8 +624,12 @@ fn eval_studio_env(rd: vec3<f32>, primary_ray: bool) -> vec3<f32> {
     if primary_ray {
         let bg_mode = u.bg_color_mode.w;
         if bg_mode > 1.5 {
-            // Visible Environment / HDRI backdrop.
-            return eval_studio_dome(rd);
+            // Visible Environment / HDRI backdrop (with optional HDRI background brightness).
+            let dome = eval_studio_dome(rd);
+            if u.env_hdri_params.x >= 1.0 && u.env_hdri_params.y >= 1.0 {
+                return dome * u.hdri_adjust.y;
+            }
+            return dome;
         }
         if bg_mode > 0.5 {
             // Solid static background (pre-inverted for ACES + exposure so output matches #RRGGBB).

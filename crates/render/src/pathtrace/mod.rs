@@ -235,6 +235,12 @@ pub struct PtLighting {
     pub brick_seams: f32,
     /// Horizontal rotation of a loaded equirectangular HDRI environment in degrees (`0..=360`).
     pub hdri_rotation_deg: f32,
+    /// Vertical horizon tilt of a loaded equirectangular HDRI in degrees (`-45..=45`). Positive
+    /// values pull the upper sky/clouds downward into frame behind a downward-pitched camera.
+    pub hdri_horizon_tilt_deg: f32,
+    /// Brightness multiplier on the visible HDRI background (`0.1..=3.0`, default `1.0`),
+    /// independent of `env_intensity` (which controls ambient/indirect brick lighting).
+    pub hdri_bg_brightness: f32,
     /// World-space tile size in LDU for a custom floor texture (`20..=2000`, default `240` = 12 studs).
     pub floor_tile_ldu: f32,
     /// Horizontal radius in LDU of the studio floor disc around the model center (`0.0` = infinite).
@@ -253,6 +259,8 @@ impl Default for PtLighting {
             env_intensity: 0.85,
             brick_seams: 0.45,
             hdri_rotation_deg: 0.0,
+            hdri_horizon_tilt_deg: 0.0,
+            hdri_bg_brightness: 1.0,
             floor_tile_ldu: 240.0,
             floor_distance_ldu: 0.0,
         }
