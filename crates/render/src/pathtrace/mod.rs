@@ -1,6 +1,7 @@
 //! M11 offline & photoreal path tracer (RFC 0002): shared flat 2-level BVH + PBR materials with
 //! both a `wgpu` WGSL compute GPU backend and a multi-core CPU reference/fallback backend.
 
+pub mod animation;
 pub mod bvh;
 pub mod cpu;
 pub mod gpu;
@@ -8,6 +9,7 @@ pub mod hdri;
 
 use crate::camera::Camera;
 use crate::harness::{RenderError, encode_png};
+pub use animation::{PtAnimatedScene, VideoAnimationConfig, VideoBuildAnimation, VideoBuildOrder};
 pub use bvh::PtMaterial;
 use bvh::{BvhNode, PtInstance, PtTriangle, build_blas, build_tlas, transform_aabb};
 use cpu::CpuPathTracer;
@@ -235,6 +237,8 @@ pub struct PtLighting {
     pub hdri_rotation_deg: f32,
     /// World-space tile size in LDU for a custom floor texture (`20..=2000`, default `240` = 12 studs).
     pub floor_tile_ldu: f32,
+    /// Horizontal radius in LDU of the studio floor disc around the model center (`0.0` = infinite).
+    pub floor_distance_ldu: f32,
 }
 
 impl Default for PtLighting {
@@ -250,6 +254,7 @@ impl Default for PtLighting {
             brick_seams: 0.45,
             hdri_rotation_deg: 0.0,
             floor_tile_ldu: 240.0,
+            floor_distance_ldu: 0.0,
         }
     }
 }
@@ -309,6 +314,7 @@ pub struct PtConfig {
     pub studio: StudioPreset,
     pub background: BackgroundMode,
     pub background_color: [u8; 3],
+    pub floor_color: [u8; 3],
     pub show_floor: bool,
     pub floor_y: f32,
     pub backend: RenderBackend,
@@ -327,6 +333,7 @@ impl Default for PtConfig {
             studio: StudioPreset::StudioLight,
             background: BackgroundMode::Cyclorama,
             background_color: StudioPreset::StudioLight.default_background_color(),
+            floor_color: StudioPreset::StudioLight.default_background_color(),
             show_floor: true,
             floor_y: 24.0,
             backend: RenderBackend::Auto,
@@ -348,6 +355,8 @@ pub struct PtPlacementInput {
     pub mesh_index: usize,
     pub material_index: usize,
     pub transform: Affine3A,
+    /// Zero-based instruction-manual build step index (`0` when no `0 STEP` markers exist).
+    pub step: u32,
 }
 
 /// Flat 2-level BVH scene shared identically by GPU compute and CPU backends.
@@ -663,6 +672,7 @@ impl PtSession {
                     self.config.studio,
                     self.config.background,
                     self.config.background_color,
+                    self.config.floor_color,
                     self.config.max_bounces,
                     self.config.floor_y,
                     self.config.show_floor,
@@ -677,6 +687,7 @@ impl PtSession {
                 self.config.studio,
                 self.config.background,
                 self.config.background_color,
+                self.config.floor_color,
                 self.config.max_bounces,
                 self.config.floor_y,
                 self.config.show_floor,
@@ -838,6 +849,7 @@ mod tests {
             mesh_index: 0,
             material_index: 0,
             transform: Affine3A::IDENTITY,
+            step: 0,
         }];
         let scene = PtScene::build(&meshes, materials, &placements);
         assert_eq!(scene.instances.len(), 1);
@@ -891,6 +903,7 @@ mod tests {
                 mesh_index: 0,
                 material_index: 0,
                 transform: Affine3A::IDENTITY,
+                step: 0,
             }],
         );
         let camera = Camera::default();
@@ -935,6 +948,7 @@ mod tests {
                 mesh_index: 0,
                 material_index: 0,
                 transform: Affine3A::IDENTITY,
+                step: 0,
             }],
         );
         let mut camera = Camera::default();
@@ -1001,6 +1015,7 @@ mod tests {
                 mesh_index: 0,
                 material_index: 0,
                 transform: Affine3A::IDENTITY,
+                step: 0,
             }],
         );
         let mut camera = Camera::default();

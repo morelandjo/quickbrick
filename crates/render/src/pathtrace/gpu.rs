@@ -63,13 +63,15 @@ struct PtUniforms {
     tile_h: u32,
     /// `[env_width, env_height, hdri_rotation_rad, brick_seams]`.
     env_hdri_params: [f32; 4],
-    /// `[shadow_contrast, point_light_count, floor_tile_ldu (0 = no floor texture), 0]`.
+    /// `[shadow_contrast, point_light_count, floor_tile_ldu (0 = no floor texture), floor_distance_ldu (0 = infinite)]`.
     shadow_params: [f32; 4],
+    /// `[floor_r, floor_g, floor_b, 0.0]` in linear RGB.
+    floor_color_pad: [f32; 4],
     point_lights: [GpuPointLight; MAX_PT_POINT_LIGHTS],
 }
 
-// Must match `PtUniforms` in pathtrace.wgsl: 192 + 32*32 = 1216 bytes, a multiple of 16.
-const _: () = assert!(std::mem::size_of::<PtUniforms>() == 1216);
+// Must match `PtUniforms` in pathtrace.wgsl: 208 + 32*32 = 1232 bytes, a multiple of 16.
+const _: () = assert!(std::mem::size_of::<PtUniforms>() == 1232);
 
 /// One rectangular region of the image, in full-image pixel coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -601,6 +603,7 @@ impl GpuPathTracer {
         studio: StudioPreset,
         background: BackgroundMode,
         background_color: [u8; 3],
+        floor_color: [u8; 3],
         max_bounces: u32,
         floor_y: f32,
         show_floor: bool,
@@ -629,6 +632,11 @@ impl GpuPathTracer {
                 [inv[0] * inv_exp, inv[1] * inv_exp, inv[2] * inv_exp]
             }
         };
+        let floor_linear = [
+            srgb_to_linear(f32::from(floor_color[0]) / 255.0),
+            srgb_to_linear(f32::from(floor_color[1]) / 255.0),
+            srgb_to_linear(f32::from(floor_color[2]) / 255.0),
+        ];
         let effective_floor = show_floor && background != BackgroundMode::SolidColor;
         let mut gpu_lights = [GpuPointLight::zeroed(); MAX_PT_POINT_LIGHTS];
         let light_count = point_lights.len().min(MAX_PT_POINT_LIGHTS);
@@ -685,8 +693,13 @@ impl GpuPathTracer {
                 } else {
                     0.0
                 },
-                0.0,
+                if lighting.floor_distance_ldu.is_finite() {
+                    lighting.floor_distance_ldu.max(0.0)
+                } else {
+                    0.0
+                },
             ],
+            floor_color_pad: [floor_linear[0], floor_linear[1], floor_linear[2], 0.0],
             point_lights: gpu_lights,
         };
         let result = self.step_tiles(base, batch_samples);
@@ -983,6 +996,7 @@ mod tests {
                 mesh_index: 0,
                 material_index: 0,
                 transform: Affine3A::IDENTITY,
+                step: 0,
             }],
         )
     }
@@ -1003,6 +1017,7 @@ mod tests {
                     inv_view_proj,
                     StudioPreset::StudioLight,
                     BackgroundMode::Cyclorama,
+                    StudioPreset::StudioLight.default_background_color(),
                     StudioPreset::StudioLight.default_background_color(),
                     4,
                     24.0,

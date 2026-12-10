@@ -296,6 +296,7 @@ impl ModelSession {
             part: PartId::from(part),
             color: ColorId(color),
             transform: final_transform,
+            step: 0,
         };
         let summary = summarize_placement(&placement);
         self.stack

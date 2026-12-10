@@ -3,12 +3,14 @@
 //! light dome), and viewport camera passepartout + live preview overlay (M11).
 
 use crate::preferences::RenderPreferences;
+use crate::video_render::{VideoFrameSink, VideoOutputFormat, ffmpeg_available, format_eta, pick_video_destination};
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Vec2};
 use quickbrick_connect::Ray;
 use quickbrick_core::Vec3;
 use quickbrick_render::{
-    BackgroundMode, Camera, EdgeVertex, MAX_PT_POINT_LIGHTS, Projection, PtConfig, PtEnvMap, PtFloorTexture,
-    PtLighting, PtPointLight, PtScene, PtSession, RenderBackend, StudioPreset, encode_png,
+    BackgroundMode, Camera, EdgeVertex, MAX_PT_POINT_LIGHTS, Projection, PtAnimatedScene, PtConfig, PtEnvMap,
+    PtFloorTexture, PtLighting, PtPointLight, PtScene, PtSession, RenderBackend, StudioPreset, VideoAnimationConfig,
+    VideoBuildAnimation, VideoBuildOrder, encode_png,
 };
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -347,6 +349,7 @@ pub struct RenderLeftAction {
 pub struct RenderPanelAction {
     pub start_preview: bool,
     pub start_final_render: bool,
+    pub start_video_render: bool,
     pub prefs_changed: bool,
     pub lights_changed: bool,
 }
@@ -380,6 +383,23 @@ enum RenderMsg {
         cancelled: bool,
         is_preview: bool,
     },
+    VideoFrame {
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+        frame_done: u32,
+        frames_total: u32,
+        backend_label: String,
+        fallback_notice: Option<String>,
+        elapsed: Duration,
+    },
+    VideoDone {
+        message: String,
+        frames_done: u32,
+        frames_total: u32,
+        elapsed: Duration,
+        cancelled: bool,
+    },
     Error(String),
 }
 
@@ -412,6 +432,14 @@ struct RenderSignature {
     config: PtConfig,
 }
 
+/// Active mode tab in the Render Studio panel (still image vs. animated video).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum RenderOutputTab {
+    #[default]
+    Image,
+    Video,
+}
+
 pub struct RenderDialog {
     pub render_camera: Camera,
     pub camera_initialised: bool,
@@ -434,6 +462,7 @@ pub struct RenderDialog {
     studio: StudioPreset,
     background: BackgroundMode,
     background_color: [u8; 3],
+    floor_color: [u8; 3],
     show_floor: bool,
     lighting: PtLighting,
     hdri_path: Option<PathBuf>,
@@ -466,10 +495,19 @@ pub struct RenderDialog {
 
     in_progress: bool,
     is_preview_run: bool,
+    is_video_run: bool,
     cancel: Arc<AtomicBool>,
     preparing: bool,
     rx: Option<mpsc::Receiver<RenderMsg>>,
     save_rx: Option<mpsc::Receiver<Result<String, String>>>,
+
+    output_tab: RenderOutputTab,
+    video_anim: VideoAnimationConfig,
+    video_custom_orbit: bool,
+    video_format: VideoOutputFormat,
+    video_dest: Option<PathBuf>,
+    video_frame_done: u32,
+    video_frames_total: u32,
 
     samples_done: u32,
     samples_target: u32,
@@ -502,6 +540,7 @@ impl Default for RenderDialog {
             studio: StudioPreset::StudioLight,
             background: BackgroundMode::Cyclorama,
             background_color: StudioPreset::StudioLight.default_background_color(),
+            floor_color: StudioPreset::StudioLight.default_background_color(),
             show_floor: true,
             lighting: PtLighting::default(),
             hdri_path: None,
@@ -523,10 +562,22 @@ impl Default for RenderDialog {
             completed_signature: None,
             in_progress: false,
             is_preview_run: false,
+            is_video_run: false,
             cancel: Arc::new(AtomicBool::new(false)),
             preparing: false,
             rx: None,
             save_rx: None,
+            output_tab: RenderOutputTab::Image,
+            video_anim: VideoAnimationConfig::default(),
+            video_custom_orbit: false,
+            video_format: if ffmpeg_available() {
+                VideoOutputFormat::Mp4
+            } else {
+                VideoOutputFormat::PngSequence
+            },
+            video_dest: None,
+            video_frame_done: 0,
+            video_frames_total: 0,
             samples_done: 0,
             samples_target: 0,
             backend_label: String::new(),
@@ -550,6 +601,51 @@ fn format_session_backend(session: &PtSession) -> String {
     }
 }
 
+struct TracedVideoFrame {
+    rgba: Vec<u8>,
+    backend_label: String,
+    fallback_notice: Option<String>,
+}
+
+/// Trace `target_samples` on `session` for one video frame, checking `cancel` between batches
+/// and falling back to a lower backend tier on GPU error. Returns `Ok(None)` if cancelled.
+fn trace_video_frame(
+    scene: &PtScene,
+    session: &mut PtSession,
+    target_samples: u32,
+    cancel: &AtomicBool,
+) -> Result<Option<TracedVideoFrame>, String> {
+    let target = target_samples.max(1);
+    loop {
+        let batch_size = if session.is_gpu() { 4 } else { 1 };
+        let mut remaining = target;
+        while remaining > 0 {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+            let step = batch_size.min(remaining);
+            let _ = session.step_samples(scene, step, Some(cancel));
+            remaining -= step;
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        match session.readback_rgba8() {
+            Ok(rgba) => {
+                return Ok(Some(TracedVideoFrame {
+                    rgba,
+                    backend_label: format_session_backend(session),
+                    fallback_notice: session.fallback_reason().map(str::to_owned),
+                }));
+            }
+            Err(err) if session.fallback_on_error(scene, &err) => {
+                // Retry frame on the lower tier (integrated GPU -> CPU).
+            }
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+}
+
 impl RenderDialog {
     pub fn apply_preferences(&mut self, prefs: &RenderPreferences, legacy_backend: &str) {
         let backend_str = if !prefs.backend.is_empty() && prefs.backend != "auto" {
@@ -565,6 +661,7 @@ impl RenderDialog {
         self.studio = StudioPreset::from_str_lossy(&prefs.studio);
         self.background = BackgroundMode::from_str_lossy(&prefs.background);
         self.background_color = prefs.background_color;
+        self.floor_color = prefs.floor_color;
         self.show_floor = prefs.show_floor;
         self.lighting = PtLighting {
             exposure_ev: prefs.exposure_ev.clamp(-2.5, 2.5),
@@ -577,6 +674,11 @@ impl RenderDialog {
             brick_seams: prefs.brick_seams.clamp(0.0, 1.0),
             hdri_rotation_deg: prefs.hdri_rotation_deg.rem_euclid(360.0),
             floor_tile_ldu: prefs.floor_tile_ldu.clamp(20.0, 2000.0),
+            floor_distance_ldu: if prefs.floor_distance_ldu.is_finite() {
+                prefs.floor_distance_ldu.max(0.0)
+            } else {
+                0.0
+            },
         };
         // Decode on worker threads; the path is kept even if the file turns out to be missing so
         // the next save does not silently erase it.
@@ -794,6 +896,7 @@ impl RenderDialog {
             studio: self.studio.as_str().to_owned(),
             background: self.background.as_str().to_owned(),
             background_color: self.background_color,
+            floor_color: self.floor_color,
             show_floor: self.show_floor,
             exposure_ev: self.lighting.exposure_ev,
             key_intensity: self.lighting.key_intensity,
@@ -807,6 +910,7 @@ impl RenderDialog {
             hdri_rotation_deg: self.lighting.hdri_rotation_deg,
             floor_texture_path: self.floor_texture_path.clone(),
             floor_tile_ldu: self.lighting.floor_tile_ldu,
+            floor_distance_ldu: self.lighting.floor_distance_ldu,
             live_preview: true,
         }
     }
@@ -1316,6 +1420,7 @@ impl RenderDialog {
             studio: self.studio,
             background: self.background,
             background_color: self.background_color,
+            floor_color: self.floor_color,
             show_floor: self.show_floor,
             floor_y: 0.0,
             backend: self.backend,
@@ -1345,6 +1450,7 @@ impl RenderDialog {
 
         self.in_progress = true;
         self.is_preview_run = is_preview;
+        self.is_video_run = false;
         self.preparing = cached.is_none();
         self.show_viewport_overlay_image = true;
         self.samples_done = 0;
@@ -1478,6 +1584,250 @@ impl RenderDialog {
         });
     }
 
+    /// Render a multi-frame video (Turntable, Fall from Sky, or Grow into Place) on a background
+    /// thread, streaming frames directly into `ffmpeg` (MP4) or a PNG image sequence.
+    pub fn start_video_render<F>(&mut self, build_animated: F, ctx: egui::Context)
+    where
+        F: FnOnce(Option<Arc<PtEnvMap>>, Option<Arc<PtFloorTexture>>) -> (PtAnimatedScene, f32) + Send + 'static,
+    {
+        let Some(dest) = self.video_dest.take() else {
+            return;
+        };
+        self.cancel.store(true, Ordering::Relaxed);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel = Arc::clone(&cancel);
+
+        let (width, height) = self.resolution.dims();
+        let video_anim = self.video_anim;
+        let total_frames = video_anim.total_frames();
+        let format = self.video_format;
+        let base_camera = self.render_camera;
+        let base_config = PtConfig {
+            width,
+            height,
+            samples: self.samples,
+            max_bounces: self.max_bounces,
+            studio: self.studio,
+            background: self.background,
+            background_color: self.background_color,
+            floor_color: self.floor_color,
+            show_floor: self.show_floor,
+            floor_y: 0.0,
+            backend: self.backend,
+            lighting: self.lighting,
+            point_lights: self.point_lights.iter().map(ScenePointLight::to_pt_light).collect(),
+        };
+        let hdri_map = self.hdri_map.clone();
+        let floor_texture = self.floor_texture.clone();
+
+        self.completed_signature = None;
+        self.pending_signature = None;
+        self.in_progress = true;
+        self.is_preview_run = false;
+        self.is_video_run = true;
+        self.preparing = true;
+        self.show_viewport_overlay_image = true;
+        self.video_frame_done = 0;
+        self.video_frames_total = total_frames;
+        self.backend_label.clear();
+        self.fallback_notice = None;
+        self.elapsed = Duration::ZERO;
+        self.error = None;
+        self.status = format!("Preparing video ({total_frames} frames)...");
+
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+
+        thread::spawn(move || {
+            let mut sink = match VideoFrameSink::open(format, dest, width, height, video_anim.fps) {
+                Ok(s) => s,
+                Err(err) => {
+                    let _ = tx.send(RenderMsg::Error(err));
+                    ctx.request_repaint();
+                    return;
+                }
+            };
+
+            let (anim_scene, floor_y) = build_animated(hdri_map, floor_texture);
+            let start = Instant::now();
+            // Reuse a single PtSession across standalone Turntable and final hold frames.
+            let mut static_session: Option<(PtScene, PtSession)> = None;
+
+            for frame in 0..total_frames {
+                if cancel.load(Ordering::Relaxed) {
+                    sink.cancel();
+                    let _ = tx.send(RenderMsg::VideoDone {
+                        message: format!("Video cancelled at frame {frame}/{total_frames}."),
+                        frames_done: frame,
+                        frames_total: total_frames,
+                        elapsed: start.elapsed(),
+                        cancelled: true,
+                    });
+                    ctx.request_repaint();
+                    return;
+                }
+
+                let frame_camera = video_anim.camera_for_frame(base_camera, frame, total_frames);
+                let frame_cfg = PtConfig {
+                    floor_y,
+                    ..base_config.clone()
+                };
+
+                let TracedVideoFrame {
+                    rgba,
+                    backend_label,
+                    fallback_notice,
+                } = if video_anim.build_mode == VideoBuildAnimation::None {
+                    if static_session.is_none() {
+                        let scene = anim_scene.build_full_scene();
+                        match PtSession::new(&scene, &frame_camera, frame_cfg.clone()) {
+                            Ok(sess) => static_session = Some((scene, sess)),
+                            Err(err) => {
+                                sink.cancel();
+                                let _ = tx.send(RenderMsg::Error(err.to_string()));
+                                ctx.request_repaint();
+                                return;
+                            }
+                        }
+                    } else if let Some((_, ref mut sess)) = static_session {
+                        sess.reset_view_and_config(&frame_camera, frame_cfg.clone());
+                    }
+                    let Some((ref scene, ref mut sess)) = static_session else {
+                        return;
+                    };
+                    match trace_video_frame(scene, sess, frame_cfg.samples, &cancel) {
+                        Ok(Some(res)) => res,
+                        Ok(None) => {
+                            sink.cancel();
+                            let _ = tx.send(RenderMsg::VideoDone {
+                                message: format!("Video cancelled at frame {frame}/{total_frames}."),
+                                frames_done: frame,
+                                frames_total: total_frames,
+                                elapsed: start.elapsed(),
+                                cancelled: true,
+                            });
+                            ctx.request_repaint();
+                            return;
+                        }
+                        Err(err) => {
+                            sink.cancel();
+                            let _ = tx.send(RenderMsg::Error(err));
+                            ctx.request_repaint();
+                            return;
+                        }
+                    }
+                } else {
+                    let (frame_scene, is_static_full) = anim_scene.build_frame_scene(&video_anim, frame, total_frames);
+                    if is_static_full {
+                        if static_session.is_none() {
+                            match PtSession::new(&frame_scene, &frame_camera, frame_cfg.clone()) {
+                                Ok(sess) => static_session = Some((frame_scene, sess)),
+                                Err(err) => {
+                                    sink.cancel();
+                                    let _ = tx.send(RenderMsg::Error(err.to_string()));
+                                    ctx.request_repaint();
+                                    return;
+                                }
+                            }
+                        } else if let Some((_, ref mut sess)) = static_session {
+                            sess.reset_view_and_config(&frame_camera, frame_cfg.clone());
+                        }
+                        let Some((ref scene, ref mut sess)) = static_session else {
+                            return;
+                        };
+                        match trace_video_frame(scene, sess, frame_cfg.samples, &cancel) {
+                            Ok(Some(res)) => res,
+                            Ok(None) => {
+                                sink.cancel();
+                                let _ = tx.send(RenderMsg::VideoDone {
+                                    message: format!("Video cancelled at frame {frame}/{total_frames}."),
+                                    frames_done: frame,
+                                    frames_total: total_frames,
+                                    elapsed: start.elapsed(),
+                                    cancelled: true,
+                                });
+                                ctx.request_repaint();
+                                return;
+                            }
+                            Err(err) => {
+                                sink.cancel();
+                                let _ = tx.send(RenderMsg::Error(err));
+                                ctx.request_repaint();
+                                return;
+                            }
+                        }
+                    } else {
+                        let mut sess = match PtSession::new(&frame_scene, &frame_camera, frame_cfg.clone()) {
+                            Ok(s) => s,
+                            Err(err) => {
+                                sink.cancel();
+                                let _ = tx.send(RenderMsg::Error(err.to_string()));
+                                ctx.request_repaint();
+                                return;
+                            }
+                        };
+                        match trace_video_frame(&frame_scene, &mut sess, frame_cfg.samples, &cancel) {
+                            Ok(Some(res)) => res,
+                            Ok(None) => {
+                                sink.cancel();
+                                let _ = tx.send(RenderMsg::VideoDone {
+                                    message: format!("Video cancelled at frame {frame}/{total_frames}."),
+                                    frames_done: frame,
+                                    frames_total: total_frames,
+                                    elapsed: start.elapsed(),
+                                    cancelled: true,
+                                });
+                                ctx.request_repaint();
+                                return;
+                            }
+                            Err(err) => {
+                                sink.cancel();
+                                let _ = tx.send(RenderMsg::Error(err));
+                                ctx.request_repaint();
+                                return;
+                            }
+                        }
+                    }
+                };
+
+                if let Err(err) = sink.write_frame(width, height, &rgba) {
+                    sink.cancel();
+                    let _ = tx.send(RenderMsg::Error(err));
+                    ctx.request_repaint();
+                    return;
+                }
+
+                let _ = tx.send(RenderMsg::VideoFrame {
+                    width,
+                    height,
+                    rgba,
+                    frame_done: frame + 1,
+                    frames_total: total_frames,
+                    backend_label,
+                    fallback_notice,
+                    elapsed: start.elapsed(),
+                });
+                ctx.request_repaint();
+            }
+
+            match sink.finish(total_frames) {
+                Ok(message) => {
+                    let _ = tx.send(RenderMsg::VideoDone {
+                        message,
+                        frames_done: total_frames,
+                        frames_total: total_frames,
+                        elapsed: start.elapsed(),
+                        cancelled: false,
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(RenderMsg::Error(err));
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
     pub fn poll_worker(&mut self, ctx: &egui::Context) {
         self.poll_assets();
         if self.assets_loading() {
@@ -1585,9 +1935,58 @@ impl RenderDialog {
                             )
                         };
                     }
+                    RenderMsg::VideoFrame {
+                        width,
+                        height,
+                        rgba,
+                        frame_done,
+                        frames_total,
+                        backend_label,
+                        fallback_notice,
+                        elapsed,
+                    } => {
+                        self.preparing = false;
+                        self.video_frame_done = frame_done;
+                        self.video_frames_total = frames_total;
+                        self.backend_label = backend_label;
+                        self.fallback_notice = fallback_notice;
+                        self.elapsed = elapsed;
+                        let eta = if frame_done > 0 && frames_total > frame_done {
+                            let per_frame = elapsed.as_secs_f64() / f64::from(frame_done);
+                            format!(
+                                " · ETA {}",
+                                format_eta(per_frame * f64::from(frames_total - frame_done))
+                            )
+                        } else {
+                            String::new()
+                        };
+                        self.status = format!("Video frame {frame_done}/{frames_total}{eta}");
+                        latest_frame = Some((width, height, rgba));
+                    }
+                    RenderMsg::VideoDone {
+                        message,
+                        frames_done,
+                        frames_total,
+                        elapsed,
+                        cancelled,
+                    } => {
+                        self.preparing = false;
+                        self.video_frame_done = frames_done;
+                        self.video_frames_total = frames_total;
+                        self.elapsed = elapsed;
+                        self.in_progress = false;
+                        self.is_video_run = false;
+                        finished = true;
+                        self.status = if cancelled {
+                            message
+                        } else {
+                            format!("{message} in {:.1}s", elapsed.as_secs_f64())
+                        };
+                    }
                     RenderMsg::Error(err) => {
                         self.preparing = false;
                         self.in_progress = false;
+                        self.is_video_run = false;
                         self.pending_signature = None;
                         finished = true;
                         self.error = Some(err);
@@ -1816,6 +2215,7 @@ impl RenderDialog {
         ui: &mut egui::Ui,
         default_save_stem: &str,
         default_dir: Option<&Path>,
+        manual_step_count: usize,
     ) -> RenderPanelAction {
         // Snapshot before polling so a user-picked HDRI/texture arriving this frame counts as a
         // preferences change (path, background) and is saved.
@@ -1847,12 +2247,31 @@ impl RenderDialog {
                 {
                     action.start_preview = true;
                 }
-                if ui
-                    .button("Render")
-                    .on_hover_text("Render at full selected resolution and sample count")
-                    .clicked()
-                {
-                    action.start_final_render = true;
+                let (render_label, render_tooltip) = match self.output_tab {
+                    RenderOutputTab::Image => (
+                        "Render Image",
+                        "Render at full selected resolution and sample count".to_owned(),
+                    ),
+                    RenderOutputTab::Video => (
+                        "Render Video",
+                        format!(
+                            "Render {} frames using the current Render Camera and lighting",
+                            self.video_anim.total_frames()
+                        ),
+                    ),
+                };
+                if ui.button(render_label).on_hover_text(render_tooltip).clicked() {
+                    match self.output_tab {
+                        RenderOutputTab::Image => action.start_final_render = true,
+                        RenderOutputTab::Video => {
+                            if let Some(dest) =
+                                pick_video_destination(self.video_format, default_save_stem, default_dir)
+                            {
+                                self.video_dest = Some(dest);
+                                action.start_video_render = true;
+                            }
+                        }
+                    }
                 }
             }
 
@@ -1866,6 +2285,18 @@ impl RenderDialog {
             ui.add_space(4.0);
             if self.preparing {
                 ui.add(egui::ProgressBar::new(0.0).text("Preparing BVH..."));
+            } else if self.is_video_run {
+                let frac = if self.video_frames_total > 0 {
+                    self.video_frame_done as f32 / self.video_frames_total as f32
+                } else {
+                    0.0
+                };
+                ui.add(
+                    egui::ProgressBar::new(frac)
+                        .show_percentage()
+                        .animate(true)
+                        .text(format!("Frame {}/{}", self.video_frame_done, self.video_frames_total)),
+                );
             } else if self.samples_target > 0 {
                 let frac = (self.samples_done as f32) / (self.samples_target as f32);
                 let label = format!("{}/{} spp", self.samples_done, self.samples_target);
@@ -1892,6 +2323,31 @@ impl RenderDialog {
         }
 
         ui.separator();
+
+        // Image / Video mode toggle (switches the primary Render button and shows/hides Video Settings).
+        ui.columns(2, |cols| {
+            let img_selected = self.output_tab == RenderOutputTab::Image;
+            if cols[0]
+                .add_sized(
+                    [cols[0].available_width(), 24.0],
+                    egui::Button::new("Image").selected(img_selected),
+                )
+                .clicked()
+            {
+                self.output_tab = RenderOutputTab::Image;
+            }
+            let vid_selected = self.output_tab == RenderOutputTab::Video;
+            if cols[1]
+                .add_sized(
+                    [cols[1].available_width(), 24.0],
+                    egui::Button::new("Video").selected(vid_selected),
+                )
+                .clicked()
+            {
+                self.output_tab = RenderOutputTab::Video;
+            }
+        });
+        ui.add_space(4.0);
 
         egui::ScrollArea::vertical().show(ui, |ui| {
             // Selected Point Light inspector (shown when a local point light is selected).
@@ -2025,7 +2481,7 @@ impl RenderDialog {
                         .selected_text(format!("{} spp", self.samples))
                         .width(155.0)
                         .show_ui(ui, |ui| {
-                            for n in [16u32, 32, 64, 128, 256, 512] {
+                            for n in [8u32, 16, 32, 64, 128, 256, 512] {
                                 ui.selectable_value(&mut self.samples, n, format!("{n} spp"));
                             }
                         });
@@ -2042,6 +2498,137 @@ impl RenderDialog {
                         });
                     ui.end_row();
                 });
+
+            if self.output_tab == RenderOutputTab::Video {
+                ui.add_space(6.0);
+                ui.separator();
+                ui.strong("Video Settings");
+                egui::Grid::new("render_video_grid")
+                    .num_columns(2)
+                    .spacing([8.0, 4.0])
+                    .show(ui, |ui| {
+                        ui.label("Animation:");
+                        egui::ComboBox::from_id_salt("render_video_mode")
+                            .selected_text(self.video_anim.build_mode.label())
+                            .width(155.0)
+                            .show_ui(ui, |ui| {
+                                for mode in VideoBuildAnimation::ALL {
+                                    ui.selectable_value(&mut self.video_anim.build_mode, mode, mode.label());
+                                }
+                            });
+                        ui.end_row();
+
+                        if self.video_anim.build_mode != VideoBuildAnimation::None {
+                            ui.label("Build Order:");
+                            ui.horizontal(|ui| {
+                                for order in VideoBuildOrder::ALL {
+                                    ui.selectable_value(&mut self.video_anim.build_order, order, order.label());
+                                }
+                            });
+                            ui.end_row();
+
+                            if self.video_anim.build_order == VideoBuildOrder::ManualSteps {
+                                ui.label("");
+                                if manual_step_count > 1 {
+                                    ui.small(
+                                        egui::RichText::new(format!(
+                                            "Using {manual_step_count} steps from model (0 STEP)"
+                                        ))
+                                        .weak(),
+                                    );
+                                } else {
+                                    ui.small(
+                                        egui::RichText::new("No 0 STEP markers in model — falling back to Auto").weak(),
+                                    );
+                                }
+                                ui.end_row();
+                            }
+
+                            ui.label("Turntable:");
+                            ui.checkbox(&mut self.video_anim.turntable, "Orbit while building");
+                            ui.end_row();
+                        }
+
+                        if self.video_anim.orbits_camera() {
+                            ui.label("Orbit:");
+                            ui.horizontal(|ui| {
+                                let is_1x =
+                                    !self.video_custom_orbit && (self.video_anim.revolutions - 1.0).abs() < 0.01;
+                                if ui.selectable_label(is_1x, "1×").clicked() {
+                                    self.video_custom_orbit = false;
+                                    self.video_anim.revolutions = 1.0;
+                                }
+                                let is_2x =
+                                    !self.video_custom_orbit && (self.video_anim.revolutions - 2.0).abs() < 0.01;
+                                if ui.selectable_label(is_2x, "2×").clicked() {
+                                    self.video_custom_orbit = false;
+                                    self.video_anim.revolutions = 2.0;
+                                }
+                                if ui.selectable_label(self.video_custom_orbit, "Custom").clicked() {
+                                    self.video_custom_orbit = true;
+                                }
+                                if self.video_custom_orbit {
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.video_anim.revolutions)
+                                            .speed(0.1)
+                                            .range(0.1..=1000.0)
+                                            .suffix("×")
+                                            .fixed_decimals(1),
+                                    );
+                                }
+                            });
+                            ui.end_row();
+
+                            ui.label("Rotation:");
+                            ui.horizontal(|ui| {
+                                ui.selectable_value(&mut self.video_anim.clockwise, true, "CW");
+                                ui.selectable_value(&mut self.video_anim.clockwise, false, "CCW");
+                            });
+                            ui.end_row();
+                        }
+
+                        ui.label("Duration:");
+                        ui.add(
+                            egui::Slider::new(&mut self.video_anim.duration_secs, 1.0..=30.0)
+                                .clamping(egui::SliderClamping::Never)
+                                .suffix("s")
+                                .fixed_decimals(1),
+                        );
+                        if !self.video_anim.duration_secs.is_finite() || self.video_anim.duration_secs < 0.1 {
+                            self.video_anim.duration_secs = 0.1;
+                        }
+                        ui.end_row();
+
+                        ui.label("Frame Rate:");
+                        ui.horizontal(|ui| {
+                            for fps in [24u32, 30, 60] {
+                                ui.selectable_value(&mut self.video_anim.fps, fps, format!("{fps} fps"));
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label("Format:");
+                        egui::ComboBox::from_id_salt("render_video_format")
+                            .selected_text(self.video_format.label())
+                            .width(155.0)
+                            .show_ui(ui, |ui| {
+                                for fmt in VideoOutputFormat::ALL {
+                                    ui.selectable_value(&mut self.video_format, fmt, fmt.label());
+                                }
+                            });
+                        ui.end_row();
+                    });
+
+                ui.small(format!(
+                    "Total: {} frames ({:.1}s @ {} fps)",
+                    self.video_anim.total_frames(),
+                    self.video_anim.duration_secs,
+                    self.video_anim.fps
+                ));
+                if self.video_format == VideoOutputFormat::Mp4 && !ffmpeg_available() {
+                    ui.small("ffmpeg not found on PATH — install ffmpeg or select PNG Image Sequence.");
+                }
+            }
 
             ui.add_space(6.0);
             ui.separator();
@@ -2061,7 +2648,9 @@ impl RenderDialog {
                             }
                         });
                     if self.studio != prev_studio {
-                        self.background_color = self.studio.default_background_color();
+                        let def = self.studio.default_background_color();
+                        self.background_color = def;
+                        self.floor_color = def;
                     }
                     ui.end_row();
 
@@ -2077,17 +2666,54 @@ impl RenderDialog {
                     ui.end_row();
 
                     if self.background != BackgroundMode::Environment {
-                        ui.label("Color:");
+                        ui.label("Bg Color:");
+                        ui.color_edit_button_srgb(&mut self.background_color);
+                        ui.end_row();
+                    }
+
+                    if self.background != BackgroundMode::SolidColor {
+                        ui.label("Floor:");
                         ui.horizontal(|ui| {
-                            ui.color_edit_button_srgb(&mut self.background_color);
-                            if self.background == BackgroundMode::Cyclorama {
-                                ui.checkbox(&mut self.show_floor, "Floor");
+                            ui.checkbox(&mut self.show_floor, "Show");
+                            if self.show_floor {
+                                ui.color_edit_button_srgb(&mut self.floor_color);
                             }
                         });
                         ui.end_row();
-                    } else {
-                        ui.label("Floor:");
-                        ui.checkbox(&mut self.show_floor, "Show Studio Floor");
+                    }
+
+                    if self.show_floor && self.background != BackgroundMode::SolidColor {
+                        ui.label("Floor Distance:");
+                        ui.add(
+                            egui::Slider::new(&mut self.lighting.floor_distance_ldu, 0.0..=5000.0)
+                                .clamping(egui::SliderClamping::Never)
+                                .custom_formatter(|v, _| {
+                                    if v <= 0.0 {
+                                        "Infinite".to_owned()
+                                    } else {
+                                        format!("{v:.0} LDU")
+                                    }
+                                })
+                                .custom_parser(|s| {
+                                    let t = s.trim();
+                                    if t.eq_ignore_ascii_case("inf") || t.eq_ignore_ascii_case("infinite") {
+                                        Some(0.0)
+                                    } else {
+                                        t.trim_end_matches("LDU")
+                                            .trim_end_matches("ldu")
+                                            .trim()
+                                            .parse::<f64>()
+                                            .ok()
+                                            .map(|v| v.max(0.0))
+                                    }
+                                }),
+                        )
+                        .on_hover_text(
+                            "How far the studio floor extends from the model center before revealing the background (0 = Infinite)",
+                        );
+                        if !self.lighting.floor_distance_ldu.is_finite() || self.lighting.floor_distance_ldu < 0.0 {
+                            self.lighting.floor_distance_ldu = 0.0;
+                        }
                         ui.end_row();
                     }
                 });
@@ -2407,7 +3033,12 @@ impl RenderDialog {
                 egui::StrokeKind::Outside,
             );
             let (w, h) = self.resolution.dims();
-            let badge = if self.show_viewport_overlay_image && self.in_progress {
+            let badge = if self.show_viewport_overlay_image && self.in_progress && self.is_video_run {
+                format!(
+                    "Video · Frame {}/{} · {w}×{h}",
+                    self.video_frame_done, self.video_frames_total
+                )
+            } else if self.show_viewport_overlay_image && self.in_progress {
                 let kind = if self.is_preview_run { "Preview" } else { "Render" };
                 format!("{kind} · {}/{} spp", self.samples_done, self.samples_target)
             } else if self.show_viewport_overlay_image && self.preview_tex.is_some() {
@@ -2638,6 +3269,7 @@ mod tests {
                 brick_seams: 0.75,
                 hdri_rotation_deg: 90.0,
                 floor_tile_ldu: 320.0,
+                floor_distance_ldu: 900.0,
             },
             hdri_path: Some(PathBuf::from("/tmp/studio_test.hdr")),
             floor_texture_path: Some(PathBuf::from("/tmp/cobblestone.jpg")),
@@ -2683,6 +3315,7 @@ mod tests {
         assert!((restored.lighting.shadow_contrast - 0.65).abs() < 1e-4);
         assert!((restored.lighting.hdri_rotation_deg - 90.0).abs() < 1e-4);
         assert!((restored.lighting.floor_tile_ldu - 320.0).abs() < 1e-4);
+        assert!((restored.lighting.floor_distance_ldu - 900.0).abs() < 1e-4);
         assert_eq!(restored.point_lights, dialog.point_lights);
     }
 

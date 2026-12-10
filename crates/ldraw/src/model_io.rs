@@ -4,9 +4,9 @@
 //! and save back as valid `.mpd` documents.
 //!
 //! Saving is lossy with respect to the original file: [`save_model_document`] writes a single
-//! flat `0 FILE` block containing one type-1 line per placement, plus a title, `Name:` and
-//! `Author:` header. Submodels (MPD blocks), steps (`0 STEP`), comments, and any META commands
-//! QuickBrick does not model are dropped, because the core [`Model`] holds only placements.
+//! flat `0 FILE` block containing one type-1 line per placement (with `0 STEP` markers preserved
+//! when present), plus a title, `Name:` and `Author:` header. Submodels (MPD blocks), comments,
+//! and any other META commands QuickBrick does not model are dropped.
 //!
 //! # Placement transform validation
 //!
@@ -45,10 +45,34 @@ pub const MIN_ABS_DETERMINANT: f32 = 1e-6;
 /// Fails with a [`ParseError`] naming the line if a placement transform is non-finite, singular,
 /// or scales beyond [`MAX_PLACEMENT_SCALE`] (see the module docs).
 pub fn open_model_str(input: &str, file: Option<&str>) -> Result<Model, ParseError> {
-    let doc = parse_str_checked(input, file, &mut |line| match line {
-        Line::SubfileRef(sub) => validate_placement_transform(&sub.file, sub.affine()),
+    // For single-file `.ldr` models we reject bad placement transforms immediately with their
+    // exact line number. For `.mpd` files, we defer rejecting until after parsing all blocks so
+    // embedded custom part blocks (e.g. LDCad-generated ropes/hoses that scale `4-4cyli.dat` by
+    // >100×) are recognised as part geometry rather than model placements.
+    let mut deferred_errors: Vec<(String, String, usize, ParseErrorKind)> = Vec::new();
+    let doc = parse_str_checked(input, file, |block, line_no, line| match line {
+        Line::SubfileRef(sub) => match validate_placement_transform(&sub.file, sub.affine()) {
+            Ok(()) => Ok(()),
+            Err(kind) => {
+                if let Some(block_name) = block {
+                    let key = normalise_key(block_name);
+                    if !deferred_errors.iter().any(|(k, _, _, _)| k == &key) {
+                        deferred_errors.push((key, block_name.to_owned(), line_no, kind));
+                    }
+                    Ok(())
+                } else {
+                    Err(kind)
+                }
+            }
+        },
         _ => Ok(()),
     })?;
+    let part_blocks = embedded_part_block_keys(&doc);
+    for (key, block_name, line_no, kind) in deferred_errors {
+        if !part_blocks.contains(&key) {
+            return Err(ParseError::new(file, line_no, kind).with_block(Some(&block_name)));
+        }
+    }
     open_model_document_named(&doc, file)
 }
 
@@ -88,6 +112,7 @@ fn open_model_document_named(doc: &Document, source: Option<&str>) -> Result<Mod
         source,
         part_blocks: embedded_part_block_keys(doc),
     };
+    let mut step_counter = StepCounter::default();
     flatten_file_into_model(
         &ctx,
         main,
@@ -95,6 +120,7 @@ fn open_model_document_named(doc: &Document, source: Option<&str>) -> Result<Mod
         ColorId::MAIN,
         0,
         &mut visited,
+        &mut step_counter,
         &mut model,
     )?;
     Ok(model)
@@ -137,6 +163,28 @@ impl FlattenCtx<'_> {
     }
 }
 
+/// Tracks the global 0-based build step index across a flattened LDraw document (`0 STEP`).
+#[derive(Default)]
+struct StepCounter {
+    current: u32,
+    dirty: bool,
+}
+
+impl StepCounter {
+    fn on_placement(&mut self) -> u32 {
+        self.dirty = true;
+        self.current
+    }
+
+    fn on_step(&mut self) {
+        if self.dirty {
+            self.current = self.current.saturating_add(1);
+            self.dirty = false;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn flatten_file_into_model(
     ctx: &FlattenCtx<'_>,
     file: &LdrFile,
@@ -144,6 +192,7 @@ fn flatten_file_into_model(
     parent_color: ColorId,
     depth: usize,
     visited: &mut HashSet<String>,
+    steps: &mut StepCounter,
     model: &mut Model,
 ) -> Result<(), ParseError> {
     let doc = ctx.doc;
@@ -152,6 +201,10 @@ fn flatten_file_into_model(
     }
 
     for line in &file.lines {
+        if matches!(line, Line::Meta(Meta::Step)) {
+            steps.on_step();
+            continue;
+        }
         let Line::SubfileRef(sub) = line else {
             continue;
         };
@@ -172,16 +225,25 @@ fn flatten_file_into_model(
         {
             let key = normalise_key(&sub.file);
             if visited.insert(key.clone()) {
-                let result =
-                    flatten_file_into_model(ctx, embedded, composed, resolved_color, depth + 1, visited, model);
+                let result = flatten_file_into_model(
+                    ctx,
+                    embedded,
+                    composed,
+                    resolved_color,
+                    depth + 1,
+                    visited,
+                    steps,
+                    model,
+                );
                 visited.remove(&key);
                 result?;
             }
             continue;
         }
 
+        let step = steps.on_placement();
         model
-            .insert(PartId::new(sub.file.clone()), resolved_color, composed)
+            .insert_at_step(PartId::new(sub.file.clone()), resolved_color, composed, step)
             .map_err(|_| ctx.error(file, ParseErrorKind::PlacementIdsExhausted))?;
     }
     Ok(())
@@ -204,13 +266,35 @@ fn has_model_extension(name: &str) -> bool {
     lower.ends_with(".ldr") || lower.ends_with(".mpd")
 }
 
+/// `true` when `block` explicitly declares itself as an LDraw part, subpart, primitive,
+/// shortcut, or LDCad-generated flexible part rather than a submodel.
+fn has_part_declaration(block: &LdrFile) -> bool {
+    block.lines.iter().any(|l| match l {
+        Line::Meta(Meta::LDrawOrg(org)) => {
+            let Some(kind) = org.split_whitespace().next() else {
+                return false;
+            };
+            !kind.eq_ignore_ascii_case("model") && !kind.eq_ignore_ascii_case("unofficial_model")
+        }
+        Line::Meta(Meta::Comment(text)) => {
+            let trimmed = text.trim();
+            trimmed.eq_ignore_ascii_case("unofficial part")
+                || trimmed
+                    .get(..16)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("!ldcad generated"))
+        }
+        _ => false,
+    })
+}
+
 /// Keys (see [`normalise_part_key`]) of the non-main blocks of an MPD `doc` that are embedded
 /// custom parts rather than submodels.
 ///
 /// A block is a submodel when any of these holds, and a custom part otherwise:
 /// - it is the main (first) block;
-/// - its name has a `.ldr` / `.mpd` extension;
-/// - it has no geometry lines of its own;
+/// - it does not declare itself a part (`0 !LDRAW_ORG <part-type>`, `0 UNOFFICIAL PART`, or
+///   `0 !LDCAD GENERATED`) AND either its name has a `.ldr` / `.mpd` extension or it has no
+///   geometry lines of its own;
 /// - it references (type 1) another embedded block that is itself a submodel.
 ///
 /// The last rule is applied until nothing changes, so a submodel with a stray edge line that
@@ -226,7 +310,7 @@ fn embedded_part_block_keys(doc: &Document) -> HashSet<String> {
             continue;
         };
         let key = normalise_key(name);
-        if i == 0 || has_model_extension(name) || !has_geometry(block) {
+        if i == 0 || (!has_part_declaration(block) && (has_model_extension(name) || !has_geometry(block))) {
             submodels.insert(key.clone());
         }
         blocks.entry(key).or_insert(block);
@@ -342,7 +426,14 @@ pub fn save_model_document_with_custom_parts(
     lines.push(Line::Meta(Meta::Name(file_name.to_owned())));
     lines.push(Line::Meta(Meta::Author("QuickBrick".to_owned())));
 
+    let mut prev_step: Option<u32> = None;
     for placement in model.placements() {
+        if let Some(prev) = prev_step
+            && placement.step != prev
+        {
+            lines.push(Line::Meta(Meta::Step));
+        }
+        prev_step = Some(placement.step);
         let part_str = placement.part.as_str();
         lines.push(Line::SubfileRef(SubfileRef {
             color: placement.color,
@@ -617,5 +708,89 @@ mod tests {
         assert_eq!(parts, ["3001.dat", "pin.dat"]);
         let extracted = extract_mpd_custom_parts(text.as_bytes());
         assert_eq!(extracted.keys().collect::<Vec<_>>(), ["pin.dat"]);
+    }
+
+    #[test]
+    fn composite_unofficial_part_without_direct_geometry_stays_a_custom_part() {
+        // An embedded `Unofficial_Part` composed only of subparts and primitives (like
+        // `21318 - 39262.dat` referencing `s\...s01.dat` and scaled `4-4edge.dat`) must NOT be
+        // exploded into top-level placements.
+        let text = "0 FILE main.ldr\n\
+                    1 15 0 0 0 1 0 0 0 1 0 0 0 1 custom_egg.dat\n\
+                    0 FILE custom_egg.dat\n\
+                    0 !LDRAW_ORG Unofficial_Part\n\
+                    1 16 0 0 0 1 0 0 0 1 0 0 0 1 s\\custom_eggs01.dat\n\
+                    1 16 0 0 0 6 0 0 0 1 0 0 0 6 4-4edge.dat\n\
+                    0 FILE s\\custom_eggs01.dat\n\
+                    0 !LDRAW_ORG Unofficial_Subpart\n\
+                    3 16 0 0 0 5 0 0 0 5 0\n";
+        let model = open_model_str(text, Some("main.mpd")).unwrap();
+        assert_eq!(model.len(), 1);
+        assert_eq!(model.placements()[0].part.as_str(), "custom_egg.dat");
+
+        let extracted = extract_mpd_custom_parts(text.as_bytes());
+        assert!(extracted.contains_key("custom_egg.dat"));
+        assert!(extracted.contains_key("s/custom_eggs01.dat"));
+    }
+
+    #[test]
+    fn ldcad_generated_ldr_flexible_part_stays_a_custom_part() {
+        let text = "0 FILE main.ldr\n\
+                    1 0 0 0 0 1 0 0 0 1 0 0 0 1 flex-coil.ldr\n\
+                    0 FILE flex-coil.ldr\n\
+                    0 !LDRAW_ORG Model\n\
+                    0 !LDCAD GENERATED [generator=LDCad 1.6d]\n\
+                    0 UNOFFICIAL PART\n\
+                    3 16 0 0 0 1 0 0 0 1 0\n";
+        let model = open_model_str(text, Some("main.mpd")).unwrap();
+        assert_eq!(model.len(), 1);
+        assert_eq!(model.placements()[0].part.as_str(), "flex-coil.ldr");
+
+        let extracted = extract_mpd_custom_parts(text.as_bytes());
+        assert!(extracted.contains_key("flex-coil.ldr"));
+    }
+
+    #[test]
+    fn ldcad_generated_rope_with_heavily_scaled_cylinder_primitives_opens() {
+        // Real LDCad-generated ropes/hoses (e.g. 10294 Titanic rigging) scale unit `4-4cyli.dat`
+        // primitives by 100–500× along the rope axis inside an embedded custom part block.
+        let text = "0 FILE main.ldr\n\
+                    1 0 0 0 0 1 0 0 0 1 0 0 0 1 rope_subPart1.ldr\n\
+                    0 FILE rope_subPart1.ldr\n\
+                    0 !LDRAW_ORG Unofficial_Model\n\
+                    0 !LDCAD GENERATED [generator=LDCad 1.6d]\n\
+                    0 UNOFFICIAL PART\n\
+                    1 16 0 0 0 0 -366.1 0 0 -292.3 1.2 -1.5 0 0 4-4cyli.dat\n";
+        let model = open_model_str(text, Some("titanic.mpd")).unwrap();
+        assert_eq!(model.len(), 1);
+        assert_eq!(model.placements()[0].part.as_str(), "rope_subPart1.ldr");
+
+        let extracted = extract_mpd_custom_parts(text.as_bytes());
+        assert!(extracted.contains_key("rope_subpart1.ldr"));
+    }
+
+    #[test]
+    fn preserves_and_round_trips_ldraw_steps_across_submodels() {
+        let text = "0 FILE main.ldr\n\
+                    0 STEP\n\
+                    1 4 0 0 0 1 0 0 0 1 0 0 0 1 sub.ldr\n\
+                    0 STEP\n\
+                    1 1 20 0 0 1 0 0 0 1 0 0 0 1 3001.dat\n\
+                    0 STEP\n\
+                    0 FILE sub.ldr\n\
+                    1 2 0 0 0 1 0 0 0 1 0 0 0 1 3002.dat\n\
+                    0 STEP\n\
+                    1 14 0 -24 0 1 0 0 0 1 0 0 0 1 3003.dat\n";
+        let model = open_model_str(text, Some("steps.mpd")).unwrap();
+        let steps: Vec<u32> = model.placements().iter().map(|p| p.step).collect();
+        assert_eq!(steps, [0, 1, 2]);
+        assert_eq!(model.manual_step_count(), 3);
+
+        // Saving to MPD (and therefore .qbk) preserves the step boundaries.
+        let saved = save_model_mpd(&model, "steps.mpd").unwrap();
+        assert!(saved.contains("0 STEP"), "{saved}");
+        let reloaded = open_model_str(&saved, Some("steps.mpd")).unwrap();
+        let reloaded_steps: Vec<u32> = reloaded.placements().iter().map(|p| p.step).collect();
+        assert_eq!(reloaded_steps, [0, 1, 2]);
     }
 }

@@ -172,6 +172,8 @@ pub struct Placement {
     pub color: ColorId,
     /// LDraw-native affine transform in LDU (`-Y` up).
     pub transform: Affine3A,
+    /// Zero-based build step index from LDraw `0 STEP` directives (`0` when no steps are present).
+    pub step: u32,
 }
 
 /// Error returned when [`Model`]'s monotonic [`PlacementId`] counter has reached `u64::MAX`.
@@ -255,7 +257,17 @@ impl Model {
         }
     }
 
-    /// Insert a new placement and return its newly allocated [`PlacementId`], or
+    /// Number of build steps represented in this model (`0` if empty, `1` if no `0 STEP` markers
+    /// exist, or `max_step + 1` when multiple steps are present).
+    pub fn manual_step_count(&self) -> usize {
+        self.placements
+            .iter()
+            .map(|p| p.step)
+            .max()
+            .map_or(0, |max_step| max_step as usize + 1)
+    }
+
+    /// Insert a new placement (at step `0`) and return its newly allocated [`PlacementId`], or
     /// [`IdOverflowError`] if the ID counter is exhausted (the model is left unchanged).
     pub fn insert(
         &mut self,
@@ -263,12 +275,25 @@ impl Model {
         color: ColorId,
         transform: Affine3A,
     ) -> Result<PlacementId, IdOverflowError> {
+        self.insert_at_step(part, color, transform, 0)
+    }
+
+    /// Insert a new placement at build `step` (0-based) and return its newly allocated
+    /// [`PlacementId`], or [`IdOverflowError`] if the ID counter is exhausted.
+    pub fn insert_at_step(
+        &mut self,
+        part: PartId,
+        color: ColorId,
+        transform: Affine3A,
+        step: u32,
+    ) -> Result<PlacementId, IdOverflowError> {
         let id = self.allocate_id()?;
         self.placements.push(Placement {
             id,
             part,
             color,
             transform,
+            step,
         });
         Ok(id)
     }
@@ -391,6 +416,7 @@ mod tests {
             part: PartId::from("3004.dat"),
             color: ColorId(15),
             transform: Affine3A::IDENTITY,
+            step: 0,
         };
         assert!(model.insert_with_id(high));
         let id_after = model
@@ -407,6 +433,7 @@ mod tests {
             part: PartId::from("3001.dat"),
             color: ColorId(4),
             transform: Affine3A::IDENTITY,
+            step: 0,
         }));
         assert_eq!(model.allocate_id(), Ok(PlacementId::from_raw(u64::MAX)));
         assert_eq!(model.allocate_id(), Err(IdOverflowError));

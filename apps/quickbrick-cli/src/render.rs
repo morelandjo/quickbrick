@@ -168,6 +168,7 @@ pub(crate) fn run_render(args: &[String]) -> ExitCode {
         studio: parsed.studio,
         background: parsed.background,
         background_color: parsed.background_color,
+        floor_color: parsed.background_color,
         show_floor: parsed.floor,
         floor_y,
         backend: parsed.backend,
@@ -309,6 +310,7 @@ fn build_scene_inputs(
                     mesh_index,
                     material_index,
                     transform: placement.transform,
+                    step: placement.step,
                 });
             }
         }

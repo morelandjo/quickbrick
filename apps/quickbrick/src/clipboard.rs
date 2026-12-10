@@ -187,6 +187,7 @@ fn insert_copies(
             part: src.part.clone(),
             color: src.color,
             transform: shift * src.transform,
+            step: src.step,
         }));
     }
 

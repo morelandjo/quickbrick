@@ -105,6 +105,7 @@ impl GhostPlacement {
             part: PartId::from(self.part_id.as_str()),
             color,
             transform: self.transform,
+            step: 0,
         };
         stack
             .execute(model, Command::add(placement))
