@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -403,6 +403,68 @@ enum RenderMsg {
     Error(String),
 }
 
+impl RenderMsg {
+    const fn is_frame(&self) -> bool {
+        matches!(self, Self::Frame { .. } | Self::VideoFrame { .. })
+    }
+
+    /// True for the last message of a render.
+    const fn is_final(&self) -> bool {
+        matches!(self, Self::Done { .. } | Self::VideoDone { .. } | Self::Error(_))
+    }
+}
+
+/// Connect a render worker to the dialog. The dialog only drains messages while the Render panel
+/// is drawn (not in Build mode or minimised), and a frame is megabytes, so only the newest frame
+/// is kept. All other messages are queued and always arrive.
+fn render_channel() -> (RenderSender, RenderReceiver) {
+    let (tx, rx) = mpsc::channel();
+    let latest_frame = Arc::new(Mutex::new(None));
+    (
+        RenderSender {
+            tx,
+            latest_frame: Arc::clone(&latest_frame),
+        },
+        RenderReceiver { rx, latest_frame },
+    )
+}
+
+struct RenderSender {
+    tx: mpsc::Sender<RenderMsg>,
+    latest_frame: Arc<Mutex<Option<RenderMsg>>>,
+}
+
+impl RenderSender {
+    fn send(&self, msg: RenderMsg) {
+        if msg.is_frame() {
+            *self.latest_frame.lock().unwrap_or_else(PoisonError::into_inner) = Some(msg);
+        } else {
+            // The receiver is gone when this render was superseded.
+            let _ = self.tx.send(msg);
+        }
+    }
+}
+
+struct RenderReceiver {
+    rx: mpsc::Receiver<RenderMsg>,
+    latest_frame: Arc<Mutex<Option<RenderMsg>>>,
+}
+
+impl RenderReceiver {
+    /// Take all pending messages, with the newest frame placed before a final message.
+    fn drain(&self) -> Vec<RenderMsg> {
+        // Queue first: a worker stores its last frame before it sends its final message, so once
+        // that message is seen here the frame is already in the slot.
+        let mut msgs: Vec<RenderMsg> = self.rx.try_iter().collect();
+        let frame = self.latest_frame.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(frame) = frame {
+            let at = msgs.iter().position(RenderMsg::is_final).unwrap_or(msgs.len());
+            msgs.insert(at, frame);
+        }
+        msgs
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AssetKind {
     Hdri,
@@ -498,7 +560,9 @@ pub struct RenderDialog {
     is_video_run: bool,
     cancel: Arc<AtomicBool>,
     preparing: bool,
-    rx: Option<mpsc::Receiver<RenderMsg>>,
+    rx: Option<RenderReceiver>,
+    /// Video worker threads, joined on quit so they can delete their partial output.
+    video_workers: Vec<thread::JoinHandle<()>>,
     save_rx: Option<mpsc::Receiver<Result<String, String>>>,
 
     output_tab: RenderOutputTab,
@@ -566,6 +630,7 @@ impl Default for RenderDialog {
             cancel: Arc::new(AtomicBool::new(false)),
             preparing: false,
             rx: None,
+            video_workers: Vec::new(),
             save_rx: None,
             output_tab: RenderOutputTab::Image,
             video_anim: VideoAnimationConfig::default(),
@@ -731,8 +796,14 @@ impl RenderDialog {
         self.hdri_pending.is_some() || self.floor_pending.is_some()
     }
 
+    /// Whether a newly loaded HDRI or floor texture should restart the current render. Never a
+    /// video: that would throw away its finished frames and start a still image instead.
+    const fn should_restart_for_asset(&self) -> bool {
+        self.in_progress && !self.is_video_run
+    }
+
     /// Apply finished background asset loads. Sets `restart_after_asset` if one arrived while a
-    /// render was running, so the render restarts (samples reset) with the new map/texture.
+    /// still render was running, so the render restarts (samples reset) with the new map/texture.
     fn poll_assets(&mut self) {
         while let Ok(msg) = self.asset_rx.try_recv() {
             let pending = match msg.kind {
@@ -758,7 +829,7 @@ impl RenderDialog {
                         }
                         self.error = None;
                     }
-                    self.restart_after_asset |= self.in_progress;
+                    self.restart_after_asset |= self.should_restart_for_asset();
                 }
                 Ok(LoadedAsset::FloorTexture(tex)) => {
                     self.status = format!("Loaded floor texture ({}×{})", tex.width, tex.height);
@@ -773,7 +844,7 @@ impl RenderDialog {
                         }
                         self.error = None;
                     }
-                    self.restart_after_asset |= self.in_progress;
+                    self.restart_after_asset |= self.should_restart_for_asset();
                 }
                 Err(err) if msg.user_picked => {
                     self.error = Some(format!("Could not load {name}: {err}"));
@@ -933,6 +1004,17 @@ impl RenderDialog {
     pub fn cancel_active_render(&mut self) {
         if self.in_progress {
             self.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Cancel any render and give video workers a moment to stop ffmpeg and delete their partial
+    /// output. Called when the app quits.
+    pub fn shut_down(&mut self) {
+        const TIMEOUT: Duration = Duration::from_secs(5);
+        self.cancel.store(true, Ordering::Relaxed);
+        let deadline = Instant::now() + TIMEOUT;
+        while self.video_workers.iter().any(|worker| !worker.is_finished()) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
         }
     }
 
@@ -1470,7 +1552,7 @@ impl RenderDialog {
             "Preparing scene BVH...".to_owned()
         };
 
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = render_channel();
         self.rx = Some(rx);
 
         thread::spawn(move || {
@@ -1479,7 +1561,7 @@ impl RenderDialog {
                 None => {
                     let (mut built, fy) = build_scene();
                     if cancel.load(Ordering::Relaxed) {
-                        let _ = tx.send(RenderMsg::Done {
+                        tx.send(RenderMsg::Done {
                             samples_done: 0,
                             samples_target: base_config.samples,
                             backend_label: String::new(),
@@ -1496,7 +1578,7 @@ impl RenderDialog {
                     built.floor_texture = floor_texture;
                     let arc_scene = Arc::new(built);
                     let bvh_ms = arc_scene.bvh_build_time.as_secs_f64() * 1000.0;
-                    let _ = tx.send(RenderMsg::Prepared {
+                    tx.send(RenderMsg::Prepared {
                         scene: Arc::clone(&arc_scene),
                         floor_y: fy,
                         scene_key: full_key,
@@ -1513,7 +1595,7 @@ impl RenderDialog {
             let mut session = match PtSession::new(&scene, &camera, config) {
                 Ok(s) => s,
                 Err(err) => {
-                    let _ = tx.send(RenderMsg::Error(err.to_string()));
+                    tx.send(RenderMsg::Error(err.to_string()));
                     ctx.request_repaint();
                     return;
                 }
@@ -1524,7 +1606,7 @@ impl RenderDialog {
 
             while done < cfg_samples {
                 if cancel.load(Ordering::Relaxed) {
-                    let _ = tx.send(RenderMsg::Done {
+                    tx.send(RenderMsg::Done {
                         samples_done: done,
                         samples_target: cfg_samples,
                         backend_label: format_session_backend(&session),
@@ -1546,7 +1628,7 @@ impl RenderDialog {
                 match session.readback_rgba8() {
                     Ok(rgba) => {
                         done = session.samples_done();
-                        let _ = tx.send(RenderMsg::Frame {
+                        tx.send(RenderMsg::Frame {
                             width: cfg_width,
                             height: cfg_height,
                             rgba,
@@ -1564,14 +1646,14 @@ impl RenderDialog {
                         done = 0;
                     }
                     Err(err) => {
-                        let _ = tx.send(RenderMsg::Error(err.to_string()));
+                        tx.send(RenderMsg::Error(err.to_string()));
                         ctx.request_repaint();
                         return;
                     }
                 }
             }
 
-            let _ = tx.send(RenderMsg::Done {
+            tx.send(RenderMsg::Done {
                 samples_done: done,
                 samples_target: cfg_samples,
                 backend_label: format_session_backend(&session),
@@ -1636,20 +1718,32 @@ impl RenderDialog {
         self.error = None;
         self.status = format!("Preparing video ({total_frames} frames)...");
 
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = render_channel();
         self.rx = Some(rx);
 
-        thread::spawn(move || {
+        self.video_workers.retain(|worker| !worker.is_finished());
+        self.video_workers.push(thread::spawn(move || {
+            let (anim_scene, floor_y) = build_animated(hdri_map, floor_texture);
+            let cancelled_at = |frame: u32, elapsed: Duration| RenderMsg::VideoDone {
+                message: format!("Video cancelled at frame {frame}/{total_frames}."),
+                frames_done: frame,
+                frames_total: total_frames,
+                elapsed,
+                cancelled: true,
+            };
+            if cancel.load(Ordering::Relaxed) {
+                tx.send(cancelled_at(0, Duration::ZERO));
+                ctx.request_repaint();
+                return;
+            }
             let mut sink = match VideoFrameSink::open(format, dest, width, height, video_anim.fps) {
                 Ok(s) => s,
                 Err(err) => {
-                    let _ = tx.send(RenderMsg::Error(err));
+                    tx.send(RenderMsg::Error(err));
                     ctx.request_repaint();
                     return;
                 }
             };
-
-            let (anim_scene, floor_y) = build_animated(hdri_map, floor_texture);
             let start = Instant::now();
             // Reuse a single PtSession across standalone Turntable and final hold frames.
             let mut static_session: Option<(PtScene, PtSession)> = None;
@@ -1657,13 +1751,7 @@ impl RenderDialog {
             for frame in 0..total_frames {
                 if cancel.load(Ordering::Relaxed) {
                     sink.cancel();
-                    let _ = tx.send(RenderMsg::VideoDone {
-                        message: format!("Video cancelled at frame {frame}/{total_frames}."),
-                        frames_done: frame,
-                        frames_total: total_frames,
-                        elapsed: start.elapsed(),
-                        cancelled: true,
-                    });
+                    tx.send(cancelled_at(frame, start.elapsed()));
                     ctx.request_repaint();
                     return;
                 }
@@ -1685,7 +1773,7 @@ impl RenderDialog {
                             Ok(sess) => static_session = Some((scene, sess)),
                             Err(err) => {
                                 sink.cancel();
-                                let _ = tx.send(RenderMsg::Error(err.to_string()));
+                                tx.send(RenderMsg::Error(err.to_string()));
                                 ctx.request_repaint();
                                 return;
                             }
@@ -1700,19 +1788,13 @@ impl RenderDialog {
                         Ok(Some(res)) => res,
                         Ok(None) => {
                             sink.cancel();
-                            let _ = tx.send(RenderMsg::VideoDone {
-                                message: format!("Video cancelled at frame {frame}/{total_frames}."),
-                                frames_done: frame,
-                                frames_total: total_frames,
-                                elapsed: start.elapsed(),
-                                cancelled: true,
-                            });
+                            tx.send(cancelled_at(frame, start.elapsed()));
                             ctx.request_repaint();
                             return;
                         }
                         Err(err) => {
                             sink.cancel();
-                            let _ = tx.send(RenderMsg::Error(err));
+                            tx.send(RenderMsg::Error(err));
                             ctx.request_repaint();
                             return;
                         }
@@ -1725,7 +1807,7 @@ impl RenderDialog {
                                 Ok(sess) => static_session = Some((frame_scene, sess)),
                                 Err(err) => {
                                     sink.cancel();
-                                    let _ = tx.send(RenderMsg::Error(err.to_string()));
+                                    tx.send(RenderMsg::Error(err.to_string()));
                                     ctx.request_repaint();
                                     return;
                                 }
@@ -1740,19 +1822,13 @@ impl RenderDialog {
                             Ok(Some(res)) => res,
                             Ok(None) => {
                                 sink.cancel();
-                                let _ = tx.send(RenderMsg::VideoDone {
-                                    message: format!("Video cancelled at frame {frame}/{total_frames}."),
-                                    frames_done: frame,
-                                    frames_total: total_frames,
-                                    elapsed: start.elapsed(),
-                                    cancelled: true,
-                                });
+                                tx.send(cancelled_at(frame, start.elapsed()));
                                 ctx.request_repaint();
                                 return;
                             }
                             Err(err) => {
                                 sink.cancel();
-                                let _ = tx.send(RenderMsg::Error(err));
+                                tx.send(RenderMsg::Error(err));
                                 ctx.request_repaint();
                                 return;
                             }
@@ -1762,7 +1838,7 @@ impl RenderDialog {
                             Ok(s) => s,
                             Err(err) => {
                                 sink.cancel();
-                                let _ = tx.send(RenderMsg::Error(err.to_string()));
+                                tx.send(RenderMsg::Error(err.to_string()));
                                 ctx.request_repaint();
                                 return;
                             }
@@ -1771,19 +1847,13 @@ impl RenderDialog {
                             Ok(Some(res)) => res,
                             Ok(None) => {
                                 sink.cancel();
-                                let _ = tx.send(RenderMsg::VideoDone {
-                                    message: format!("Video cancelled at frame {frame}/{total_frames}."),
-                                    frames_done: frame,
-                                    frames_total: total_frames,
-                                    elapsed: start.elapsed(),
-                                    cancelled: true,
-                                });
+                                tx.send(cancelled_at(frame, start.elapsed()));
                                 ctx.request_repaint();
                                 return;
                             }
                             Err(err) => {
                                 sink.cancel();
-                                let _ = tx.send(RenderMsg::Error(err));
+                                tx.send(RenderMsg::Error(err));
                                 ctx.request_repaint();
                                 return;
                             }
@@ -1793,12 +1863,12 @@ impl RenderDialog {
 
                 if let Err(err) = sink.write_frame(width, height, &rgba) {
                     sink.cancel();
-                    let _ = tx.send(RenderMsg::Error(err));
+                    tx.send(RenderMsg::Error(err));
                     ctx.request_repaint();
                     return;
                 }
 
-                let _ = tx.send(RenderMsg::VideoFrame {
+                tx.send(RenderMsg::VideoFrame {
                     width,
                     height,
                     rgba,
@@ -1811,9 +1881,10 @@ impl RenderDialog {
                 ctx.request_repaint();
             }
 
-            match sink.finish(total_frames) {
-                Ok(message) => {
-                    let _ = tx.send(RenderMsg::VideoDone {
+            match sink.finish(total_frames, &cancel) {
+                Ok(None) => tx.send(cancelled_at(total_frames, start.elapsed())),
+                Ok(Some(message)) => {
+                    tx.send(RenderMsg::VideoDone {
                         message,
                         frames_done: total_frames,
                         frames_total: total_frames,
@@ -1822,11 +1893,11 @@ impl RenderDialog {
                     });
                 }
                 Err(err) => {
-                    let _ = tx.send(RenderMsg::Error(err));
+                    tx.send(RenderMsg::Error(err));
                 }
             }
             ctx.request_repaint();
-        });
+        }));
     }
 
     pub fn poll_worker(&mut self, ctx: &egui::Context) {
@@ -1854,7 +1925,7 @@ impl RenderDialog {
         let mut latest_frame: Option<(u32, u32, Vec<u8>)> = None;
 
         if let Some(rx) = &self.rx {
-            while let Ok(msg) = rx.try_recv() {
+            for msg in rx.drain() {
                 match msg {
                     RenderMsg::Prepared {
                         scene,
@@ -2223,7 +2294,7 @@ impl RenderDialog {
         let snapshot = self.to_preferences();
         self.poll_worker(ctx);
         let mut action = RenderPanelAction::default();
-        if std::mem::take(&mut self.restart_after_asset) {
+        if std::mem::take(&mut self.restart_after_asset) && !self.is_video_run {
             if self.is_preview_run {
                 action.start_preview = true;
             } else {
@@ -2265,11 +2336,13 @@ impl RenderDialog {
                     match self.output_tab {
                         RenderOutputTab::Image => action.start_final_render = true,
                         RenderOutputTab::Video => {
-                            if let Some(dest) =
-                                pick_video_destination(self.video_format, default_save_stem, default_dir)
-                            {
-                                self.video_dest = Some(dest);
-                                action.start_video_render = true;
+                            match pick_video_destination(self.video_format, default_save_stem, default_dir) {
+                                Ok(Some(dest)) => {
+                                    self.video_dest = Some(dest);
+                                    action.start_video_render = true;
+                                }
+                                Ok(None) => {}
+                                Err(err) => self.error = Some(err),
                             }
                         }
                     }
@@ -3450,6 +3523,66 @@ mod tests {
         dialog.poll_assets();
         assert!(dialog.hdri_map.is_none());
         fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn asset_arriving_during_a_video_does_not_restart_it() {
+        let dir = std::env::temp_dir().join(format!("qb-render-dialog-video-asset-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let png_path = dir.join("tex.png");
+        fs::write(&png_path, encode_png(2, 2, &[200u8; 16]).expect("encode png")).expect("write png");
+
+        let mut dialog = RenderDialog {
+            in_progress: true,
+            is_video_run: true,
+            ..RenderDialog::default()
+        };
+        dialog.spawn_asset_load(AssetKind::Hdri, png_path.clone(), true);
+        dialog.spawn_asset_load(AssetKind::FloorTexture, png_path, true);
+        wait_for_assets(&mut dialog);
+        assert!(dialog.hdri_map.is_some() && dialog.floor_texture.is_some());
+        assert!(!dialog.restart_after_asset);
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    fn video_frame(frame_done: u32) -> RenderMsg {
+        RenderMsg::VideoFrame {
+            width: 1,
+            height: 1,
+            rgba: vec![0; 4],
+            frame_done,
+            frames_total: 100,
+            backend_label: String::new(),
+            fallback_notice: None,
+            elapsed: Duration::ZERO,
+        }
+    }
+
+    #[test]
+    fn undrained_frames_do_not_pile_up_and_the_final_message_arrives_last() {
+        let (tx, rx) = render_channel();
+        for frame in 1..=100 {
+            tx.send(video_frame(frame));
+        }
+        tx.send(RenderMsg::VideoDone {
+            message: "saved".to_owned(),
+            frames_done: 100,
+            frames_total: 100,
+            elapsed: Duration::ZERO,
+            cancelled: false,
+        });
+        let msgs = rx.drain();
+        assert_eq!(msgs.len(), 2, "one frame and the final message");
+        assert!(matches!(msgs[0], RenderMsg::VideoFrame { frame_done: 100, .. }));
+        assert!(matches!(msgs[1], RenderMsg::VideoDone { .. }));
+        assert!(rx.drain().is_empty());
+
+        tx.send(video_frame(1));
+        tx.send(RenderMsg::Error("boom".to_owned()));
+        assert!(matches!(
+            rx.drain()[..],
+            [RenderMsg::VideoFrame { .. }, RenderMsg::Error(_)]
+        ));
     }
 
     #[test]

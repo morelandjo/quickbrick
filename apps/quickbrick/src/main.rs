@@ -2438,6 +2438,10 @@ impl eframe::App for QuickBrickApp {
         }
     }
 
+    fn on_exit(&mut self) {
+        self.render_dialog.shut_down();
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         // Complete any background LDraw library or Rebrickable colour catalog download.
         if let Some(loaded) = self.library_setup.poll() {
