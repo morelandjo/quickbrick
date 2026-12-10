@@ -4,7 +4,7 @@
 
 use crate::ast::{Document, Line, normalise_part_key};
 use crate::error::{ParseError, ParseErrorKind};
-use crate::model_io::{extract_mpd_custom_parts, open_model_bytes, validate_placement_transform};
+use crate::model_io::{custom_part_closure, extract_mpd_custom_parts, open_model_bytes, validate_placement_transform};
 use crate::parser::parse_str;
 use quickbrick_core::{Affine3A, ColorId, Mat3A, Model, PartId, Vec3};
 use std::borrow::Cow;
@@ -295,7 +295,7 @@ pub fn extract_studio_io_custom_parts(bytes: &[u8], wanted_part_ids: &[String]) 
 /// returns warnings for the import report.
 ///
 /// `model.ldr` uses standard LDraw colour codes, so a geometry `0 FILE` block found there for a
-/// wanted part is used as is. Other parts come from `model2.ldr`, whose explicit (non-negative)
+/// wanted part is used as is, together with the embedded blocks it references. Other parts come from `model2.ldr`, whose explicit (non-negative)
 /// colour codes follow Stud.io's own numbering; they are kept unchanged, and each part that uses
 /// any is named in a warning because its colours may be wrong.
 #[must_use]
@@ -323,11 +323,20 @@ pub fn extract_studio_io_custom_parts_with_report(
         if norm.is_empty() {
             continue;
         }
-        let embedded = model_ldr_parts
-            .get(&norm)
-            .or_else(|| norm.strip_prefix("bl_").and_then(|bare| model_ldr_parts.get(bare)));
+        let embedded = model_ldr_parts.get_key_value(&norm).or_else(|| {
+            norm.strip_prefix("bl_")
+                .and_then(|bare| model_ldr_parts.get_key_value(bare))
+        });
         match embedded {
-            Some(doc) => {
+            Some((block, doc)) => {
+                // The nested blocks it references come along under their own names.
+                for key in custom_part_closure([block.as_str()], &model_ldr_parts) {
+                    if key != *block
+                        && let Some(nested) = model_ldr_parts.get(&key)
+                    {
+                        result.entry(key).or_insert_with(|| nested.clone());
+                    }
+                }
                 result.insert(norm, doc.clone());
             }
             None => remaining.push(raw_id.clone()),
@@ -1385,5 +1394,40 @@ mod tests {
         )
         .unwrap();
         assert_eq!(mesh.triangles.len(), 2);
+    }
+
+    #[test]
+    fn studio_io_model_ldr_custom_part_brings_its_nested_blocks() {
+        let model_ldr = "0 FILE main.ldr\n1 16 0 0 0 1 0 0 0 1 0 0 0 1 combo.dat\n\
+                         0 FILE combo.dat\n0 !LDRAW_ORG Unofficial_Part\n\
+                         1 16 0 0 0 1 0 0 0 1 0 0 0 1 s\\combos01.dat\n\
+                         0 FILE s\\combos01.dat\n0 !LDRAW_ORG Unofficial_Subpart\n\
+                         1 16 0 0 0 1 0 0 0 1 0 0 0 1 s\\combos02.dat\n\
+                         0 FILE s\\combos02.dat\n3 16 0 0 0 10 0 0 0 10 0\n\
+                         0 FILE unrelated.dat\n3 16 0 0 0 1 0 0 0 1 0\n";
+        let bytes = make_zip(&[("model.ldr", model_ldr.as_bytes())]);
+        for wanted in ["combo.dat", "bl_combo.dat"] {
+            let (parts, warnings) = extract_studio_io_custom_parts_with_report(&bytes, &[wanted.to_owned()]);
+            assert!(warnings.is_empty(), "{warnings:?}");
+            let mut keys: Vec<&str> = parts.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            assert_eq!(keys, [wanted, "s/combos01.dat", "s/combos02.dat"]);
+            let mesh = crate::flatten_part(
+                wanted,
+                ColorId(4),
+                &crate::OverlayResolver {
+                    overlay: &parts,
+                    base: &crate::MemoryResolver::default(),
+                },
+            )
+            .unwrap();
+            assert_eq!(mesh.triangles.len(), 1);
+            assert!(mesh.warnings.is_empty(), "{:?}", mesh.warnings);
+        }
+
+        // The nested blocks are written back on save.
+        let (model, _, parts) = crate::open_any_model_with_custom_parts(&bytes, Some("a.io"), |_| false).unwrap();
+        let saved = crate::save_model_mpd_with_custom_parts(&model, "a.mpd", &parts).unwrap();
+        assert!(saved.contains("0 FILE s/combos02.dat"), "{saved}");
     }
 }
