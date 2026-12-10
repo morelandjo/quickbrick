@@ -11,17 +11,16 @@ use quickbrick_core::ColorId;
 ///
 /// `file` is attached to any [`ParseError`] and used as the default file name for non-MPD files.
 pub fn parse_str(input: &str, file: Option<&str>) -> Result<Document, ParseError> {
-    parse_str_checked(input, file, &mut |_| Ok(()))
+    parse_str_checked(input, file, |_, _, _| Ok(()))
 }
 
-/// Parse like [`parse_str`], running `check` on every parsed line so callers can reject lines
-/// that are syntactically valid but semantically unacceptable, with the error carrying the
-/// source line number and MPD block.
-pub(crate) fn parse_str_checked(
-    input: &str,
-    file: Option<&str>,
-    check: &mut dyn FnMut(&Line) -> Result<(), ParseErrorKind>,
-) -> Result<Document, ParseError> {
+/// Parse like [`parse_str`], running `check(block, line_no, line)` on every parsed line so callers
+/// can reject lines that are syntactically valid but semantically unacceptable, with the error
+/// carrying the source line number and MPD block.
+pub(crate) fn parse_str_checked<F>(input: &str, file: Option<&str>, mut check: F) -> Result<Document, ParseError>
+where
+    F: FnMut(Option<&str>, usize, &Line) -> Result<(), ParseErrorKind>,
+{
     let input = input.strip_prefix('\u{FEFF}').unwrap_or(input);
 
     let mut files: Vec<LdrFile> = Vec::new();
@@ -77,7 +76,7 @@ pub(crate) fn parse_str_checked(
         if let Some(parsed) =
             parse_line(trimmed).map_err(|kind| ParseError::new(file, line_no, kind).with_block(block))?
         {
-            check(&parsed).map_err(|kind| ParseError::new(file, line_no, kind).with_block(block))?;
+            check(block, line_no, &parsed).map_err(|kind| ParseError::new(file, line_no, kind).with_block(block))?;
             current_lines.push(parsed);
         }
     }

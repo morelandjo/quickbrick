@@ -18,6 +18,7 @@ mod render_dialog;
 mod selection;
 mod thumbnails;
 mod updater;
+mod video_render;
 mod viewport;
 mod watcher;
 
@@ -48,8 +49,8 @@ use quickbrick_ldraw::{
     open_any_model_bytes_with, save_model_mpd_with_custom_parts,
 };
 use quickbrick_render::{
-    Camera, CameraPreset, ConditionalLineVertex, EdgeVertex, GroundConfig, GroundMode, MeshVertex, PtMaterial,
-    PtMeshInput, PtPlacementInput, PtScene, RenderInstance,
+    Camera, CameraPreset, ConditionalLineVertex, EdgeVertex, GroundConfig, GroundMode, MeshVertex, PtAnimatedScene,
+    PtEnvMap, PtFloorTexture, PtMaterial, PtMeshInput, PtPlacementInput, PtScene, RenderInstance,
 };
 use render_dialog::{RenderDialog, RenderSelection, extract_render_meta};
 use selection::{SelectionMode, SelectionState, build_obb_highlight_edges};
@@ -80,11 +81,13 @@ const PREFS_SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 
 /// A document action that replaces or discards the current model and so must first offer to
 /// save unsaved changes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum DocAction {
     New,
     /// Show the native Open dialog (the file is picked after the save question).
     Open,
+    /// Open a specific file path (e.g. from `File -> Open Recent`).
+    OpenPath(PathBuf),
     /// Load the first pending recovery snapshot.
     Recover,
     /// Relaunch the newly installed QuickBrick binary after an in-app update and close this window.
@@ -262,6 +265,7 @@ struct QuickBrickApp {
     color_picker: ColorPickerState,
     preferences_path: Option<PathBuf>,
     extra_libraries: Vec<PathBuf>,
+    recent_files: Vec<PathBuf>,
     color_catalog: Option<PartColorCatalog>,
     color_catalog_rx: Option<mpsc::Receiver<Result<PartColorCatalog, String>>>,
     color_catalog_error: Option<String>,
@@ -429,6 +433,7 @@ impl QuickBrickApp {
         app.preferences_path = preferences_path;
         app.color_picker.official_only = prefs.official_colors_only;
         app.extra_libraries = prefs.extra_libraries.clone();
+        app.recent_files = prefs.recent_files;
         app.library_setup.set_extra_libraries(prefs.extra_libraries);
         app.render_dialog
             .apply_preferences(&prefs.render, &prefs.render_backend);
@@ -473,6 +478,7 @@ impl QuickBrickApp {
             color_picker: ColorPickerState::default(),
             preferences_path: None,
             extra_libraries: Vec::new(),
+            recent_files: Vec::new(),
             color_catalog: None,
             color_catalog_rx: None,
             color_catalog_error: None,
@@ -670,10 +676,16 @@ impl QuickBrickApp {
         let prefs = UserPreferences {
             official_colors_only: self.color_picker.official_only,
             extra_libraries: self.extra_libraries.clone(),
+            recent_files: self.recent_files.clone(),
             render_backend: self.render_dialog.backend().as_str().to_owned(),
             render: self.render_dialog.to_preferences(),
         };
         let _ = preferences::save_preferences(path, &prefs);
+    }
+
+    fn record_recent_file(&mut self, path: &Path) {
+        preferences::record_recent_file(&mut self.recent_files, &preferences::resolve_recent_path(path));
+        self.save_preferences();
     }
 
     /// Run `action`, first asking "Save changes?" if the model has unsaved edits. Ignored while
@@ -694,6 +706,7 @@ impl QuickBrickApp {
         match action {
             DocAction::New => self.action_new(),
             DocAction::Open => self.action_open_dialog(),
+            DocAction::OpenPath(path) => self.open_file(&path),
             DocAction::Recover => self.recover_autosave(),
             DocAction::Restart => self.action_restart(),
             DocAction::Quit => {
@@ -1105,7 +1118,11 @@ impl QuickBrickApp {
     fn open_file(&mut self, path: &Path) {
         match fs::read(path) {
             Ok(bytes) => {
+                let generation_before = self.edit_generation;
                 self.load_model_bytes(&bytes, path, CameraFit::FitToModel);
+                if self.edit_generation != generation_before {
+                    self.record_recent_file(path);
+                }
                 self.dirty = false;
                 self.recovered_from = None;
                 self.lossy_save_acknowledged = false;
@@ -1352,12 +1369,22 @@ impl QuickBrickApp {
                     }
                 }
                 if sub_colors.is_empty() {
-                    // Fallback box slot when the part could not be flattened.
-                    let base = verts.len();
-                    for _ in 0..STUD_LOD_TIERS {
-                        verts.push(Vec::new());
+                    let edge_only = lod_meshes[0]
+                        .as_ref()
+                        .is_some_and(|m| m.warnings.is_empty() && !m.edges.is_empty());
+                    if !edge_only {
+                        // Fallback box slot when the part could not be flattened, or has nothing
+                        // to draw (for example because its sub-files are missing).
+                        let base = verts.len();
+                        for _ in 0..STUD_LOD_TIERS {
+                            verts.push(Vec::new());
+                        }
+                        map.insert(key.clone(), vec![(ColorId::MAIN, base)]);
+                    } else {
+                        // Flattened cleanly to edge lines alone (e.g. a wireframe-only edge
+                        // primitive like `4-4edge.dat`): omit solid fallback box.
+                        map.insert(key.clone(), Vec::new());
                     }
-                    map.insert(key.clone(), vec![(ColorId::MAIN, base)]);
                 } else {
                     let mut groups = Vec::with_capacity(sub_colors.len());
                     for col in sub_colors {
@@ -1418,6 +1445,15 @@ impl QuickBrickApp {
                 );
 
                 if let Some(groups) = part_to_mesh.get(&key) {
+                    if groups.is_empty() {
+                        push_part_lines(
+                            &mut part_lines.unmeshed,
+                            flattened.as_deref(),
+                            placement.transform,
+                            placement.color,
+                            &self.colors,
+                        );
+                    }
                     for (idx, &(sub_color, mesh_id)) in groups.iter().enumerate() {
                         let effective_color = if sub_color == ColorId::MAIN {
                             if placement.color == ColorId::MAIN {
@@ -2126,6 +2162,7 @@ impl QuickBrickApp {
                     watcher.acknowledge_write(&bytes);
                     self.watcher = Some(watcher);
                 }
+                self.record_recent_file(path);
                 self.status_message = format!("Saved {} ({} placement(s))", path.display(), self.model.len());
             }
             Err(err) => {
@@ -2207,9 +2244,7 @@ struct PathtraceInputs {
 }
 
 impl PathtraceInputs {
-    /// Build a flat 2-level BVH [`PtScene`] from the model placements, full-detail meshes, and
-    /// `LDConfig` colour table. Returns `(scene, floor_y)`.
-    fn build(self) -> (PtScene, f32) {
+    fn build_geometry(self) -> (Vec<PtMeshInput>, Vec<PtMaterial>, Vec<PtPlacementInput>, f32) {
         let mut part_meshes = PartMeshCache::default();
         for (key, mesh) in self.cached_meshes {
             part_meshes.meshes.insert((key, StudDetail::Full), mesh);
@@ -2235,7 +2270,7 @@ impl PathtraceInputs {
         };
 
         let mut placements: Vec<PtPlacementInput> = Vec::new();
-        for placement in &self.placements {
+        for (source, placement) in self.placements.iter().enumerate() {
             let key = placement.part.as_str().to_ascii_lowercase();
             if !part_buckets.contains_key(&key) {
                 let mut buckets = Vec::new();
@@ -2268,14 +2303,36 @@ impl PathtraceInputs {
                         mesh_index,
                         material_index,
                         transform: placement.transform,
+                        step: placement.step,
+                        source,
                     });
                 }
             }
         }
 
+        (meshes, materials, placements, self.fallback_floor_y)
+    }
+
+    /// Build a flat 2-level BVH [`PtScene`] from the model placements, full-detail meshes, and
+    /// `LDConfig` colour table. Returns `(scene, floor_y)`.
+    fn build(self) -> (PtScene, f32) {
+        let (meshes, materials, placements, fallback_floor_y) = self.build_geometry();
         let scene = PtScene::build(&meshes, materials, &placements);
-        let floor_y = scene.bounds.map_or(self.fallback_floor_y, |(_, max)| max.y);
+        let floor_y = scene.bounds.map_or(fallback_floor_y, |(_, max)| max.y);
         (scene, floor_y)
+    }
+
+    /// Build an animated [`PtAnimatedScene`] template (BLASes built once) for multi-frame video
+    /// renders. Returns `(animated_scene, floor_y)`.
+    fn build_animated(
+        self,
+        env_map: Option<Arc<PtEnvMap>>,
+        floor_texture: Option<Arc<PtFloorTexture>>,
+    ) -> (PtAnimatedScene, f32) {
+        let (meshes, materials, placements, fallback_floor_y) = self.build_geometry();
+        let anim = PtAnimatedScene::build(&meshes, materials, &placements, env_map, floor_texture);
+        let floor_y = anim.bounds().map_or(fallback_floor_y, |(_, max)| max.y);
+        (anim, floor_y)
     }
 }
 
@@ -2394,6 +2451,10 @@ impl eframe::App for QuickBrickApp {
         }
     }
 
+    fn on_exit(&mut self) {
+        self.render_dialog.shut_down();
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         // Complete any background LDraw library or Rebrickable colour catalog download.
         if let Some(loaded) = self.library_setup.poll() {
@@ -2430,6 +2491,29 @@ impl eframe::App for QuickBrickApp {
                         ui.close();
                         self.request_doc_action(DocAction::Open);
                     }
+                    ui.menu_button("Open Recent", |ui| {
+                        if self.recent_files.is_empty() {
+                            ui.add_enabled(false, egui::Button::new("(No recent files)"));
+                        } else {
+                            let recents = self.recent_files.clone();
+                            for path in recents {
+                                let label = path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .map_or_else(|| path.display().to_string(), str::to_owned);
+                                if ui.button(&label).on_hover_text(path.display().to_string()).clicked() {
+                                    ui.close();
+                                    self.request_doc_action(DocAction::OpenPath(path));
+                                }
+                            }
+                            ui.separator();
+                            if ui.button("Clear Recent").clicked() {
+                                self.recent_files.clear();
+                                self.save_preferences();
+                                ui.close();
+                            }
+                        }
+                    });
                     if ui.button("Open by path...").clicked() {
                         self.path_prompt = Some(PathPrompt {
                             save: false,
@@ -2686,9 +2770,13 @@ impl eframe::App for QuickBrickApp {
             .show(ui, |ui| {
                 if self.workspace_mode == WorkspaceMode::Render {
                     let egui_ctx = ui.ctx().clone();
-                    let render_act = self
-                        .render_dialog
-                        .ui_right_panel(&egui_ctx, ui, &save_stem, save_dir.as_deref());
+                    let render_act = self.render_dialog.ui_right_panel(
+                        &egui_ctx,
+                        ui,
+                        &save_stem,
+                        save_dir.as_deref(),
+                        self.model.manual_step_count(),
+                    );
                     if render_act.prefs_changed {
                         // A slider drag changes prefs every frame: debounce the disk write.
                         self.schedule_preferences_save();
@@ -2711,6 +2799,14 @@ impl eframe::App for QuickBrickApp {
                             is_preview,
                             ui.ctx().clone(),
                         );
+                        self.rebuild_scene();
+                    }
+                    if render_act.start_video_render {
+                        self.camera = self.render_dialog.render_camera;
+                        self.render_dialog.view_locked_to_camera = true;
+                        let inputs = self.pathtrace_inputs();
+                        self.render_dialog
+                            .start_video_render(move |env, floor| inputs.build_animated(env, floor), ui.ctx().clone());
                         self.rebuild_scene();
                     }
                     return;
@@ -3554,6 +3650,42 @@ mod tests {
     const TWO_BRICKS: &str = "1 4 0 0 0 1 0 0 0 1 0 0 0 1 3001.dat\n1 4 400 0 0 1 0 0 0 1 0 0 0 1 3001.dat\n";
 
     #[test]
+    fn recent_files_are_absolute() {
+        let mut app = QuickBrickApp::with_library(None, ColorTable::default(), egui::Context::default());
+        // Tests run in the package directory. Both spellings are one file.
+        app.record_recent_file(Path::new("Cargo.toml"));
+        app.record_recent_file(Path::new("src/../Cargo.toml"));
+        assert_eq!(app.recent_files.len(), 1, "{:?}", app.recent_files);
+        let recent = &app.recent_files[0];
+        assert!(recent.is_absolute() && recent.is_file(), "{recent:?}");
+        assert!(!recent.to_string_lossy().starts_with(r"\\?\"), "{recent:?}");
+    }
+
+    #[test]
+    fn pathtrace_colour_buckets_share_their_source_placement() {
+        let app = {
+            let mut app = QuickBrickApp::with_library(None, ColorTable::default(), egui::Context::default());
+            app.load_model_bytes(TWO_BRICKS.as_bytes(), Path::new("two.ldr"), CameraFit::KeepView);
+            app
+        };
+        let triangle = |color| quickbrick_ldraw::FlattenedTriangle {
+            vertices: [Vec3::ZERO, Vec3::X, Vec3::Y],
+            normal: Vec3::Z,
+            color: ColorId(color),
+            bfc_culled: false,
+        };
+        let two_colours = FlattenedMesh {
+            triangles: vec![triangle(16), triangle(1)],
+            ..FlattenedMesh::default()
+        };
+        let mut inputs = app.pathtrace_inputs();
+        inputs.cached_meshes = HashMap::from([("3001.dat".to_owned(), Some(Arc::new(two_colours)))]);
+        let (_, _, placements, _) = inputs.build_geometry();
+        let sources: Vec<usize> = placements.iter().map(|p| p.source).collect();
+        assert_eq!(sources, [0, 0, 1, 1]);
+    }
+
+    #[test]
     fn each_part_is_flattened_once_across_placements_and_rebuilds() {
         use quickbrick_ldraw::{MemoryResolver, parse_str};
 
@@ -4300,5 +4432,78 @@ mod tests {
         assert_eq!(fs::read_to_string(&original).unwrap(), ONE_BRICK);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// An app whose model has one `odd.dat` followed by one brick, with `mesh` as `odd.dat`.
+    fn app_with_odd_part(mesh: FlattenedMesh) -> QuickBrickApp {
+        let mut app = QuickBrickApp::with_library(None, ColorTable::default(), egui::Context::default());
+        let mesh = Arc::new(mesh);
+        for detail in [StudDetail::Full, StudDetail::Simplified, StudDetail::Omitted] {
+            app.part_meshes
+                .meshes
+                .insert(("odd.dat".to_owned(), detail), Some(Arc::clone(&mesh)));
+        }
+        for part in ["odd.dat", "3001.dat"] {
+            app.model
+                .insert(PartId::new(part), ColorId(4), Affine3A::IDENTITY)
+                .unwrap();
+        }
+        app.mark_model_changed();
+        app.rebuild_scene();
+        app
+    }
+
+    fn drawn_part_edges(app: &QuickBrickApp) -> usize {
+        let (mut edges, mut conds) = (Vec::new(), Vec::new());
+        viewport::assemble_part_lines(&app.scene.part_lines, |_| true, &mut edges, &mut conds);
+        edges.len()
+    }
+
+    fn one_edge() -> quickbrick_ldraw::FlattenedEdge {
+        quickbrick_ldraw::FlattenedEdge {
+            color: ColorId::EDGE,
+            main_color: ColorId::MAIN,
+            v1: Vec3::ZERO,
+            v2: Vec3::X,
+        }
+    }
+
+    #[test]
+    fn a_part_with_missing_geometry_shows_the_fallback_box() {
+        let missing = || quickbrick_ldraw::FlattenWarning::MissingSubfile {
+            name: "gone.dat".to_owned(),
+            referenced_from: None,
+        };
+        let app = app_with_odd_part(FlattenedMesh {
+            warnings: vec![missing()],
+            ..FlattenedMesh::default()
+        });
+        assert_eq!(app.scene.instances.len(), 2, "box for odd.dat and for 3001.dat");
+
+        // Edge lines do not make up for missing geometry.
+        let app = app_with_odd_part(FlattenedMesh {
+            edges: vec![one_edge()],
+            warnings: vec![missing()],
+            ..FlattenedMesh::default()
+        });
+        assert_eq!(app.scene.instances.len(), 2);
+        assert_eq!(drawn_part_edges(&app), 2);
+
+        // Nothing at all to draw: still visible as a box.
+        let app = app_with_odd_part(FlattenedMesh::default());
+        assert_eq!(app.scene.instances.len(), 2);
+    }
+
+    #[test]
+    fn an_edge_only_part_draws_its_lines_without_a_box() {
+        let app = app_with_odd_part(FlattenedMesh {
+            edges: vec![one_edge()],
+            ..FlattenedMesh::default()
+        });
+        assert_eq!(app.scene.instances.len(), 1, "only 3001.dat has a box");
+        assert_eq!(drawn_part_edges(&app), 2, "the edge of odd.dat is drawn");
+        // Line runs stay paired with instances, so stud LOD picks the right run.
+        assert_eq!(app.scene.part_lines.full.ends.len(), 1);
+        assert_eq!(app.scene.part_lines.reduced.ends.len(), 1);
     }
 }

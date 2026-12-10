@@ -9,6 +9,9 @@ use std::path::{Path, PathBuf};
 
 const PREFERENCES_FILE: &str = "preferences.json";
 
+/// Maximum number of recently opened/saved model paths kept in `File -> Open Recent`.
+pub const MAX_RECENT_FILES: usize = 10;
+
 /// Persisted settings for the offline/photoreal Render Studio dialog.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -25,6 +28,10 @@ pub struct RenderPreferences {
     pub background: String,
     /// Custom sRGB background / cyclorama colour.
     pub background_color: [u8; 3],
+    /// Custom sRGB studio floor colour. `None` in settings saved before the floor had its own
+    /// colour, when it used `background_color`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub floor_color: Option<[u8; 3]>,
     /// Show the studio floor plane (when not in `Static Color` mode).
     pub show_floor: bool,
     /// Exposure compensation in stops (EV).
@@ -47,10 +54,18 @@ pub struct RenderPreferences {
     pub hdri_path: Option<PathBuf>,
     /// Horizontal HDRI rotation in degrees.
     pub hdri_rotation_deg: f32,
+    /// Vertical HDRI horizon tilt in degrees (`-45..=45`). Positive values pull the upper sky and
+    /// clouds downward into frame behind a downward-pitched camera.
+    pub hdri_horizon_tilt_deg: f32,
+    /// Visible HDRI background brightness multiplier (`0.1..=3.0`, default `1.0`), independent of
+    /// `env_intensity` (ambient/indirect brick lighting).
+    pub hdri_bg_brightness: f32,
     /// Optional path to a tiled studio floor albedo texture (`.png`, `.jpg`, `.exr`, `.hdr`).
     pub floor_texture_path: Option<PathBuf>,
     /// World-space tile size in LDU for the floor texture (`20..=2000`, default `240`).
     pub floor_tile_ldu: f32,
+    /// Horizontal radius in LDU of the studio floor around the model center (`0.0` = infinite).
+    pub floor_distance_ldu: f32,
     /// Auto-update low-res live preview while adjusting camera or lighting.
     pub live_preview: bool,
 }
@@ -64,6 +79,7 @@ impl Default for RenderPreferences {
             studio: "light".to_owned(),
             background: "cyclorama".to_owned(),
             background_color: [225, 228, 233],
+            floor_color: None,
             show_floor: true,
             exposure_ev: 0.0,
             key_intensity: 1.0,
@@ -75,8 +91,11 @@ impl Default for RenderPreferences {
             brick_seams: 0.45,
             hdri_path: None,
             hdri_rotation_deg: 0.0,
+            hdri_horizon_tilt_deg: 0.0,
+            hdri_bg_brightness: 1.0,
             floor_texture_path: None,
             floor_tile_ldu: 240.0,
+            floor_distance_ldu: 0.0,
             live_preview: true,
         }
     }
@@ -91,10 +110,32 @@ pub struct UserPreferences {
     /// Additional user-imported custom part library ZIP archives or folders layered behind the
     /// official LDraw library.
     pub extra_libraries: Vec<PathBuf>,
+    /// Most-recently-first list of opened or saved model paths for `File -> Open Recent`.
+    pub recent_files: Vec<PathBuf>,
     /// Legacy top-level render backend field (migrated into `render.backend` when present).
     pub render_backend: String,
     /// Persisted Render Studio settings.
     pub render: RenderPreferences,
+}
+
+/// Insert `path` at the front of `recent`, deduplicating any earlier occurrence and capping
+/// the list at [`MAX_RECENT_FILES`].
+pub fn record_recent_file(recent: &mut Vec<PathBuf>, path: &Path) {
+    recent.retain(|existing| existing != path);
+    recent.insert(0, path.to_path_buf());
+    recent.truncate(MAX_RECENT_FILES);
+}
+
+/// `path` in a form that still opens after a start from another working directory.
+#[must_use]
+pub fn resolve_recent_path(path: &Path) -> PathBuf {
+    // `fs::canonicalize` gives `\\?\` paths on Windows, where `absolute` already removes `..`.
+    let resolved = if cfg!(windows) {
+        std::path::absolute(path)
+    } else {
+        fs::canonicalize(path).or_else(|_| std::path::absolute(path))
+    };
+    resolved.unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// Default location of the preferences file (`<data dir>/quickbrick/preferences.json`).
@@ -156,6 +197,7 @@ mod tests {
         let prefs = UserPreferences {
             official_colors_only: true,
             extra_libraries: vec![PathBuf::from("/tmp/custom-pack.zip")],
+            recent_files: vec![PathBuf::from("/tmp/castle.qbk"), PathBuf::from("/tmp/tree.mpd")],
             render_backend: "gpu".to_owned(),
             render: RenderPreferences {
                 backend: "gpu".to_owned(),
@@ -185,5 +227,25 @@ mod tests {
         assert_eq!(load_preferences(&path), UserPreferences::default());
 
         let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn record_recent_file_deduplicates_moves_to_front_and_caps_length() {
+        let mut recent = Vec::new();
+        for i in 0..(MAX_RECENT_FILES + 3) {
+            record_recent_file(&mut recent, Path::new(&format!("/models/m{i}.qbk")));
+        }
+        assert_eq!(recent.len(), MAX_RECENT_FILES);
+        assert_eq!(
+            recent[0],
+            PathBuf::from(format!("/models/m{}.qbk", MAX_RECENT_FILES + 2))
+        );
+
+        // Re-opening an older entry moves it to the front without duplicating it.
+        let target = PathBuf::from("/models/m5.qbk");
+        record_recent_file(&mut recent, &target);
+        assert_eq!(recent.len(), MAX_RECENT_FILES);
+        assert_eq!(recent[0], target);
+        assert_eq!(recent.iter().filter(|p| *p == &target).count(), 1);
     }
 }

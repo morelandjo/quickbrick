@@ -275,6 +275,7 @@ mod tests {
                         part: PartId::from(format!("{part_num}.dat")),
                         color: ColorId((rng.next_u64() % 16) as u32),
                         transform: rng.next_transform(),
+                        step: 0,
                     },
                     index,
                 }
@@ -354,6 +355,7 @@ mod tests {
                                 part: PartId::from("3001.dat"),
                                 color: ColorId(4),
                                 transform: Affine3A::IDENTITY,
+                                step: 0,
                             },
                             index: Some(model.len() + 1),
                         },
@@ -425,6 +427,7 @@ mod tests {
                     part: PartId::from("3001.dat"),
                     color: ColorId(4),
                     transform: Affine3A::IDENTITY,
+                    step: 0,
                 }),
             )
             .unwrap();
@@ -440,6 +443,7 @@ mod tests {
                     part: PartId::from("3002.dat"),
                     color: ColorId(1),
                     transform: Affine3A::IDENTITY,
+                    step: 0,
                 }),
             )
             .unwrap();
@@ -454,6 +458,7 @@ mod tests {
             part: PartId::from("3001.dat"),
             color,
             transform,
+            step: 0,
         }));
         id
     }
@@ -537,6 +542,7 @@ mod tests {
             part: PartId::from("3001.dat"),
             color: ColorId(4),
             transform: Affine3A::IDENTITY,
+            step: 0,
         }));
         let before = model.clone();
         let err: CommandError = model.allocate_id().unwrap_err().into();

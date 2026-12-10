@@ -139,6 +139,19 @@ pub enum Winding {
     Ccw,
 }
 
+impl Meta {
+    /// `true` when this command ends a build step: `0 STEP`, or any `0 ROTSTEP ...` (including
+    /// `0 ROTSTEP END`), which is a `STEP` that also turns the view. QuickBrick does not use the
+    /// rotation, so a `ROTSTEP` is kept verbatim as a [`Meta::Comment`].
+    pub fn is_step_boundary(&self) -> bool {
+        match self {
+            Self::Step => true,
+            Self::Comment(text) => text.split_whitespace().next() == Some("ROTSTEP"),
+            _ => false,
+        }
+    }
+}
+
 /// A `0 BFC ...` directive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BfcCommand {

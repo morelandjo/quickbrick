@@ -62,13 +62,16 @@ struct PtUniforms {
     bg_color_mode: vec4<f32>,
     // Tile being rendered, in full-image pixels. `width`/`height` above are the FULL image size;
     // `accum` and `rgba_out` hold only this tile (row-major, `tile_w` wide). Must match the
-    // Rust `PtUniforms` layout (1216 bytes, 16-byte aligned).
+    // Rust `PtUniforms` layout (1264 bytes, 16-byte aligned).
     tile_x: u32,
     tile_y: u32,
     tile_w: u32,
     tile_h: u32,
     env_hdri_params: vec4<f32>,
     shadow_params: vec4<f32>,
+    floor_color_pad: vec4<f32>,
+    floor_center: vec4<f32>,
+    hdri_adjust: vec4<f32>,
     point_lights: array<PtPointLight, 32>,
 }
 
@@ -245,7 +248,7 @@ struct Hit {
 
 fn studio_floor_material(preset: u32) -> PtMaterial {
     let rough = select(0.46, 0.28, preset == 1u);
-    let albedo = clamp(u.bg_color_mode.xyz * 0.68, vec3<f32>(0.01), vec3<f32>(0.90));
+    let albedo = clamp(u.floor_color_pad.xyz * 0.68, vec3<f32>(0.01), vec3<f32>(0.90));
     return PtMaterial(albedo, rough, 0.0, 0.0, 1.45, 0.0);
 }
 
@@ -365,18 +368,26 @@ fn intersect_scene(ro: vec3<f32>, rd: vec3<f32>) -> Hit {
     if u.show_floor != 0u && abs(rd.y) > 1e-6 {
         let t_floor = (u.floor_y - ro.y) / rd.y;
         if t_floor > RAY_EPS && t_floor < res.t {
-            res.hit = true;
-            res.t = t_floor;
-            res.normal = vec3<f32>(0.0, -1.0, 0.0);
-            var fmat = studio_floor_material(u.studio_preset);
-            if u.shadow_params.z > 0.0 {
-                let fp = ro + rd * t_floor;
-                let uv = vec2<f32>(fp.x, fp.z) / u.shadow_params.z;
-                // Hardware sRGB decode + bilinear filtering (Rgba8UnormSrgb). cpu.rs decodes then
-                // filters in software, so results are close but not bit-identical.
-                fmat.albedo = textureSampleLevel(floor_tex, floor_sampler, uv, 0.0).rgb;
+            let fp = ro + rd * t_floor;
+            var in_floor = true;
+            if u.shadow_params.w > 0.0 {
+                // Fixed centre of the completed model, not the (animated) TLAS root.
+                let d = fp.xz - u.floor_center.xy;
+                in_floor = dot(d, d) <= u.shadow_params.w * u.shadow_params.w;
             }
-            res.material = fmat;
+            if in_floor {
+                res.hit = true;
+                res.t = t_floor;
+                res.normal = vec3<f32>(0.0, -1.0, 0.0);
+                var fmat = studio_floor_material(u.studio_preset);
+                if u.shadow_params.z > 0.0 {
+                    let uv = vec2<f32>(fp.x, fp.z) / u.shadow_params.z;
+                    // Hardware sRGB decode + bilinear filtering (Rgba8UnormSrgb). cpu.rs decodes then
+                    // filters in software, so results are close but not bit-identical.
+                    fmat.albedo = textureSampleLevel(floor_tex, floor_sampler, uv, 0.0).rgb;
+                }
+                res.material = fmat;
+            }
         }
     }
 
@@ -545,7 +556,8 @@ fn sample_hdri(rd: vec3<f32>) -> vec3<f32> {
     let h = u32(hf);
     let az = atan2(rd.z, rd.x) + u.env_hdri_params.z;
     let uu = fract(az / TAU);
-    let vv = acos(clamp(-rd.y, -1.0, 1.0)) / PI;
+    let theta = clamp(acos(clamp(-rd.y, -1.0, 1.0)) - u.hdri_adjust.x, 0.0, PI);
+    let vv = theta / PI;
     let fx = uu * wf - 0.5;
     let fy = vv * hf - 0.5;
     let ix = i32(floor(fx));
@@ -612,8 +624,12 @@ fn eval_studio_env(rd: vec3<f32>, primary_ray: bool) -> vec3<f32> {
     if primary_ray {
         let bg_mode = u.bg_color_mode.w;
         if bg_mode > 1.5 {
-            // Visible Environment / HDRI backdrop.
-            return eval_studio_dome(rd);
+            // Visible Environment / HDRI backdrop (with optional HDRI background brightness).
+            let dome = eval_studio_dome(rd);
+            if u.env_hdri_params.x >= 1.0 && u.env_hdri_params.y >= 1.0 {
+                return dome * u.hdri_adjust.y;
+            }
+            return dome;
         }
         if bg_mode > 0.5 {
             // Solid static background (pre-inverted for ACES + exposure so output matches #RRGGBB).

@@ -60,6 +60,7 @@ impl CpuPathTracer {
         studio: StudioPreset,
         background: BackgroundMode,
         background_color: [u8; 3],
+        floor_color: [u8; 3],
         max_bounces: u32,
         floor_y: f32,
         show_floor: bool,
@@ -86,6 +87,11 @@ impl CpuPathTracer {
                 Vec3::from_array(inv) * inv_exp
             }
         };
+        let floor_rgb = Vec3::new(
+            srgb_to_linear(f32::from(floor_color[0]) / 255.0),
+            srgb_to_linear(f32::from(floor_color[1]) / 255.0),
+            srgb_to_linear(f32::from(floor_color[2]) / 255.0),
+        );
         let effective_floor = show_floor && background != BackgroundMode::SolidColor;
         let active_lights: Vec<(Vec3, f32, Vec3, f32)> = point_lights
             .iter()
@@ -142,6 +148,7 @@ impl CpuPathTracer {
                                     studio,
                                     background,
                                     bg_rgb,
+                                    floor_rgb,
                                     max_bounces,
                                     floor_y,
                                     effective_floor,
@@ -214,6 +221,7 @@ fn trace_path(
     studio: StudioPreset,
     background: BackgroundMode,
     bg_rgb: Vec3,
+    floor_rgb: Vec3,
     max_bounces: u32,
     floor_y: f32,
     show_floor: bool,
@@ -235,9 +243,14 @@ fn trace_path(
             floor_y,
             show_floor,
             studio,
-            bg_rgb,
+            floor_rgb,
             lighting.brick_seams.clamp(0.0, 1.0),
             lighting.floor_tile_ldu.clamp(20.0, 2000.0),
+            if lighting.floor_distance_ldu.is_finite() {
+                lighting.floor_distance_ldu.max(0.0)
+            } else {
+                0.0
+            },
         );
         let Some(hit) = hit else {
             radiance += throughput * eval_studio_env(scene, rd, studio, background, bg_rgb, lighting, bounce == 0);
@@ -446,9 +459,10 @@ fn intersect_scene(
     floor_y: f32,
     show_floor: bool,
     studio: StudioPreset,
-    bg_rgb: Vec3,
+    floor_rgb: Vec3,
     seam_strength: f32,
     floor_tile_ldu: f32,
+    floor_distance_ldu: f32,
 ) -> Option<Hit> {
     let mut best_t = f32::INFINITY;
     let mut best_normal = Vec3::Y;
@@ -459,18 +473,28 @@ fn intersect_scene(
     if show_floor && rd.y.abs() > 1e-6 {
         let t_floor = (floor_y - ro.y) / rd.y;
         if t_floor > RAY_EPS && t_floor < best_t {
-            best_t = t_floor;
-            best_normal = Vec3::NEG_Y;
-            let mut fmat = studio_floor_material(studio, bg_rgb);
-            if let Some(ftex) = scene.floor_texture.as_deref()
-                && floor_tile_ldu > 0.0
-            {
-                let fp = ro + rd * t_floor;
-                fmat.albedo = ftex
-                    .sample_linear(fp.x / floor_tile_ldu, fp.z / floor_tile_ldu)
-                    .to_array();
+            let fp = ro + rd * t_floor;
+            let in_floor = if floor_distance_ldu > 0.0 {
+                let (cx, cz) = scene.floor_center_xz();
+                let dx = fp.x - cx;
+                let dz = fp.z - cz;
+                dx * dx + dz * dz <= floor_distance_ldu * floor_distance_ldu
+            } else {
+                true
+            };
+            if in_floor {
+                best_t = t_floor;
+                best_normal = Vec3::NEG_Y;
+                let mut fmat = studio_floor_material(studio, floor_rgb);
+                if let Some(ftex) = scene.floor_texture.as_deref()
+                    && floor_tile_ldu > 0.0
+                {
+                    fmat.albedo = ftex
+                        .sample_linear(fp.x / floor_tile_ldu, fp.z / floor_tile_ldu)
+                        .to_array();
+                }
+                best_mat = Some(fmat);
             }
-            best_mat = Some(fmat);
         }
     }
 
@@ -903,7 +927,12 @@ fn eval_studio_dome(scene: &PtScene, rd: Vec3, studio: StudioPreset, lighting: P
         && env_map.width > 0
         && env_map.height > 0
     {
-        let rgb = env_map.sample(rd.to_array(), lighting.hdri_rotation_deg.to_radians());
+        let tilt_rad = if lighting.hdri_horizon_tilt_deg.is_finite() {
+            lighting.hdri_horizon_tilt_deg.clamp(-45.0, 45.0).to_radians()
+        } else {
+            0.0
+        };
+        let rgb = env_map.sample_tilted(rd.to_array(), lighting.hdri_rotation_deg.to_radians(), tilt_rad);
         return Vec3::from_array(rgb) * lighting.env_intensity.max(0.0);
     }
     let elev = (-rd.y).clamp(-1.0, 1.0);
@@ -941,7 +970,19 @@ fn eval_studio_env(
     if primary_ray {
         return match background {
             BackgroundMode::SolidColor => bg_rgb,
-            BackgroundMode::Environment => eval_studio_dome(scene, rd, studio, lighting),
+            BackgroundMode::Environment => {
+                let dome = eval_studio_dome(scene, rd, studio, lighting);
+                if scene.env_map.as_ref().is_some_and(|e| e.width > 0 && e.height > 0) {
+                    let bg_scale = if lighting.hdri_bg_brightness.is_finite() {
+                        lighting.hdri_bg_brightness.clamp(0.05, 4.0)
+                    } else {
+                        1.0
+                    };
+                    dome * bg_scale
+                } else {
+                    dome
+                }
+            }
             BackgroundMode::Cyclorama => {
                 let elev = (-rd.y).clamp(-1.0, 1.0);
                 let t = (elev * 0.5 + 0.5).clamp(0.0, 1.0);
@@ -1187,6 +1228,7 @@ mod tests {
                 StudioPreset::StudioLight,
                 BackgroundMode::Cyclorama,
                 StudioPreset::StudioLight.default_background_color(),
+                StudioPreset::StudioLight.default_background_color(),
                 4,
                 24.0,
                 true,
@@ -1255,6 +1297,8 @@ mod tests {
                 mesh_index: 0,
                 material_index: 0,
                 transform: Affine3A::IDENTITY,
+                step: 0,
+                source: 0,
             }],
         );
         let mut camera = Camera::default();
@@ -1276,6 +1320,7 @@ mod tests {
                     Vec3::ONE,
                     0.0,
                     240.0,
+                    0.0,
                 )
                 .is_some()
             })
@@ -1296,4 +1341,99 @@ mod tests {
 
     // 64 / 1024 spp keeps the 16x ratio and the test near 10 s in a debug build.
     const LOW_SPP: u32 = 64;
+
+    #[test]
+    fn floor_distance_clips_studio_floor_to_disc_around_model() {
+        let scene = PtScene::build(&[], Vec::new(), &[]);
+        // Ray pointing straight down at X = 50 (inside radius 100) hits the floor.
+        let hit_inside = intersect_scene(
+            &scene,
+            Vec3::new(50.0, -50.0, 0.0),
+            Vec3::Y,
+            0.0,
+            true,
+            StudioPreset::StudioLight,
+            Vec3::ONE,
+            0.0,
+            240.0,
+            100.0,
+        );
+        assert!(hit_inside.is_some());
+
+        // Ray pointing straight down at X = 150 (outside radius 100) misses and reveals background.
+        let hit_outside = intersect_scene(
+            &scene,
+            Vec3::new(150.0, -50.0, 0.0),
+            Vec3::Y,
+            0.0,
+            true,
+            StudioPreset::StudioLight,
+            Vec3::ONE,
+            0.0,
+            240.0,
+            100.0,
+        );
+        assert!(hit_outside.is_none());
+
+        // With `floor_distance_ldu == 0.0` (infinite), the distant ray still hits the floor.
+        let hit_infinite = intersect_scene(
+            &scene,
+            Vec3::new(150.0, -50.0, 0.0),
+            Vec3::Y,
+            0.0,
+            true,
+            StudioPreset::StudioLight,
+            Vec3::ONE,
+            0.0,
+            240.0,
+            0.0,
+        );
+        assert!(hit_infinite.is_some());
+    }
+
+    /// A partly built animation frame (TLAS smaller than the model) must clip the floor around
+    /// the completed model's centre, not around the bricks placed so far.
+    #[test]
+    fn floor_disc_is_centred_on_the_completed_model() {
+        use crate::pathtrace::{PtPlacementInput, tests::unit_cube_mesh};
+        use quickbrick_core::Affine3A;
+
+        let place = |x: f32, source| PtPlacementInput {
+            mesh_index: 0,
+            material_index: 0,
+            transform: Affine3A::from_translation(Vec3::new(x, 0.0, 0.0)),
+            step: 0,
+            source,
+        };
+        let material = PtMaterial::from_rgba_and_finish([0.8, 0.1, 0.1, 1.0], None, 0);
+        let full = PtScene::build(&[unit_cube_mesh()], vec![material], &[place(0.0, 0), place(400.0, 1)]);
+        let mut partial = PtScene::build(&[unit_cube_mesh()], vec![material], &[place(0.0, 0)]);
+        partial.bounds = full.bounds;
+
+        // Floor below the cubes; the full model is centred at x = 200, so with radius 100 the
+        // floor spans x = 100..300.
+        for scene in [&full, &partial] {
+            for (x, expected) in [
+                (-60.0, false),
+                (90.0, false),
+                (110.0, true),
+                (290.0, true),
+                (310.0, false),
+            ] {
+                let hit = intersect_scene(
+                    scene,
+                    Vec3::new(x, 100.0, 0.0),
+                    Vec3::Y,
+                    200.0,
+                    true,
+                    StudioPreset::StudioLight,
+                    Vec3::ONE,
+                    0.0,
+                    240.0,
+                    100.0,
+                );
+                assert_eq!(hit.is_some(), expected, "x = {x}");
+            }
+        }
+    }
 }
